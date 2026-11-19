@@ -36,7 +36,7 @@ struct SessionCtx {
 
 /// 单轮连接直到断开。返回断开原因供上层决策。
 pub async fn run_until_closed(
-    config: &Config,
+    _config: &Config,
     tokens: &Arc<AccessTokenManager>,
     stats: &StatsHandle,
 ) -> CloseReason {
@@ -56,7 +56,7 @@ pub async fn run_until_closed(
     };
 
     // 2. 获取 gateway 地址
-    let gateway_url = match get_gateway(config).await {
+    let gateway_url = match get_gateway_with(crate::gateway::token::API_BASE, &token).await {
         Ok(u) => u,
         Err(e) => return CloseReason::Retryable(format!("获取 gateway 失败: {e}")),
     };
@@ -302,13 +302,6 @@ fn classify_close_raw(code: u16, reason: String) -> HandleResult {
             HandleResult::ReconnectNow(msg)
         }
     }
-}
-
-/// GET /gateway 获取 wss 地址。
-async fn get_gateway(config: &Config) -> Result<String, String> {
-    let token = format!("QQBot {}", config.app_secret); // 占位：实际 token 由 manager 提供
-    let _ = token; // /gateway 鉴权同 REST：QQBot {AccessToken}；由调用方传入 token 更严谨，见下方 get_gateway_with
-    unreachable!("请使用 get_gateway_with")
 }
 
 /// 实际使用的 gateway 获取（带 token）。

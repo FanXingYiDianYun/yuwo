@@ -50,12 +50,29 @@ impl TokenError {
     }
 }
 
+/// 官方 expires_in 可能返回字符串或数字（实测为字符串 "7200"）。
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StringOrNumber {
+    Number(u64),
+    String(String),
+}
+
+impl StringOrNumber {
+    fn to_u64(&self) -> u64 {
+        match self {
+            StringOrNumber::Number(n) => *n,
+            StringOrNumber::String(s) => s.parse().unwrap_or(7200),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     #[serde(default)]
     access_token: Option<String>,
     #[serde(default)]
-    expires_in: Option<u64>,
+    expires_in: Option<StringOrNumber>,
     #[serde(default)]
     code: Option<i64>,
     #[serde(default)]
@@ -184,7 +201,11 @@ impl AccessTokenManager {
             .send()
             .await?;
         // 官方：失败时 HTTP 仍为 200，按 body.code 判断
-        let body: TokenResponse = resp.json().await?;
+        let text = resp.text().await?;
+        let body: TokenResponse = serde_json::from_str(&text).map_err(|e| {
+            tracing::debug!("token 响应原文: {}", &text[..text.len().min(200)]);
+            TokenError::Other { code: -1, message: format!("响应解析失败: {e}") }
+        })?;
         if let Some(code) = body.code
             && code != 0 {
                 return Err(TokenError::from_code(code, body.message.unwrap_or_default()));
@@ -193,7 +214,7 @@ impl AccessTokenManager {
             code: -1,
             message: "响应缺少 access_token".into(),
         })?;
-        let expires_in = body.expires_in.unwrap_or(7200);
+        let expires_in = body.expires_in.map(|v| v.to_u64()).unwrap_or(7200);
         Ok(TokenState {
             access_token,
             expires_at: Instant::now() + Duration::from_secs(expires_in),
@@ -254,9 +275,14 @@ mod tests {
 
     #[test]
     fn token_response_parses_success_body() {
+        // 官方实测 expires_in 为字符串
         let body: TokenResponse =
-            serde_json::from_value(serde_json::json!({ "access_token": "abc", "expires_in": 7200 })).unwrap();
+            serde_json::from_value(serde_json::json!({ "access_token": "abc", "expires_in": "7200" })).unwrap();
         assert_eq!(body.access_token.as_deref(), Some("abc"));
-        assert_eq!(body.expires_in, Some(7200));
+        assert_eq!(body.expires_in.map(|v| v.to_u64()), Some(7200));
+        // 数字形态也兼容
+        let body2: TokenResponse =
+            serde_json::from_value(serde_json::json!({ "access_token": "abc", "expires_in": 7200 })).unwrap();
+        assert_eq!(body2.expires_in.map(|v| v.to_u64()), Some(7200));
     }
 }
