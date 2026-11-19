@@ -7,6 +7,7 @@ import LogsView from './views/LogsView.vue'
 import PlaceholderView from './views/PlaceholderView.vue'
 import PersonaView from './views/PersonaView.vue'
 import SafetyView from './views/SafetyView.vue'
+import ModulesView from './views/ModulesView.vue'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -30,6 +31,6 @@ export const router = createRouter({
     { path: '/system/access', component: AccessView },
     { path: '/system/logs', component: LogsView },
     { path: '/system/safety', component: SafetyView },
-    { path: '/system/modules', component: PlaceholderView },
+    { path: '/system/modules', component: ModulesView },
   ],
 })

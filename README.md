@@ -37,6 +37,27 @@ pnpm dev               # 代理到 http://127.0.0.1:8787
 
 > 面板保存的配置存储于本地 SQLite，**优先于 .env** 中的同名变量；总开关默认关、试运行默认开。在面板保存过配置后，.env 中对应字段不再生效（面板优先）。
 
+## 插件开发
+
+目录布局：`data/modules/<plugin_id>/`，每插件一个文件夹：
+
+```
+data/modules/echo/
+├─ module.json
+└─ echo_plugin        # entry 可执行文件（相对本目录）
+```
+
+`module.json` 字段：
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 必须与目录名一致 |
+| `name` / `version` / `description` | 展示信息 |
+| `entry` | 可执行文件相对路径 |
+| `enabled_by_default` | 无面板记录时的初始开关 |
+
+协议（stdio 上的 JSON-RPC，每行一条）：`initialize`（3s 握手，回 `{"ok":true}`）、`on_message`（通知，params 含 chat_id/sender/text）、`pre_llm`（回 `{"result":{"inject":"…"}}`，3s 超时跳过）。崩溃不影响主进程，面板可手动重载；示例见 `server/src/bin/echo_plugin.rs`。
+
 ## 安全说明
 
 - 面板 API 仅监听 `127.0.0.1`，当前无鉴权（后续版本评估口令）。
@@ -50,7 +71,8 @@ pnpm dev               # 代理到 http://127.0.0.1:8787
 - [x] 人格与行为边界（面板可编辑）
 - [x] 出站清洗最小集与泄漏防护
 - [ ] 人格 / 记忆 / 心情
-- [ ] 模块系统
+- [x] 模块框架 v1（内置命令模块 + 子进程插件）
+- [ ] 模块系统（市场/自动下载/插件 command 能力）
 - [ ] 管理面板全量页面
 
 ## 许可证

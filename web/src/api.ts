@@ -138,6 +138,37 @@ export function putCleaning(content: string): Promise<{ ok: boolean }> {
   })
 }
 
+export interface ModuleView {
+  id: string
+  name: string
+  version: string
+  description: string
+  kind: 'builtin' | 'plugin'
+  enabled: boolean
+  state: string
+  error_msg?: string
+}
+
+export function getModules(): Promise<{ modules: ModuleView[] }> {
+  return request<{ modules: ModuleView[] }>('/modules')
+}
+
+export function putModuleEnabled(id: string, enabled: boolean): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(`/modules/${encodeURIComponent(id)}/enabled`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  })
+}
+
+export function rescanModules(): Promise<{ ok: boolean; modules: ModuleView[] }> {
+  return request<{ ok: boolean; modules: ModuleView[] }>('/modules/rescan', { method: 'POST' })
+}
+
+export function reloadModule(id: string): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(`/modules/${encodeURIComponent(id)}/reload`, { method: 'POST' })
+}
+
 export function getChatlogDates(): Promise<{ dates: string[] }> {
   return request<{ dates: string[] }>('/chatlog/dates')
 }
