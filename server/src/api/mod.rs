@@ -38,6 +38,12 @@ impl RestClient {
         Self { http: Client::new(), base: crate::gateway::token::API_BASE.into(), tokens }
     }
 
+    /// 测试专用：自定义基址（指向本地 mock）。生产路径请用 new()。
+    #[allow(dead_code)]
+    pub fn with_base(base: &str, tokens: Arc<AccessTokenManager>) -> Self {
+        Self { http: Client::new(), base: base.trim_end_matches('/').to_string(), tokens }
+    }
+
     /// GET 请求。
     #[allow(dead_code)]
     pub async fn get(&self, path: &str) -> Result<serde_json::Value, anyhow::Error> {

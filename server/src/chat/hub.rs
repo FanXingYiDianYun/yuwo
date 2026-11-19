@@ -1,6 +1,5 @@
 //! 管线编排：gateway 事件 → 权限闸 → 会话 → LLM → 拆条 → 被动回复 → chatlog。
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, Semaphore};
@@ -142,12 +141,12 @@ impl Hub {
         let bubbles = parse_reply(&reply_text);
         let reply_full = reply_text.clone();
         let mut sent_any = false;
-        for bubble in &bubbles {
-            let Some(seq) = self.windows.acquire(&chat).await else {
-                tracing::warn!("被动回复窗口耗尽/过期，停止余下气泡（{} 条未发）", bubbles.len() - bubbles.iter().position(|b| b == bubble).unwrap_or(0) - 1);
+        for (i, bubble) in bubbles.iter().enumerate() {
+            let Some((window_msg_id, seq)) = self.windows.acquire(&chat).await else {
+                tracing::warn!("被动回复窗口耗尽/过期，停止余下气泡（{} 条未发）", bubbles.len() - i);
                 break;
             };
-            let body = SendMessageBody::text(bubble, Some(&msg_id), Some(seq));
+            let body = SendMessageBody::text(bubble, Some(&window_msg_id), Some(seq));
             let r = match &chat {
                 ChatId::Group(gid) => send_group(&self.rest, gid, &body).await,
                 ChatId::C2c(uid) => send_c2c(&self.rest, uid, &body).await,
@@ -181,22 +180,10 @@ pub fn access_mode(access: &AccessPolicy) -> &'static str {
     }
 }
 
-/// 从逗号分隔字符串解析 openid 集合。
-#[allow(dead_code)]
-pub fn parse_openid_set(s: &str) -> HashSet<String> {
-    s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use super::*;
-
-    #[test]
-    fn parse_openid_set_trims_and_filters() {
-        let set = parse_openid_set(" a , b,,  c ,");
-        assert_eq!(set, HashSet::from(["a".into(), "b".into(), "c".into()]));
-        assert!(parse_openid_set("").is_empty());
-    }
 
     #[test]
     fn access_mode_matches_policy() {

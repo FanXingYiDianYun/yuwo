@@ -7,7 +7,6 @@ use crate::chat::session::ChatId;
 
 #[derive(Debug, Clone)]
 pub struct ReplyWindow {
-    #[allow(dead_code)]
     pub msg_id: String,
     pub expires_at: Instant,
     pub max: u8,
@@ -39,15 +38,15 @@ impl WindowStore {
         self.map.write().await.insert(chat.to_string(), ReplyWindow::from_event(chat, msg_id));
     }
 
-    /// 申请一次被动回复：返回 msg_seq（从 1 递增）；过期/超次返回 None。
-    pub async fn acquire(&self, chat: &ChatId) -> Option<u32> {
+    /// 申请一次被动回复：返回 (msg_id, msg_seq)（seq 从 1 递增）；过期/超次返回 None。
+    pub async fn acquire(&self, chat: &ChatId) -> Option<(String, u32)> {
         let mut map = self.map.write().await;
         let w = map.get_mut(&chat.to_string())?;
         if Instant::now() >= w.expires_at || w.used >= w.max {
             return None;
         }
         w.used += 1;
-        Some(w.used as u32)
+        Some((w.msg_id.clone(), w.used as u32))
     }
 }
 
@@ -61,7 +60,7 @@ mod tests {
         let chat = ChatId::Group("G".into());
         s.record(&chat, "m1").await;
         for i in 1..=5 {
-            assert_eq!(s.acquire(&chat).await, Some(i), "第 {i} 次应成功");
+            assert_eq!(s.acquire(&chat).await, Some(("m1".into(), i)), "第 {i} 次应成功");
         }
         assert_eq!(s.acquire(&chat).await, None, "第 6 次应失败");
     }
@@ -87,7 +86,7 @@ mod tests {
         s.record(&chat, "m1").await;
         let mut seqs = vec![];
         for _ in 0..5 {
-            if let Some(q) = s.acquire(&chat).await {
+            if let Some((_, q)) = s.acquire(&chat).await {
                 seqs.push(q);
             }
         }
@@ -105,7 +104,7 @@ mod tests {
         assert_eq!(s.acquire(&chat).await, None);
         // 新事件：重置窗口
         s.record(&chat, "m2").await;
-        assert_eq!(s.acquire(&chat).await, Some(1));
+        assert_eq!(s.acquire(&chat).await, Some(("m2".into(), 1)));
     }
 
     #[tokio::test]
@@ -114,7 +113,7 @@ mod tests {
         let chat = ChatId::C2c("U".into());
         s.record(&chat, "m1").await;
         for i in 1..=4 {
-            assert_eq!(s.acquire(&chat).await, Some(i));
+            assert_eq!(s.acquire(&chat).await, Some(("m1".into(), i)));
         }
         assert_eq!(s.acquire(&chat).await, None, "单聊第 5 次应失败");
     }

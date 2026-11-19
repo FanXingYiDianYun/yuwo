@@ -154,16 +154,38 @@ pub fn spawn(config: crate::config::Config, stats: StatsHandle) -> tokio::sync::
     rx
 }
 
-/// 重连主循环：ReconnectNow 立即重连；Retryable 指数退避；Fatal 停机。
+/// 重连决策（F-D1 防风暴护栏纯逻辑）。
+///
+/// 输入：连续立即重连次数 streak、当前退避、上一轮连接存续时长。
+/// 返回：Some(delay) = 先 sleep delay 再重连（不翻倍）；None = 立即重连。
+fn reconnect_delay(streak: u32, backoff: Duration, last_conn_elapsed: Duration) -> Option<Duration> {
+    // 连接已稳定 60s 以上：立即重连计数清零
+    if last_conn_elapsed >= Duration::from_secs(60) {
+        return None;
+    }
+    if streak > 5 {
+        Some(backoff)
+    } else {
+        None
+    }
+}
+
+/// 重连主循环：ReconnectNow 立即重连（带防风暴护栏）；Retryable 指数退避；Fatal 停机。
 async fn run_forever(config: crate::config::Config, stats: StatsHandle, tx: tokio::sync::broadcast::Sender<events::DispatchEvent>) {
     let manager = Arc::new(token::AccessTokenManager::new(config.app_id.clone(), config.app_secret.clone()));
     let session = SessionStore::default();
     let mut backoff = Duration::from_secs(1);
+    let mut immediate_streak: u32 = 0;
     loop {
         stats.set(|s| {
             s.phase = if s.phase == GatewayPhase::Ready { GatewayPhase::Reconnecting } else { GatewayPhase::Connecting };
         });
+        let connect_started = std::time::Instant::now();
         let result = ws::run_until_closed(&config, &manager, &stats, &session, &tx).await;
+        let elapsed = connect_started.elapsed();
+        if elapsed >= Duration::from_secs(60) {
+            immediate_streak = 0;
+        }
         match result {
             ws::CloseReason::Fatal(msg) => {
                 tracing::error!("网关致命错误，停止重连: {msg}");
@@ -171,10 +193,19 @@ async fn run_forever(config: crate::config::Config, stats: StatsHandle, tx: toki
                 return;
             }
             ws::CloseReason::ReconnectNow(msg) => {
-                // 立即重连，退避保持当前值
-                tracing::warn!("网关连接断开（{msg}），立即重连");
+                immediate_streak += 1;
+                match reconnect_delay(immediate_streak, backoff, elapsed) {
+                    Some(delay) => {
+                        tracing::warn!("网关连接断开（{msg}），连续立即重连过多，{:?} 后重连（不翻倍）", delay);
+                        tokio::time::sleep(delay).await;
+                    }
+                    None => {
+                        tracing::warn!("网关连接断开（{msg}），立即重连");
+                    }
+                }
             }
             ws::CloseReason::Retryable(msg) => {
+                immediate_streak = 0;
                 tracing::warn!("网关连接断开（{msg}），{:?} 后重连", backoff);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -208,6 +239,19 @@ mod tests {
         assert_eq!(st.phase, GatewayPhase::Ready);
         assert_eq!(st.events_received, 3);
         assert!(st.last_event_at.is_none());
+    }
+
+    #[test]
+    fn reconnect_delay_guard_rail() {
+        // F-D1：连续 6 次 ReconnectNow（连接均短命）→ 第 6 次触发 sleep（不翻倍）
+        let short = Duration::from_secs(1);
+        for streak in 1..=5u32 {
+            assert_eq!(reconnect_delay(streak, Duration::from_secs(2), short), None, "streak={streak} 应立即重连");
+        }
+        assert_eq!(reconnect_delay(6, Duration::from_secs(2), short), Some(Duration::from_secs(2)));
+        assert_eq!(reconnect_delay(7, Duration::from_secs(2), short), Some(Duration::from_secs(2)));
+        // 连接已稳定 60s+：立即重连计数清零
+        assert_eq!(reconnect_delay(7, Duration::from_secs(2), Duration::from_secs(61)), None);
     }
 
     #[test]

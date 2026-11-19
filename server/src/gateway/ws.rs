@@ -162,6 +162,7 @@ pub async fn run_until_closed(
                     HandleResult::Ack => last_ack = std::time::Instant::now(),
                     HandleResult::HeartbeatChanged => break CloseReason::ReconnectNow("心跳周期变更".into()),
                     HandleResult::ReconnectNow(msg) => break CloseReason::ReconnectNow(msg),
+                    HandleResult::Backoff(msg) => break CloseReason::Retryable(msg),
                     HandleResult::Fatal(msg) => break CloseReason::Fatal(msg),
                 }
             }
@@ -178,7 +179,10 @@ enum HandleResult {
     Ack,
     /// 连接中途收到 op10 且心跳周期变化（F2）
     HeartbeatChanged,
+    /// 立即重连（op7/op9/close 4006/4007/4009）
     ReconnectNow(String),
+    /// 指数退避重连（其余一切 close 码与传输错误）
+    Backoff(String),
     Fatal(String),
 }
 
@@ -317,25 +321,24 @@ async fn handle_message(
     }
 }
 
-/// WS Close 帧错误码分类。
+/// WS Close 帧错误码分类（F-D1：与规格逐码一致）。
+/// - 4006/4007/4009 → ReconnectNow（立即重连；4006 由调用方清空 store 后重新 Identify）
+/// - 4013/4014/4914/4915 → Fatal（停机不重试）
+/// - 其余一切 close 码（含 4900-4913、1000/1001、未知码）→ Backoff（指数退避重连）
 fn classify_close_raw(code: u16, reason: String) -> HandleResult {
     let msg = format!("WS 关闭 code={code} reason={reason}");
     match code {
-        // 4007 seq 错 → Resume；4009 连接过期 → Resume；4006 无效 session → 重新 Identify
-        // 三者都走 ReconnectNow（4006 由调用方清空 store）
         4006 | 4007 | 4009 => {
             tracing::info!("{msg} → 立即重连");
             HandleResult::ReconnectNow(msg)
         }
-        // 致命：intent 无效/无权限、机器人下架/封禁
         4013 | 4014 | 4914 | 4915 => {
             tracing::error!("{msg} → 致命，停止重连");
             HandleResult::Fatal(msg)
         }
-        // 其余（含 4900-4913 内部错误、正常关闭 1000/1001 等）→ 指数退避重连
         _ => {
             tracing::warn!("{msg} → 退避重连");
-            HandleResult::ReconnectNow(msg)
+            HandleResult::Backoff(msg)
         }
     }
 }
@@ -379,13 +382,10 @@ mod tests {
         for c in [4013u16, 4014, 4914, 4915] {
             assert!(matches!(classify_close_raw(c, String::new()), HandleResult::Fatal(_)), "code {c} 应为 Fatal");
         }
-        // 4900-4913 → 退避重连
-        for c in [4900u16, 4905, 4913] {
-            assert!(matches!(classify_close_raw(c, String::new()), HandleResult::ReconnectNow(_)));
+        // 其余一切 → Backoff（含 4900-4913、1000/1001、未知码）
+        for c in [4900u16, 4905, 4913, 1000, 1001, 4999] {
+            assert!(matches!(classify_close_raw(c, String::new()), HandleResult::Backoff(_)), "code {c} 应为 Backoff");
         }
-        // 未知/正常关闭 → 退避重连
-        assert!(matches!(classify_close_raw(1000, String::new()), HandleResult::ReconnectNow(_)));
-        assert!(matches!(classify_close_raw(4999, String::new()), HandleResult::ReconnectNow(_)));
     }
 
     #[test]
