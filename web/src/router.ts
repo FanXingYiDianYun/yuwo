@@ -5,13 +5,15 @@ import ModelView from './views/ModelView.vue'
 import AccessView from './views/AccessView.vue'
 import LogsView from './views/LogsView.vue'
 import PlaceholderView from './views/PlaceholderView.vue'
+import PersonaView from './views/PersonaView.vue'
+import SafetyView from './views/SafetyView.vue'
 
 export const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/', name: 'dashboard', component: DashboardView },
     // 人设
-    { path: '/persona/persona', component: PlaceholderView },
+    { path: '/persona/persona', component: PersonaView },
     { path: '/persona/chat', component: PlaceholderView },
     { path: '/persona/proactive', component: PlaceholderView },
     { path: '/persona/mood', component: PlaceholderView },
@@ -27,7 +29,7 @@ export const router = createRouter({
     { path: '/system/model', component: ModelView },
     { path: '/system/access', component: AccessView },
     { path: '/system/logs', component: LogsView },
-    { path: '/system/safety', component: PlaceholderView },
+    { path: '/system/safety', component: SafetyView },
     { path: '/system/modules', component: PlaceholderView },
   ],
 })

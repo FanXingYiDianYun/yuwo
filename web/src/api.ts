@@ -102,6 +102,42 @@ export function getAccessLog(): Promise<{ entries: AccessLogEntry[] }> {
   return request<{ entries: AccessLogEntry[] }>('/access/log')
 }
 
+export function getPersona(): Promise<{ content: string }> {
+  return request<{ content: string }>('/persona')
+}
+
+export function putPersona(content: string): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>('/persona', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  })
+}
+
+export function getBoundary(): Promise<{ content: string }> {
+  return request<{ content: string }>('/policy/boundary')
+}
+
+export function putBoundary(content: string): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>('/policy/boundary', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  })
+}
+
+export function getCleaning(): Promise<{ content: string }> {
+  return request<{ content: string }>('/policy/cleaning')
+}
+
+export function putCleaning(content: string): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>('/policy/cleaning', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  })
+}
+
 export function getChatlogDates(): Promise<{ dates: string[] }> {
   return request<{ dates: string[] }>('/chatlog/dates')
 }
