@@ -66,13 +66,7 @@ impl Hub {
             return;
         }
 
-        // 1.5) 总开关：关闭时跳过（不 chatlog、不记历史）
-        if !self.state.master_enabled() {
-            tracing::debug!("总开关关闭，跳过");
-            return;
-        }
-
-        // 2) 权限闸
+        // 2) 权限闸（先于总开关：绑定流程需要 deny 日志里的完整 openid）
         let access = self.state.access.read().await.clone();
         let decision = access.decide(&chat, &sender_openid);
         // 访问日志（Allow/Deny 都记；绑定流程需要完整 openid）
@@ -92,6 +86,12 @@ impl Hub {
         if let Decision::Deny(reason) = decision {
             // 绑定流程需要完整 openid：这里允许完整打印
             tracing::info!("access deny: chat_id={chat} sender={sender_openid} reason={reason}");
+            return;
+        }
+
+        // 1.5) 总开关：关闭时跳过（不 chatlog、不记历史；访问日志已记，绑定流程可用）
+        if !self.state.master_enabled() {
+            tracing::debug!("总开关关闭，跳过");
             return;
         }
 
@@ -281,7 +281,10 @@ mod tests {
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
         assert_eq!(state.sessions.len().await, 0, "总开关关不应建会话");
-        assert_eq!(state.access_log_snapshot().await.len(), 0, "总开关关不应记访问日志");
+        // 8.2 绑定流程：总开关关时访问日志仍要记录（owner 已绑定场景为 allow）
+        let log = state.access_log_snapshot().await;
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].decision, "allow");
     }
 
     #[tokio::test]
