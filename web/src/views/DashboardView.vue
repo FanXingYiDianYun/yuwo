@@ -1,42 +1,47 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-
-interface AppState {
-  gateway: string
-  last_event_at?: number
-  events_received: number
-}
+import { onMounted, onUnmounted, ref } from 'vue'
+import { getState, type AppState } from '../api'
 
 const state = ref<AppState | null>(null)
 let timer: ReturnType<typeof setInterval> | null = null
 
-const gatewayText = computed(() => {
-  switch (state.value?.gateway) {
+const cards = computed(() => {
+  const s = state.value
+  return [
+    { label: '网关状态', value: s ? gatewayText(s.gateway) : '--' },
+    { label: 'LLM', value: s ? (s.llm === 'ok' ? '正常' : '未配置') : '--' },
+    { label: '访问模式', value: s ? accessText(s.access) : '--' },
+    { label: '会话数', value: s ? String(s.sessions) : '--' },
+    { label: '累计接收', value: s ? String(s.events_received) : '--' },
+    { label: '累计发送', value: s ? String(s.messages_sent) : '--' },
+    { label: '总开关', value: s ? (s.master_enabled ? '开' : '关') : '--' },
+    { label: '试运行', value: s ? (s.trial_mode ? '开' : '关') : '--' },
+  ]
+})
+
+function gatewayText(g: string): string {
+  switch (g) {
     case 'ready': return '已连接'
     case 'connecting': return '连接中'
     case 'reconnecting': return '重连中'
     case 'fatal': return '异常'
     default: return '未配置'
   }
-})
+}
 
-const tokenText = computed(() => {
-  // 本轮 /api/state 未返回令牌细节：凭据齐备（非 not_configured）即视为已获取
-  if (!state.value) return '--'
-  return state.value.gateway === 'not_configured' ? '未配置' : '有效'
-})
-
-const countsText = computed(() =>
-  state.value ? String(state.value.events_received) : '--',
-)
+function accessText(a: string): string {
+  switch (a) {
+    case 'unbound': return '未绑定'
+    case 'owner_only': return '仅主人'
+    case 'allowlist': return '白名单'
+    default: return a
+  }
+}
 
 async function poll() {
   try {
-    const r = await fetch('/api/state')
-    state.value = await r.json()
-  } catch {
-    /* 忽略：服务未启动 */
-  }
+    state.value = await getState()
+  } catch { /* 保留旧数据 */ }
 }
 
 onMounted(() => {
@@ -46,21 +51,17 @@ onMounted(() => {
 onUnmounted(() => { if (timer) clearInterval(timer) })
 </script>
 
+<script lang="ts">
+import { computed } from 'vue'
+</script>
+
 <template>
-  <div class="page">
+  <div>
     <h1 class="page-title">概览</h1>
     <div class="cards">
-      <div class="card">
-        <div class="card-title">网关状态</div>
-        <div class="card-value">{{ gatewayText }}</div>
-      </div>
-      <div class="card">
-        <div class="card-title">令牌状态</div>
-        <div class="card-value">{{ tokenText }}</div>
-      </div>
-      <div class="card">
-        <div class="card-title">今日收发计数</div>
-        <div class="card-value mono">{{ countsText }}</div>
+      <div v-for="c in cards" :key="c.label" class="card">
+        <div class="card-title">{{ c.label }}</div>
+        <div class="card-value">{{ c.value }}</div>
       </div>
     </div>
   </div>
@@ -74,23 +75,11 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 }
 .cards {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 16px;
-}
-.card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 16px;
-}
-.card-title {
-  font-size: 13px;
-  color: var(--text-2);
-  margin-bottom: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
 }
 .card-value {
   font-size: 24px;
   font-family: var(--font-mono);
 }
-.mono { font-family: var(--font-mono); }
 </style>

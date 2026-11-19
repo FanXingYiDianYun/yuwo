@@ -25,3 +25,11 @@
   --ok: #16a34a;
   --danger: #dc2626;
 }
+
+/* ---- D 轮追加 ---- */
+:root {
+  --radius: 8px;
+  --radius-sm: 6px;
+  --font-13: 13px;
+  --font-12: 12px;
+}

@@ -1,55 +1,45 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { RouterView, useRoute } from 'vue-router'
 import {
   Activity, BarChart3, Boxes, CircleUser, Cpu, FolderHeart,
   Image as ImageIcon, KeyRound, MessageSquare, Mic, Moon, ScrollText,
   ShieldCheck, SlidersHorizontal, Sun, Users, Waypoints,
 } from 'lucide-vue-next'
-
-type Phase = 'not_configured' | 'connecting' | 'ready' | 'reconnecting' | 'fatal'
-
-interface AppState {
-  gateway: Phase
-  last_event_at?: number
-  events_received: number
-}
+import ToggleSwitch from '../components/ToggleSwitch.vue'
+import StatusDot from '../components/StatusDot.vue'
+import ToastHost from '../components/ToastHost.vue'
+import { getState, putConfig, type AppState } from '../api'
 
 const route = useRoute()
 const theme = ref<'dark' | 'light'>('dark')
 const state = ref<AppState | null>(null)
+const switching = ref(false)
 let timer: ReturnType<typeof setInterval> | null = null
-
-const phaseText = computed(() => {
-  switch (state.value?.gateway) {
-    case 'ready': return '已连接'
-    case 'connecting': return '连接中'
-    case 'reconnecting': return '重连中'
-    case 'fatal': return '异常'
-    default: return '未配置'
-  }
-})
-
-const phaseColor = computed(() => {
-  switch (state.value?.gateway) {
-    case 'ready': return 'var(--ok)'
-    case 'connecting': case 'reconnecting': return 'var(--accent)'
-    case 'fatal': return 'var(--danger)'
-    default: return 'var(--text-2)'
-  }
-})
 
 async function poll() {
   try {
-    const r = await fetch('/api/state')
-    state.value = await r.json()
-  } catch {
-    /* 服务未启动时保持旧值 */
-  }
+    state.value = await getState()
+  } catch { /* 保留旧数据 */ }
 }
 
 function toggleTheme() {
   theme.value = theme.value === 'dark' ? 'light' : 'dark'
+}
+
+async function setFlag(key: 'master_enabled' | 'trial_mode', v: boolean) {
+  const old = state.value
+  // 乐观更新
+  if (old) state.value = { ...old, [key]: v }
+  switching.value = true
+  try {
+    await putConfig({ [key]: v })
+  } catch {
+    // 失败回滚
+    state.value = old
+  } finally {
+    switching.value = false
+  }
 }
 
 onMounted(() => {
@@ -66,31 +56,31 @@ const nav: NavGroup[] = [
   {
     label: '人设',
     items: [
-      { label: '人格', to: '/persona', icon: CircleUser },
-      { label: '聊天', to: '/chat', icon: MessageSquare },
-      { label: '主动搭话', to: '/speakup', icon: Waypoints },
-      { label: '心情与记忆', to: '/mood', icon: FolderHeart },
-      { label: '人物记忆', to: '/people', icon: Users },
+      { label: '人格', to: '/persona/persona', icon: CircleUser },
+      { label: '聊天', to: '/persona/chat', icon: MessageSquare },
+      { label: '主动搭话', to: '/persona/proactive', icon: Waypoints },
+      { label: '心情与记忆', to: '/persona/mood', icon: FolderHeart },
+      { label: '人物记忆', to: '/persona/memory', icon: Users },
     ],
   },
   {
     label: '表达',
     items: [
-      { label: '语音', to: '/voice', icon: Mic },
-      { label: '表情库', to: '/stickers', icon: ImageIcon },
-      { label: '生图', to: '/imagegen', icon: BarChart3 },
+      { label: '语音', to: '/expression/voice', icon: Mic },
+      { label: '表情库', to: '/expression/stickers', icon: ImageIcon },
+      { label: '生图', to: '/expression/image', icon: BarChart3 },
     ],
   },
-  { label: '平台', items: [{ label: 'B站', to: '/bili', icon: Cpu }] },
+  { label: '平台', items: [{ label: 'B站', to: '/platform/bilibili', icon: Cpu }] },
   {
     label: '系统',
     items: [
-      { label: '连接', to: '/connect', icon: SlidersHorizontal },
-      { label: '模型', to: '/model', icon: Cpu },
-      { label: '权限', to: '/access', icon: KeyRound },
-      { label: '安全', to: '/security', icon: ShieldCheck },
-      { label: '模块', to: '/modules', icon: Boxes },
-      { label: '日志', to: '/logs', icon: ScrollText },
+      { label: '连接', to: '/system/connection', icon: SlidersHorizontal },
+      { label: '模型', to: '/system/model', icon: Cpu },
+      { label: '权限', to: '/system/access', icon: KeyRound },
+      { label: '安全', to: '/system/safety', icon: ShieldCheck },
+      { label: '模块', to: '/system/modules', icon: Boxes },
+      { label: '日志', to: '/system/logs', icon: ScrollText },
     ],
   },
 ]
@@ -119,13 +109,20 @@ const nav: NavGroup[] = [
 
     <div class="main">
       <header class="topbar">
-        <div class="status">
-          <span class="dot" :style="{ background: phaseColor }" />
-          <span class="status-text">{{ phaseText }}</span>
-        </div>
+        <StatusDot :phase="state?.gateway ?? 'not_configured'" />
         <div class="topbar-right">
-          <button class="ghost" type="button">总开关</button>
-          <button class="ghost" type="button">试运行</button>
+          <span class="flag">总开关</span>
+          <ToggleSwitch
+            :model-value="state?.master_enabled ?? false"
+            :disabled="switching"
+            @update:model-value="(v: boolean) => setFlag('master_enabled', v)"
+          />
+          <span class="flag">试运行</span>
+          <ToggleSwitch
+            :model-value="state?.trial_mode ?? true"
+            :disabled="switching"
+            @update:model-value="(v: boolean) => setFlag('trial_mode', v)"
+          />
           <button class="ghost icon-only" type="button" aria-label="切换主题" @click="toggleTheme">
             <Sun v-if="theme === 'dark'" :size="16" />
             <Moon v-else :size="16" />
@@ -136,6 +133,7 @@ const nav: NavGroup[] = [
         <RouterView />
       </main>
     </div>
+    <ToastHost />
   </div>
 </template>
 

@@ -1,0 +1,118 @@
+// 集中 API 封装：/api 前缀、非 2xx 抛错并 toast。
+import { toast } from './components/toast'
+
+export interface AppState {
+  gateway: string
+  last_event_at?: number
+  events_received: number
+  sessions: number
+  access: string
+  llm: string
+  messages_sent: number
+  master_enabled: boolean
+  trial_mode: boolean
+  needs_restart: boolean
+}
+
+export interface ConfigView {
+  app_id: string
+  has_app_secret: boolean
+  listen_addr: string
+  data_dir: string
+  llm_base_url: string
+  llm_model: string
+  has_llm_api_key: boolean
+  owner_openid: string
+  allow_groups: string
+  allow_private: string
+  master_enabled: boolean
+  trial_mode: boolean
+}
+
+export interface ConfigPatch {
+  app_id?: string
+  app_secret?: string
+  llm_base_url?: string
+  llm_model?: string
+  llm_api_key?: string
+  owner_openid?: string
+  allow_groups?: string
+  allow_private?: string
+  master_enabled?: boolean
+  trial_mode?: boolean
+}
+
+export interface AccessLogEntry {
+  t: string
+  decision: string
+  chat_id: string
+  sender: string
+  reason: string
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let resp: Response
+  try {
+    resp = await fetch(`/api${path}`, init)
+  } catch (e) {
+    toast(`请求失败：${String(e)}`, false)
+    throw e
+  }
+  if (!resp.ok) {
+    let msg = `HTTP ${resp.status}`
+    try {
+      const text = await resp.text()
+      if (text) msg = text.slice(0, 200)
+    } catch { /* 忽略读取失败 */ }
+    toast(msg, false)
+    throw new Error(msg)
+  }
+  return resp.json() as Promise<T>
+}
+
+export function getState(): Promise<AppState> {
+  return request<AppState>('/state')
+}
+
+export function getConfig(): Promise<ConfigView> {
+  return request<ConfigView>('/config')
+}
+
+export function putConfig(patch: ConfigPatch): Promise<ConfigView> {
+  return request<ConfigView>('/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+}
+
+export interface LlmTestResult {
+  ok: boolean
+  model?: string
+  latency_ms?: number
+  reply_preview?: string
+  error?: string
+}
+
+export function testLlm(): Promise<LlmTestResult> {
+  return request<LlmTestResult>('/llm/test', { method: 'POST' })
+}
+
+export function getAccessLog(): Promise<{ entries: AccessLogEntry[] }> {
+  return request<{ entries: AccessLogEntry[] }>('/access/log')
+}
+
+export function getChatlogDates(): Promise<{ dates: string[] }> {
+  return request<{ dates: string[] }>('/chatlog/dates')
+}
+
+export interface ChatlogQueryResult {
+  date: string
+  total: number
+  rows: Array<Record<string, unknown>>
+}
+
+export function getChatlog(date: string, limit?: number): Promise<ChatlogQueryResult> {
+  const q = limit ? `&limit=${limit}` : ''
+  return request<ChatlogQueryResult>(`/chatlog?date=${encodeURIComponent(date)}${q}`)
+}

@@ -1,0 +1,76 @@
+/* 语义组件类（D 轮）：卡片 / 按钮 / 输入 / 表格 / 徽标 */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+}
+.card-title {
+  font-size: var(--font-13);
+  color: var(--text-2);
+  margin-bottom: 8px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--font-13);
+  font-weight: 500;
+  cursor: pointer;
+}
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #0f1115;
+}
+.btn-secondary { background: var(--surface); }
+.btn-danger-outline {
+  background: transparent;
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--font-13);
+  font-family: var(--font-sans);
+}
+.input:focus { outline: none; border-color: var(--accent); }
+textarea.input { height: auto; padding: 8px 10px; resize: vertical; }
+
+.th, .td {
+  text-align: left;
+  font-size: var(--font-13);
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.th { color: var(--text-2); font-weight: 500; }
+.td { color: var(--text); }
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 10px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--font-12);
+}
+
