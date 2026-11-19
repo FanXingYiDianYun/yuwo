@@ -4,7 +4,59 @@ pub mod ws;
 
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{watch, RwLock};
+
+/// 会话上下文（F1：跨重连共享，进程内保存；重启重新 Identify）。
+#[derive(Debug, Default, Clone)]
+pub struct SessionCtx {
+    pub session_id: Option<String>,
+    pub last_seq: Option<u64>,
+}
+
+/// 跨重连共享的会话存储。
+#[derive(Debug, Default)]
+pub struct SessionStore(RwLock<SessionCtx>);
+
+impl SessionStore {
+    #[allow(dead_code)]
+    pub fn new(ctx: SessionCtx) -> Self {
+        Self(RwLock::new(ctx))
+    }
+
+    pub async fn read(&self) -> tokio::sync::RwLockReadGuard<'_, SessionCtx> {
+        self.0.read().await
+    }
+
+    pub async fn write(&self) -> tokio::sync::RwLockWriteGuard<'_, SessionCtx> {
+        self.0.write().await
+    }
+}
+
+/// 重连前决定 Identify 还是 Resume（F1 纯函数）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectAction {
+    Identify,
+    Resume { session_id: String, seq: u64 },
+}
+
+pub fn connect_action(s: &SessionCtx) -> ConnectAction {
+    match (&s.session_id, s.last_seq) {
+        (Some(session_id), seq) => ConnectAction::Resume { session_id: session_id.clone(), seq: seq.unwrap_or(0) },
+        (None, _) => ConnectAction::Identify,
+    }
+}
+
+/// 当前心跳周期（ms）。真实值由 run_until_closed 按 Hello 设置；
+/// op10 中途到达时与之比较判断周期是否变更（F2）。
+static CURRENT_HEARTBEAT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(45_000);
+
+pub fn current_heartbeat_interval() -> u64 {
+    CURRENT_HEARTBEAT_MS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn set_current_heartbeat_interval(ms: u64) {
+    CURRENT_HEARTBEAT_MS.store(ms, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// 网关对外状态（/api/state 暴露）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,41 +136,46 @@ impl StatsHandle {
 }
 
 /// 启动网关任务。凭据缺失时保持 NotConfigured，不启动任何连接。
-pub fn spawn(config: crate::config::Config, stats: StatsHandle) {
+///
+/// 返回 Dispatch 事件广播接收器（hub 订阅；容量 256）。
+pub fn spawn(config: crate::config::Config, stats: StatsHandle) -> tokio::sync::broadcast::Receiver<events::DispatchEvent> {
+    let (tx, rx) = tokio::sync::broadcast::channel(256);
     if !config.has_credentials() {
         tracing::info!("缺少 YUWO_APP_ID / YUWO_APP_SECRET，网关保持 not_configured（面板仍可访问）");
         stats.set(|s| s.phase = GatewayPhase::NotConfigured);
-        return;
+        return rx;
     }
     let stats_clone = stats.clone();
     tokio::spawn(async move {
-        run_forever(config, stats_clone).await;
+        run_forever(config, stats_clone, tx).await;
     });
+    rx
 }
 
-/// 重连主循环：连接失败/掉线按指数退避重试；Fatal 错误停机。
-async fn run_forever(config: crate::config::Config, stats: StatsHandle) {
+/// 重连主循环：ReconnectNow 立即重连；Retryable 指数退避；Fatal 停机。
+async fn run_forever(config: crate::config::Config, stats: StatsHandle, tx: tokio::sync::broadcast::Sender<events::DispatchEvent>) {
     let manager = Arc::new(token::AccessTokenManager::new(config.app_id.clone(), config.app_secret.clone()));
+    let session = SessionStore::default();
     let mut backoff = Duration::from_secs(1);
     loop {
         stats.set(|s| {
             s.phase = if s.phase == GatewayPhase::Ready { GatewayPhase::Reconnecting } else { GatewayPhase::Connecting };
         });
-        let result = ws::run_until_closed(&config, &manager, &stats).await;
+        let result = ws::run_until_closed(&config, &manager, &stats, &session, &tx).await;
         match result {
             ws::CloseReason::Fatal(msg) => {
                 tracing::error!("网关致命错误，停止重连: {msg}");
                 stats.set(|s| s.phase = GatewayPhase::Fatal);
                 return;
             }
+            ws::CloseReason::ReconnectNow(msg) => {
+                // 立即重连，退避保持当前值
+                tracing::warn!("网关连接断开（{msg}），立即重连");
+            }
             ws::CloseReason::Retryable(msg) => {
                 tracing::warn!("网关连接断开（{msg}），{:?} 后重连", backoff);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(60));
-            }
-            ws::CloseReason::Resumed => {
-                // Resume 成功：重置退避
-                backoff = Duration::from_secs(1);
             }
         }
     }
@@ -161,5 +218,59 @@ mod tests {
             backoff = (backoff * 2).min(Duration::from_secs(60));
         }
         assert_eq!(seq, vec![1, 2, 4, 8, 16, 32, 60, 60]);
+    }
+
+    #[test]
+    fn connect_action_identify_when_empty() {
+        // F1：空 session → Identify
+        let ctx = SessionCtx::default();
+        assert_eq!(connect_action(&ctx), ConnectAction::Identify);
+    }
+
+    #[test]
+    fn connect_action_resume_with_session_and_seq() {
+        // F1：session_id="sess"、seq=1337 → Resume
+        let ctx = SessionCtx { session_id: Some("sess".into()), last_seq: Some(1337) };
+        assert_eq!(
+            connect_action(&ctx),
+            ConnectAction::Resume { session_id: "sess".into(), seq: 1337 }
+        );
+    }
+
+    #[test]
+    fn connect_action_resume_defaults_seq_zero() {
+        // 有 session_id 但无 seq → seq 取 0
+        let ctx = SessionCtx { session_id: Some("sess".into()), last_seq: None };
+        assert_eq!(
+            connect_action(&ctx),
+            ConnectAction::Resume { session_id: "sess".into(), seq: 0 }
+        );
+    }
+
+    #[test]
+    fn resume_action_serializes_expected_payload() {
+        // Resume payload 断言 {token,session_id,seq}
+        let action = connect_action(&SessionCtx { session_id: Some("sess".into()), last_seq: Some(1337) });
+        let ConnectAction::Resume { session_id, seq } = action else { panic!("应为 Resume") };
+        let payload = serde_json::to_value(events::Resume {
+            token: "QQBot t".into(),
+            session_id: session_id.clone(),
+            seq,
+        })
+        .unwrap();
+        assert_eq!(payload, serde_json::json!({ "token": "QQBot t", "session_id": "sess", "seq": 1337 }));
+    }
+
+    #[tokio::test]
+    async fn session_store_roundtrip() {
+        let store = SessionStore::default();
+        {
+            let mut w = store.write().await;
+            w.session_id = Some("abc".into());
+            w.last_seq = Some(10);
+        }
+        let r = store.read().await;
+        assert_eq!(r.session_id.as_deref(), Some("abc"));
+        assert_eq!(r.last_seq, Some(10));
     }
 }

@@ -62,32 +62,6 @@ pub struct Resume {
     pub seq: u64,
 }
 
-/// op1 心跳的 d 字段：最近一次收到的 s（无则 null）。
-/// （心跳发送直接构造 serde_json::Value，此类型保留作文档对照。）
-#[allow(dead_code)]
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub enum HeartbeatD {
-    Seq(#[serde(deserialize_with = "deserialize_u64_or_null")] Option<u64>),
-}
-
-#[allow(dead_code)]
-fn deserialize_u64_or_null<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v: Option<serde_json::Value> = Option::deserialize(deserializer)?;
-    Ok(match v {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::Number(n)) => n.as_u64(),
-        Some(other) => {
-            return Err(serde::de::Error::custom(format!(
-                "unexpected heartbeat d: {other}"
-            )))
-        }
-    })
-}
-
 /// op10 Hello 的 d 字段。
 #[derive(Debug, Clone, Deserialize)]
 pub struct Hello {

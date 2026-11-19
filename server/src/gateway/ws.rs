@@ -1,19 +1,24 @@
 //! WebSocket 客户端：连接 / op 分发 / 心跳 / Resume / 错误码处置。
 //!
-//! 行为规格（轮次 B 任务书第 5 节）：
+//! 行为规格（轮次 B 第 5 节 + 轮次 C 修复 F1/F2）：
 //! - 状态流：Connecting → HelloReceived → Identifying → Ready → (Reconnecting) / Fatal
-//! - 心跳 interval 取 op10 d.heartbeat_interval（默认 45000ms），d=最近收到的 s（无则 null）
+//! - 心跳 interval 取 op10 d.heartbeat_interval（默认 45000ms），d=最近收到的 s（无则 null）；
+//!   连接中途收到 op10 且周期变化 → ReconnectNow("心跳周期变更")
 //! - 连续 2 个 interval 未收 op11 → 断线重连
-//! - op7 → 立即断开并 Resume；op9 d=true → Resume；op9 d=false / Identify 被拒 / 4006 → 重新 Identify
-//! - 4007/4009 → Resume；4013/4014/4914/4915 → Fatal；4900-4913 → 重连；其余 → 指数退避重连
+//! - Resume 跨重连：session_id/last_seq 存于 SessionStore（gateway/mod.rs），不随单轮连接销毁
+//! - op7 / op9（两种）/ close 4006/4007/4009 → ReconnectNow（上层不退避立即重连）
+//! - 4013/4014/4914/4915 → Fatal；4900-4913 及其余 → Retryable（上层指数退避）
+//! - RESUMED → 置 Ready 后继续读（不断开）
 
 use super::events::{self, op, DispatchEvent, Identify, OpPayload, Ready, Resume};
-use super::{GatewayPhase, StatsHandle};
+use super::{connect_action, current_heartbeat_interval, set_current_heartbeat_interval, ConnectAction, GatewayPhase, SessionStore, StatsHandle};
+use crate::api::RestClient;
 use crate::config::Config;
 use crate::gateway::token::AccessTokenManager;
 use futures_util::{SinkExt, StreamExt};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 
 /// 单轮连接结束的原因。
@@ -23,22 +28,19 @@ pub enum CloseReason {
     Fatal(String),
     /// 可重试：上层按指数退避重连
     Retryable(String),
-    /// Resume 成功恢复，重置退避
-    Resumed,
-}
-
-/// 会话上下文（本轮仅存内存，重启重新 Identify）。
-#[derive(Default)]
-struct SessionCtx {
-    session_id: Option<String>,
-    last_seq: Option<u64>,
+    /// 立即重连：上层不退避直接重连（op7/op9/4006/4007/4009）
+    ReconnectNow(String),
 }
 
 /// 单轮连接直到断开。返回断开原因供上层决策。
+///
+/// `session` 跨重连共享（F1）；`events_tx` 向 hub 广播 Dispatch 事件。
 pub async fn run_until_closed(
     _config: &Config,
     tokens: &Arc<AccessTokenManager>,
     stats: &StatsHandle,
+    session: &SessionStore,
+    events_tx: &broadcast::Sender<DispatchEvent>,
 ) -> CloseReason {
     // 1. 拿 token（失败按可重试处理，除凭据错误外）
     let token = match tokens.get().await {
@@ -55,9 +57,13 @@ pub async fn run_until_closed(
         }
     };
 
-    // 2. 获取 gateway 地址
-    let gateway_url = match get_gateway_with(crate::gateway::token::API_BASE, &token).await {
-        Ok(u) => u,
+    // 2. 获取 gateway 地址（复用 token 管理器同源的 REST 通道）
+    let rest = RestClient::new(Arc::clone(tokens));
+    let gateway_url = match rest.get("/gateway").await {
+        Ok(v) => match v["url"].as_str() {
+            Some(u) => u.to_string(),
+            None => return CloseReason::Retryable(format!("gateway 响应缺少 url: {v}")),
+        },
         Err(e) => return CloseReason::Retryable(format!("获取 gateway 失败: {e}")),
     };
 
@@ -69,51 +75,63 @@ pub async fn run_until_closed(
     };
     tracing::info!("WS 已连接: {}", redact_url(&gateway_url));
 
-    let mut session = SessionCtx::default();
-
     // 4. 等 op10 Hello
     let hello = match expect_hello(&mut ws).await {
         Ok(h) => h,
         Err(e) => return CloseReason::Retryable(format!("等待 Hello 失败: {e}")),
     };
     let heartbeat_interval = Duration::from_millis(hello.heartbeat_interval);
+    set_current_heartbeat_interval(hello.heartbeat_interval);
     let mut last_ack = std::time::Instant::now();
     stats.set(|s| s.phase = GatewayPhase::HelloReceived);
     tracing::info!("收到 Hello，心跳周期 {}ms", hello.heartbeat_interval);
 
-    // 5. Identify（有 session 则 Resume）
-    let identify_d = match &session.session_id {
-        Some(sid) => {
+    // 5. Identify / Resume（F1：从跨重连 store 读取会话）
+    let connect = connect_action(&*session.read().await);
+    let (identify_op, identify_d) = match &connect {
+        ConnectAction::Resume { session_id, seq } => {
             stats.set(|s| s.phase = GatewayPhase::Reconnecting);
-            serde_json::to_value(Resume {
-                token: format!("QQBot {token}"),
-                session_id: sid.clone(),
-                seq: session.last_seq.unwrap_or(0),
-            })
-            .expect("resume 序列化")
+            (
+                op::RESUME,
+                serde_json::to_value(Resume {
+                    token: format!("QQBot {token}"),
+                    session_id: session_id.clone(),
+                    seq: *seq,
+                })
+                .expect("resume 序列化"),
+            )
         }
-        None => {
+        ConnectAction::Identify => {
             stats.set(|s| s.phase = GatewayPhase::Identifying);
-            serde_json::to_value(Identify {
-                token: format!("QQBot {token}"),
-                intents: events::intents::SUBSCRIBED,
-                shard: [0, 1],
-                properties: events::IdentifyProperties {
-                    os: std::env::consts::OS.into(),
-                    browser: "yuwo".into(),
-                    device: "yuwo".into(),
-                },
-            })
-            .expect("identify 序列化")
+            (
+                op::IDENTIFY,
+                serde_json::to_value(Identify {
+                    token: format!("QQBot {token}"),
+                    intents: events::intents::SUBSCRIBED,
+                    shard: [0, 1],
+                    properties: events::IdentifyProperties {
+                        os: std::env::consts::OS.into(),
+                        browser: "yuwo".into(),
+                        device: "yuwo".into(),
+                    },
+                })
+                .expect("identify 序列化"),
+            )
         }
     };
-    let identify_op = if session.session_id.is_some() { op::RESUME } else { op::IDENTIFY };
-    if let Err(e) = ws.send(Message::Text(serde_json::to_string(&OpPayload { op: identify_op, d: Some(identify_d), s: None, t: None }).unwrap().into())).await {
+    if let Err(e) = ws
+        .send(Message::Text(
+            serde_json::to_string(&OpPayload { op: identify_op, d: Some(identify_d), s: None, t: None })
+                .unwrap()
+                .into(),
+        ))
+        .await
+    {
         return CloseReason::Retryable(format!("发送 Identify/Resume 失败: {e}"));
     }
     tracing::info!("已发送 {}", if identify_op == op::IDENTIFY { "Identify" } else { "Resume" });
 
-    // 6. 心跳任务 + 读循环
+    // 6. 心跳 + 读循环
     let mut heartbeat_tick = tokio::time::interval(heartbeat_interval);
     heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat_tick.tick().await; // 第一个 tick 立即返回，跳过
@@ -125,7 +143,7 @@ pub async fn run_until_closed(
                 if last_ack.elapsed() > heartbeat_interval * 2 {
                     break CloseReason::Retryable("连续 2 个心跳周期未收到 ACK".into());
                 }
-                let d = session.last_seq.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null);
+                let d = session.read().await.last_seq.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null);
                 let frame = serde_json::to_string(&OpPayload { op: op::HEARTBEAT, d: Some(d), s: None, t: None }).unwrap();
                 if let Err(e) = ws.send(Message::Text(frame.into())).await {
                     break CloseReason::Retryable(format!("发送心跳失败: {e}"));
@@ -139,11 +157,11 @@ pub async fn run_until_closed(
                     Some(Err(e)) => break CloseReason::Retryable(format!("WS 读错误: {e}")),
                     None => break CloseReason::Retryable("WS 流已关闭".into()),
                 };
-                match handle_message(msg, &mut session, stats) {
+                match handle_message(msg, session, stats, events_tx).await {
                     HandleResult::Continue => {}
                     HandleResult::Ack => last_ack = std::time::Instant::now(),
-                    HandleResult::Resumed => break CloseReason::Resumed,
-                    HandleResult::ReconnectNow(msg) => break CloseReason::Retryable(msg),
+                    HandleResult::HeartbeatChanged => break CloseReason::ReconnectNow("心跳周期变更".into()),
+                    HandleResult::ReconnectNow(msg) => break CloseReason::ReconnectNow(msg),
                     HandleResult::Fatal(msg) => break CloseReason::Fatal(msg),
                 }
             }
@@ -158,13 +176,18 @@ enum HandleResult {
     Continue,
     /// 收到 Heartbeat ACK
     Ack,
-    /// RESUMED 确认
-    Resumed,
+    /// 连接中途收到 op10 且心跳周期变化（F2）
+    HeartbeatChanged,
     ReconnectNow(String),
     Fatal(String),
 }
 
-fn handle_message(msg: Message, session: &mut SessionCtx, stats: &StatsHandle) -> HandleResult {
+async fn handle_message(
+    msg: Message,
+    session: &SessionStore,
+    stats: &StatsHandle,
+    events_tx: &broadcast::Sender<DispatchEvent>,
+) -> HandleResult {
     let text = match msg {
         Message::Text(t) => t,
         Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => return HandleResult::Continue,
@@ -185,14 +208,16 @@ fn handle_message(msg: Message, session: &mut SessionCtx, stats: &StatsHandle) -
         op::DISPATCH => {
             let t = payload.t.clone().unwrap_or_default();
             if let Some(seq) = payload.s {
-                session.last_seq = Some(seq);
+                session.write().await.last_seq = Some(seq);
             }
             match t.as_str() {
                 "READY" => {
                     match payload.d.as_ref().and_then(|d| serde_json::from_value::<Ready>(d.clone()).ok()) {
                         Some(ready) => {
                             tracing::info!("READY：session={} user={}", ready.session_id, ready.user.username);
-                            session.session_id = Some(ready.session_id);
+                            let mut ctx = session.write().await;
+                            ctx.session_id = Some(ready.session_id);
+                            drop(ctx);
                             stats.set(|s| s.phase = GatewayPhase::Ready);
                         }
                         None => tracing::debug!("READY 事件解析失败（忽略）"),
@@ -200,9 +225,10 @@ fn handle_message(msg: Message, session: &mut SessionCtx, stats: &StatsHandle) -
                     HandleResult::Continue
                 }
                 "RESUMED" => {
+                    // F1：恢复成功后继续正常读流，不再断开
                     tracing::info!("RESUMED：会话已恢复");
                     stats.set(|s| s.phase = GatewayPhase::Ready);
-                    HandleResult::Resumed
+                    HandleResult::Continue
                 }
                 other => {
                     // 事件计数与时间戳
@@ -210,7 +236,7 @@ fn handle_message(msg: Message, session: &mut SessionCtx, stats: &StatsHandle) -
                         s.events_received += 1;
                         s.last_event_at = Some(std::time::SystemTime::now());
                     });
-                    match events::parse_dispatch(other, &payload.d.clone().unwrap_or(serde_json::Value::Null)) {
+                    let event = match events::parse_dispatch(other, &payload.d.clone().unwrap_or(serde_json::Value::Null)) {
                         Some(DispatchEvent::GroupAtMessage(m)) => {
                             // 摘要日志：不打印完整消息内容
                             tracing::info!(
@@ -219,6 +245,7 @@ fn handle_message(msg: Message, session: &mut SessionCtx, stats: &StatsHandle) -
                                 m.author.member_openid.as_deref().unwrap_or("?"),
                                 m.content.chars().count()
                             );
+                            DispatchEvent::GroupAtMessage(m)
                         }
                         Some(DispatchEvent::C2cMessage(m)) => {
                             tracing::info!(
@@ -226,14 +253,23 @@ fn handle_message(msg: Message, session: &mut SessionCtx, stats: &StatsHandle) -
                                 m.author.user_openid.as_deref().unwrap_or("?"),
                                 m.content.chars().count()
                             );
+                            DispatchEvent::C2cMessage(m)
                         }
                         Some(DispatchEvent::Other { event, .. }) => {
-                            tracing::debug!("未解析事件 {}: {}", event, truncate(&serde_json::to_string(&payload.d).unwrap_or_default(), 300));
+                            tracing::debug!(
+                                "未解析事件 {}: {}",
+                                event,
+                                truncate(&serde_json::to_string(&payload.d).unwrap_or_default(), 300)
+                            );
+                            DispatchEvent::Other { event, payload: payload.d.clone().unwrap_or(serde_json::Value::Null) }
                         }
                         None => {
                             tracing::debug!("最小集事件解析失败（忽略）: {}", truncate(&text, 300));
+                            return HandleResult::Continue;
                         }
-                    }
+                    };
+                    // 广播给 hub（无订阅者/已满忽略）
+                    let _ = events_tx.send(event);
                     HandleResult::Continue
                 }
             }
@@ -253,17 +289,26 @@ fn handle_message(msg: Message, session: &mut SessionCtx, stats: &StatsHandle) -
                 HandleResult::ReconnectNow("op9 可恢复".into())
             } else {
                 tracing::info!("op9 Invalid Session：需重新 Identify");
-                session.session_id = None;
-                session.last_seq = None;
+                let mut ctx = session.write().await;
+                ctx.session_id = None;
+                ctx.last_seq = None;
+                drop(ctx);
                 HandleResult::ReconnectNow("op9 需重新 Identify".into())
             }
         }
         op::HELLO => {
-            // 重连后可能再次收到 Hello：更新心跳周期
-            if let Some(d) = payload.d.and_then(|d| serde_json::from_value::<events::Hello>(d).ok()) {
-                tracing::debug!("重连收到 Hello，心跳周期 {}ms", d.heartbeat_interval);
+            // F2：连接中途收到 op10 且周期变化 → 立即重连，以新周期重建心跳
+            match payload.d.and_then(|d| serde_json::from_value::<events::Hello>(d).ok()) {
+                Some(h) => {
+                    tracing::info!("收到 op10，心跳周期 {}ms", h.heartbeat_interval);
+                    if h.heartbeat_interval != current_heartbeat_interval() {
+                        HandleResult::HeartbeatChanged
+                    } else {
+                        HandleResult::Continue
+                    }
+                }
+                None => HandleResult::Continue,
             }
-            HandleResult::Continue
         }
         other => {
             tracing::debug!("未处理 op={other}");
@@ -276,14 +321,10 @@ fn handle_message(msg: Message, session: &mut SessionCtx, stats: &StatsHandle) -
 fn classify_close_raw(code: u16, reason: String) -> HandleResult {
     let msg = format!("WS 关闭 code={code} reason={reason}");
     match code {
-        // 4007 seq 错 → Resume；4009 连接过期 → Resume
-        4007 | 4009 => {
-            tracing::info!("{msg} → Resume");
-            HandleResult::ReconnectNow(msg)
-        }
-        // 4006 无效 session → 重新 Identify（丢弃 session）
-        4006 => {
-            tracing::info!("{msg} → 重新 Identify");
+        // 4007 seq 错 → Resume；4009 连接过期 → Resume；4006 无效 session → 重新 Identify
+        // 三者都走 ReconnectNow（4006 由调用方清空 store）
+        4006 | 4007 | 4009 => {
+            tracing::info!("{msg} → 立即重连");
             HandleResult::ReconnectNow(msg)
         }
         // 致命：intent 无效/无权限、机器人下架/封禁
@@ -291,31 +332,12 @@ fn classify_close_raw(code: u16, reason: String) -> HandleResult {
             tracing::error!("{msg} → 致命，停止重连");
             HandleResult::Fatal(msg)
         }
-        // 4900-4913 内部错误 → 重连
-        4900..=4913 => {
-            tracing::warn!("{msg} → 内部错误，重连");
-            HandleResult::ReconnectNow(msg)
-        }
-        // 其余（含正常关闭 1000/1001 等）→ 指数退避重连
+        // 其余（含 4900-4913 内部错误、正常关闭 1000/1001 等）→ 指数退避重连
         _ => {
             tracing::warn!("{msg} → 退避重连");
             HandleResult::ReconnectNow(msg)
         }
     }
-}
-
-/// 实际使用的 gateway 获取（带 token）。
-#[allow(dead_code)]
-async fn get_gateway_with(base: &str, token: &str) -> Result<String, String> {
-    let url = format!("{base}/gateway");
-    let resp = reqwest::Client::new()
-        .get(&url)
-        .header("Authorization", format!("QQBot {token}"))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    body["url"].as_str().map(|s| s.to_string()).ok_or_else(|| format!("gateway 响应缺少 url: {body}"))
 }
 
 async fn expect_hello(
@@ -344,20 +366,20 @@ fn redact_url(url: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use super::super::SessionCtx;
     use super::*;
 
     #[test]
     fn close_code_classification_matches_spec() {
-        // 4007/4009 → Resume（重连）
-        assert!(matches!(classify_close_raw(4007, String::new()), HandleResult::ReconnectNow(_)));
-        assert!(matches!(classify_close_raw(4009, String::new()), HandleResult::ReconnectNow(_)));
-        // 4006 → 重新 Identify（也是重连路径，session 由调用方丢弃）
-        assert!(matches!(classify_close_raw(4006, String::new()), HandleResult::ReconnectNow(_)));
+        // 4006/4007/4009 → ReconnectNow（4006 由调用方清空 store）
+        for c in [4006u16, 4007, 4009] {
+            assert!(matches!(classify_close_raw(c, String::new()), HandleResult::ReconnectNow(_)));
+        }
         // 致命
         for c in [4013u16, 4014, 4914, 4915] {
             assert!(matches!(classify_close_raw(c, String::new()), HandleResult::Fatal(_)), "code {c} 应为 Fatal");
         }
-        // 4900-4913 → 重连
+        // 4900-4913 → 退避重连
         for c in [4900u16, 4905, 4913] {
             assert!(matches!(classify_close_raw(c, String::new()), HandleResult::ReconnectNow(_)));
         }
@@ -388,58 +410,109 @@ mod tests {
         assert_eq!(v, serde_json::json!({ "token": "QQBot t", "session_id": "sess", "seq": 1337 }));
     }
 
-    #[test]
-    fn dispatch_updates_seq_and_counts() {
-        let mut session = SessionCtx::default();
+    #[tokio::test]
+    async fn dispatch_updates_seq_and_counts() {
+        let session = SessionStore::default();
         let stats = StatsHandle::new();
+        let (tx, _rx) = broadcast::channel(16);
         let frame = serde_json::json!({ "op": 0, "s": 42, "t": "GROUP_AT_MESSAGE_CREATE", "d": {
             "id": "m1", "author": { "member_openid": "MEMBER1" }, "content": "hi",
             "group_openid": "GROUP1"
         }});
-        let res = handle_message(Message::Text(frame.to_string().into()), &mut session, &stats);
+        let res = handle_message(Message::Text(frame.to_string().into()), &session, &stats, &tx).await;
         assert!(matches!(res, HandleResult::Continue));
-        assert_eq!(session.last_seq, Some(42));
+        assert_eq!(session.read().await.last_seq, Some(42));
         assert_eq!(stats.get().events_received, 1);
         assert!(stats.get().last_event_at.is_some());
     }
 
-    #[test]
-    fn malformed_frame_does_not_panic() {
-        let mut session = SessionCtx::default();
+    #[tokio::test]
+    async fn malformed_frame_does_not_panic() {
+        let session = SessionStore::default();
         let stats = StatsHandle::new();
-        let res = handle_message(Message::Text("not-json".into()), &mut session, &stats);
+        let (tx, _rx) = broadcast::channel(16);
+        let res = handle_message(Message::Text("not-json".into()), &session, &stats, &tx).await;
         assert!(matches!(res, HandleResult::Continue));
         assert_eq!(stats.get().events_received, 0);
     }
 
-    #[test]
-    fn op9_false_clears_session() {
-        let mut session = SessionCtx { session_id: Some("s".into()), last_seq: Some(9) };
+    #[tokio::test]
+    async fn op9_false_clears_store() {
+        let session = SessionStore::new(SessionCtx { session_id: Some("s".into()), last_seq: Some(9) });
         let stats = StatsHandle::new();
+        let (tx, _rx) = broadcast::channel(16);
         let frame = serde_json::json!({ "op": 9, "d": false });
-        let _ = handle_message(Message::Text(frame.to_string().into()), &mut session, &stats);
-        assert!(session.session_id.is_none());
-        assert!(session.last_seq.is_none());
+        let _ = handle_message(Message::Text(frame.to_string().into()), &session, &stats, &tx).await;
+        let ctx = session.read().await;
+        assert!(ctx.session_id.is_none());
+        assert!(ctx.last_seq.is_none());
     }
 
-    #[test]
-    fn heartbeat_ack_detected() {
-        let mut session = SessionCtx::default();
+    #[tokio::test]
+    async fn resumed_event_is_continue_and_ready() {
+        // F1：RESUMED → Continue（不断开），phase=Ready
+        let session = SessionStore::new(SessionCtx { session_id: Some("s".into()), last_seq: Some(3) });
         let stats = StatsHandle::new();
+        let (tx, mut rx) = broadcast::channel(16);
+        let frame = serde_json::json!({ "op": 0, "s": 4, "t": "RESUMED", "d": {} });
+        let res = handle_message(Message::Text(frame.to_string().into()), &session, &stats, &tx).await;
+        assert!(matches!(res, HandleResult::Continue), "RESUMED 不应断开连接");
+        assert_eq!(stats.get().phase, GatewayPhase::Ready);
+        assert_eq!(session.read().await.last_seq, Some(4));
+        // RESUMED 不应作为业务事件广播
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn hello_with_changed_interval_requests_reconnect() {
+        // F2：连接中途 op10 且周期与当前不同 → HeartbeatChanged
+        let session = SessionStore::default();
+        let stats = StatsHandle::new();
+        let (tx, _rx) = broadcast::channel(16);
+        let frame = serde_json::json!({ "op": 10, "d": { "heartbeat_interval": 30000 } });
+        let res = handle_message(Message::Text(frame.to_string().into()), &session, &stats, &tx).await;
+        assert!(matches!(res, HandleResult::HeartbeatChanged));
+        // 相同周期 → Continue
+        set_current_heartbeat_interval(30_000);
+        let frame2 = serde_json::json!({ "op": 10, "d": { "heartbeat_interval": 30000 } });
+        let res2 = handle_message(Message::Text(frame2.to_string().into()), &session, &stats, &tx).await;
+        assert!(matches!(res2, HandleResult::Continue));
+        set_current_heartbeat_interval(45_000);
+    }
+
+    #[tokio::test]
+    async fn dispatch_event_is_broadcast() {
+        let session = SessionStore::default();
+        let stats = StatsHandle::new();
+        let (tx, mut rx) = broadcast::channel(16);
+        let frame = serde_json::json!({ "op": 0, "s": 7, "t": "C2C_MESSAGE_CREATE", "d": {
+            "id": "m2", "author": { "user_openid": "USER1" }, "content": "hello"
+        }});
+        let _ = handle_message(Message::Text(frame.to_string().into()), &session, &stats, &tx).await;
+        let ev = rx.try_recv().expect("应广播事件");
+        assert!(matches!(ev, DispatchEvent::C2cMessage(_)));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_ack_detected() {
+        let session = SessionStore::default();
+        let stats = StatsHandle::new();
+        let (tx, _rx) = broadcast::channel(16);
         let frame = serde_json::json!({ "op": 11 });
-        let res = handle_message(Message::Text(frame.to_string().into()), &mut session, &stats);
+        let res = handle_message(Message::Text(frame.to_string().into()), &session, &stats, &tx).await;
         assert!(matches!(res, HandleResult::Ack));
     }
 
-    #[test]
-    fn close_frame_classified() {
-        let mut session = SessionCtx::default();
+    #[tokio::test]
+    async fn close_frame_classified() {
+        let session = SessionStore::default();
         let stats = StatsHandle::new();
+        let (tx, _rx) = broadcast::channel(16);
         let close = Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
             code: 4014u16.into(),
             reason: "intent 无权限".into(),
         }));
-        let res = handle_message(close, &mut session, &stats);
+        let res = handle_message(close, &session, &stats, &tx).await;
         assert!(matches!(res, HandleResult::Fatal(_)));
     }
 }

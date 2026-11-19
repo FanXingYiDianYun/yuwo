@@ -153,6 +153,9 @@ impl AccessTokenManager {
     }
 
     /// 单飞刷新：拿到 refresh_lock 的协程真正请求接口，其余等 watch 通知。
+    ///
+    /// F3：generation 语义 = "完成的刷新尝试计数"，成功/失败均 +1 并通知；
+    /// 失败不写 state——等待者唤醒后若 state 不可用立即返回错误，不再干等 30s。
     async fn refresh_and_wait(&self) -> Result<String, TokenError> {
         let gen_before = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         // 拿锁的人负责刷新
@@ -161,24 +164,29 @@ impl AccessTokenManager {
             match &result {
                 Ok(st) => {
                     *self.state.write().await = Some(st.clone());
-                    self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let _ = self.refreshed_tx.send(self.generation.load(std::sync::atomic::Ordering::SeqCst));
                 }
                 Err(_) => {
-                    // 失败不 bump generation；等待者自己重试
+                    // 失败不写 state，等待者据此立即失败
                 }
             }
+            // 无论成败：完成一次尝试，通知等待者
+            self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.refreshed_tx.send(self.generation.load(std::sync::atomic::Ordering::SeqCst));
             return result.map(|st| st.access_token);
         }
-        // 没拿到锁：等刷新完成通知（带超时，避免死等）
+        // 没拿到锁：等刷新完成通知；唤醒后 state 可用则取用，不可用立即失败
         let mut rx = self.refreshed_rx.clone();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if self.generation.load(std::sync::atomic::Ordering::SeqCst) > gen_before
-                && let Some(st) = self.state.read().await.as_ref()
-                    && st.usable(Instant::now()) {
-                        return Ok(st.access_token.clone());
-                    }
+            if self.generation.load(std::sync::atomic::Ordering::SeqCst) > gen_before {
+                // 一次刷新尝试已完成：可用则返回；不可用立即报错
+                if let Some(st) = self.state.read().await.as_ref()
+                    && st.usable(Instant::now())
+                {
+                    return Ok(st.access_token.clone());
+                }
+                return Err(TokenError::Other { code: -1, message: "token 刷新失败（见刷新方日志）".into() });
+            }
             if Instant::now() >= deadline {
                 return Err(TokenError::Other { code: -1, message: "等待 token 刷新超时".into() });
             }
@@ -261,6 +269,33 @@ mod tests {
         // 已过期
         let st3 = TokenState { access_token: "t".into(), expires_at: now - Duration::from_secs(1) };
         assert!(!st3.usable(now));
+    }
+
+    #[tokio::test]
+    async fn waiter_fails_immediately_after_failed_refresh() {
+        // F3：刷新失败也要通知等待者；等待者发现 state 不可用应立即失败，而非干等 30s
+        let mgr = AccessTokenManager::new("app".into(), "<redacted>".into());
+        // 直接操纵内部：state 保持 None，generation 已 +1（模拟一次失败刷新完成）
+        mgr.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = mgr.refreshed_tx.send(1);
+        let started = Instant::now();
+        let r = mgr.get().await;
+        assert!(r.is_err(), "state 不可用应立即返回错误");
+        assert!(started.elapsed() < Duration::from_secs(5), "不应干等 30s");
+    }
+
+    #[tokio::test]
+    async fn waiter_gets_token_after_successful_refresh() {
+        let mgr = AccessTokenManager::new("app".into(), "<redacted>".into());
+        *mgr.state.write().await = Some(TokenState {
+            access_token: "tok".into(),
+            expires_at: Instant::now() + Duration::from_secs(600),
+        });
+        mgr.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = mgr.refreshed_tx.send(1);
+        // gen_before=0 → 通知后代数 1 > 0 → state 可用 → 返回 token
+        let r = mgr.get().await;
+        assert_eq!(r.unwrap(), "tok");
     }
 
     #[test]
