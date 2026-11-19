@@ -1,0 +1,47 @@
+# yuwo · 鱼窝
+
+以 QQ 官方 Bot API（WebSocket）为接入、纯 Rust 后端的模块化 AI 陪伴机器人。
+
+## 特性（当前阶段）
+
+- [x] QQ 官方 Bot WebSocket 网关接入：Access Token 管理（到期自动刷新）、Gateway 状态机（Hello/Identify/心跳/Resume/自动重连/致命错误停机）
+- [x] Rust 后端（tokio + axum）与 Vue3 Web 面板骨架
+
+## 快速开始（开发）
+
+前置：Rust（>=1.75）、Node.js（>=20）、pnpm。
+
+```bash
+# 后端
+cd server
+cp .env.example .env   # 填入你的 AppID / AppSecret
+cargo run
+
+# 前端
+cd web
+pnpm install
+pnpm dev               # 代理到 http://127.0.0.1:8787
+```
+
+生产：`cd web && pnpm build`，产物在 `web/dist`，由 server 静态托管。
+
+## 配置
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `YUWO_APP_ID` | （空） | QQ 开放平台机器人 AppID |
+| `YUWO_APP_SECRET` | （空） | QQ 开放平台机器人 AppSecret，切勿泄露 |
+| `YUWO_LISTEN` | `127.0.0.1:8787` | HTTP 面板监听地址 |
+| `YUWO_DATA_DIR` | `./data` | 本地数据目录（SQLite 等） |
+
+## 路线图
+
+- [x] WebSocket 网关接入
+- [ ] 会话与消息流转
+- [ ] 人格 / 记忆 / 心情
+- [ ] 模块系统
+- [ ] 管理面板全量页面
+
+## 许可证
+
+MIT
