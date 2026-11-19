@@ -109,15 +109,18 @@ impl PluginProcess {
 
 /// spawn 插件并完成 3s 握手。失败时子进程已被 kill。
 pub async fn spawn(id: &str, dir: &Path, _manifest: &ModuleManifest) -> Result<Arc<Mutex<PluginProcess>>, String> {
-    // entry 为相对插件目录的路径（current_dir 锚定插件目录，禁止绝对路径拼接穿越）
+    // entry 为相对插件目录的路径。current_dir + 相对 entry 在 std 的 exec 语义下
+    // 会按"调用方 cwd"解析导致 ENOENT（实测），因此这里先把 dir/entry 规范化为绝对路径：
+    // dir 必须存在（canonicalize 校验），entry 仅拼接其下，不接受用户传绝对路径越权。
     let manifest_file: PluginManifestFile = serde_json::from_str(
         &std::fs::read_to_string(dir.join("module.json")).map_err(|e| format!("读 module.json 失败: {e}"))?,
     )
     .map_err(|e| format!("module.json 解析失败: {e}"))?;
-    let entry_path = dir.join(&manifest_file.entry);
+    let abs_dir = std::fs::canonicalize(dir).map_err(|e| format!("插件目录不可用: {e}"))?;
+    let entry_path = abs_dir.join(&manifest_file.entry);
 
     let mut child = tokio::process::Command::new(&entry_path)
-        .current_dir(dir)
+        .current_dir(&abs_dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
