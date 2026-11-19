@@ -60,7 +60,12 @@ impl LlmClient {
         if !self.configured() {
             return Err(LlmError::NotConfigured);
         }
-        let url = format!("{}/chat/completions", self.base_url);
+        // OpenAI 兼容惯例：base 以 /v1 结尾时直接拼；否则补 /v1（官方 api.deepseek.com 即此形态）
+        let url = if self.base_url.ends_with("/v1") {
+            format!("{}/chat/completions", self.base_url)
+        } else {
+            format!("{}/v1/chat/completions", self.base_url)
+        };
         let body = serde_json::json!({
             "model": self.model,
             "messages": messages,
@@ -111,7 +116,7 @@ mod tests {
     async fn complete_parses_content_and_sends_expected_shape() {
         // 本地 mock：校验 Authorization 头、body 结构与顺序
         let app = Router::new().route(
-            "/chat/completions",
+            "/v1/chat/completions",
             post(|headers: axum::http::HeaderMap, Json(body): Json<serde_json::Value>| async move {
                 assert!(headers["authorization"].to_str().unwrap().starts_with("Bearer "));
                 assert_eq!(body["model"], "test-model");
@@ -137,7 +142,7 @@ mod tests {
     #[tokio::test]
     async fn non_200_is_error() {
         let app = Router::new().route(
-            "/chat/completions",
+            "/v1/chat/completions",
             post(|| async { (axum::http::StatusCode::UNAUTHORIZED, "bad key") }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
