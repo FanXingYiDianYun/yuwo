@@ -92,11 +92,13 @@ pub struct GatewayStats {
     pub phase: GatewayPhase,
     pub last_event_at: Option<std::time::SystemTime>,
     pub events_received: u64,
+    /// 累计发送气泡数（hub 写）
+    pub messages_sent: u64,
 }
 
 impl Default for GatewayStats {
     fn default() -> Self {
-        Self { phase: GatewayPhase::NotConfigured, last_event_at: None, events_received: 0 }
+        Self { phase: GatewayPhase::NotConfigured, last_event_at: None, events_received: 0, messages_sent: 0 }
     }
 }
 
