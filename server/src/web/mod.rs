@@ -5,7 +5,6 @@ use axum::extract::{Query, State};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Serialize;
 use std::path::PathBuf;
 
 /// GET /api/state 响应。
@@ -75,6 +74,9 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/access/log", get(access_log))
         .route("/api/chatlog/dates", get(chatlog_dates))
         .route("/api/chatlog", get(chatlog_query))
+        .route("/api/persona", get(get_persona).put(put_persona))
+        .route("/api/policy/boundary", get(get_boundary).put(put_boundary))
+        .route("/api/policy/cleaning", get(get_cleaning).put(put_cleaning))
         .with_state(state);
 
     let static_router = if web_dist.exists() {
@@ -266,6 +268,60 @@ async fn chatlog_dates(State(state): State<std::sync::Arc<AppState>>) -> Json<se
     Json(serde_json::json!({ "dates": dates }))
 }
 
+/// GET/PUT persona / boundary 的文本包装。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TextBody {
+    pub content: String,
+}
+
+const PERSONA_MAX_CHARS: usize = 32768;
+const BOUNDARY_MAX_CHARS: usize = 16384;
+
+async fn get_persona(State(state): State<std::sync::Arc<AppState>>) -> Json<TextBody> {
+    Json(TextBody { content: state.policies.read_persona() })
+}
+
+async fn put_persona(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<TextBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    if body.content.chars().count() > PERSONA_MAX_CHARS {
+        return Err((axum::http::StatusCode::BAD_REQUEST, format!("人格卡过长（上限 {PERSONA_MAX_CHARS} 字符）")));
+    }
+    state.policies.write_persona(&body.content).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn get_boundary(State(state): State<std::sync::Arc<AppState>>) -> Json<TextBody> {
+    Json(TextBody { content: state.policies.read_boundary() })
+}
+
+async fn put_boundary(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<TextBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    if body.content.chars().count() > BOUNDARY_MAX_CHARS {
+        return Err((axum::http::StatusCode::BAD_REQUEST, format!("行为边界过长（上限 {BOUNDARY_MAX_CHARS} 字符）")));
+    }
+    state.policies.write_boundary(&body.content).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn get_cleaning(State(state): State<std::sync::Arc<AppState>>) -> Json<TextBody> {
+    Json(TextBody { content: state.policies.read_cleaning_raw() })
+}
+
+async fn put_cleaning(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<TextBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let cfg: crate::policies::cleaning::CleaningConfig = serde_json::from_str(&body.content)
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, format!("JSON 解析失败: {e}")))?;
+    cfg.validate().map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+    state.policies.write_cleaning(&body.content).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ChatlogQuery {
     pub date: String,
@@ -319,7 +375,7 @@ async fn chatlog_query(
     Ok(Json(serde_json::json!({ "date": q.date, "total": total, "rows": rows })))
 }
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 mod tests {
@@ -354,6 +410,7 @@ mod tests {
                 crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()),
             ))),
             store,
+            std::sync::Arc::new(crate::policies::PolicyStore::new(&dir)),
         ))
     }
 
@@ -500,6 +557,107 @@ mod tests {
         // 未知日期 → 404
         let resp = reqwest::get(format!("{base}/api/chatlog?date=2020-01-01")).await.unwrap();
         assert_eq!(resp.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn persona_endpoints_roundtrip_and_limit() {
+        let state = test_state();
+        let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        // seeding 后 GET 回默认内容
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/persona")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["content"], crate::policies::DEFAULT_PERSONA);
+
+        // PUT 超长 → 400
+        let long = "x".repeat(32769);
+        let resp = reqwest::Client::new()
+            .put(format!("{base}/api/persona"))
+            .json(&serde_json::json!({ "content": long }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+
+        // PUT 合法 → 200 且 GET 回读一致
+        let resp = reqwest::Client::new()
+            .put(format!("{base}/api/persona"))
+            .json(&serde_json::json!({ "content": "自定义人格" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/persona")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["content"], "自定义人格");
+    }
+
+    #[tokio::test]
+    async fn cleaning_endpoints_validate() {
+        let state = test_state();
+        let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        // seeding 后 GET 回默认
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/policy/cleaning")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["content"], crate::policies::DEFAULT_CLEANING);
+
+        // 非法 JSON → 400
+        let resp = reqwest::Client::new()
+            .put(format!("{base}/api/policy/cleaning"))
+            .json(&serde_json::json!({ "content": "not-json" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+
+        // 非法正则 → 400
+        let bad_json = serde_json::json!({
+            "leak_guard": true,
+            "replacements": [{ "from": "( unclosed", "to": "t", "regex": true }]
+        }).to_string();
+        let resp = reqwest::Client::new()
+            .put(format!("{base}/api/policy/cleaning"))
+            .json(&serde_json::json!({ "content": bad_json }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+
+        // 合法 → 200 且文件已写（GET 回读一致）
+        let valid = r#"{"leak_guard":true,"replacements":[{"from":"咕","to":"呱","regex":false}]}"#;
+        let resp = reqwest::Client::new()
+            .put(format!("{base}/api/policy/cleaning"))
+            .json(&serde_json::json!({ "content": valid }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/policy/cleaning")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["content"], valid);
+    }
+
+    #[tokio::test]
+    async fn boundary_endpoints_roundtrip_and_limit() {
+        let state = test_state();
+        let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/policy/boundary")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["content"], crate::policies::DEFAULT_BOUNDARY);
+
+        let long = "x".repeat(16385);
+        let resp = reqwest::Client::new()
+            .put(format!("{base}/api/policy/boundary"))
+            .json(&serde_json::json!({ "content": long }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+
+        let resp = reqwest::Client::new()
+            .put(format!("{base}/api/policy/boundary"))
+            .json(&serde_json::json!({ "content": "自定义边界" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/policy/boundary")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["content"], "自定义边界");
     }
 
     #[test]

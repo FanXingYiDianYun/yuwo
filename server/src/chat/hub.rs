@@ -7,12 +7,10 @@ use crate::api::message::{send_c2c, send_group, SendMessageBody};
 use crate::chat::access::{AccessPolicy, Decision};
 use crate::chat::llm::{ChatTurn, LlmError};
 use crate::chat::reply::parse_reply;
+use crate::policies::compose_system;
 use crate::chat::session::{ChatId, ChatMessage, Role};
 use crate::gateway::events::DispatchEvent;
 use crate::state::{AccessLogEntry, AppState};
-
-/// 本轮 system 常量（E 轮替换为可编辑人格系统）。
-const SYSTEM_PROMPT: &str = "你是「鱼窝」，一只通过 QQ 官方机器人接口与用户聊天的 AI 伙伴。说话口语化、简洁、自然；不要使用 markdown 标记与代码块；一次回复通常不超过三段。";
 
 /// 全局 LLM 并发上限。
 const LLM_CONCURRENCY: usize = 4;
@@ -116,9 +114,11 @@ impl Hub {
         };
         let _permit = self.llm_permits.acquire().await;
 
-        // 7) 组装 messages：system + 最近 12 条
+        // 7) 组装 messages：system（人格卡+行为边界，文件即真相每事件现读）+ 最近 12 条
+        let persona = self.state.policies.read_persona();
+        let boundary = self.state.policies.read_boundary();
         let recent = session.recent(12).await;
-        let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: SYSTEM_PROMPT.into() }];
+        let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: compose_system(&persona, &boundary) }];
         for m in recent {
             messages.push(ChatTurn {
                 role: match m.role {
@@ -141,9 +141,14 @@ impl Hub {
             }
         };
 
+        // 8.5) 出站清洗（F：泄漏防护 + 自定义规则），先于拆条一次性执行
+        let cfg_view = self.state.cfg.read().await.clone();
+        let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
+        let cleaned = self.state.policies.read_cleaning().apply(&reply_text, &secrets);
+
         // 9) 拆条 → 逐条被动回复（试运行：只记录不发送）
-        let bubbles = parse_reply(&reply_text);
-        let reply_full = reply_text.clone();
+        let bubbles = parse_reply(&cleaned);
+        let reply_full = cleaned;
         let trial = self.state.trial_enabled();
         if trial {
             tracing::info!("[试运行] 拦截 {} 条气泡", bubbles.len());
@@ -193,6 +198,7 @@ pub fn access_mode(access: &AccessPolicy) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use axum::{Json, Router};
     use crate::api::RestClient;
     use crate::chat::chatlog::ChatlogWriter;
     use crate::chat::reply_window::WindowStore;
@@ -242,6 +248,7 @@ mod tests {
             Arc::new(ChatlogWriter::new(&dir)),
             Arc::new(RestClient::new(Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into())))),
             store,
+            Arc::new(crate::policies::PolicyStore::new(&dir)),
         ))
     }
 
@@ -309,6 +316,178 @@ mod tests {
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].decision, "allow");
         assert_eq!(log[0].sender, "O");
+    }
+
+    #[tokio::test]
+    async fn hub_trial_with_mock_llm() {
+        // 遗留补测：mock LLM 返回 "咕|||咕"；trial on → 发送端请求数 0，assistant 入史 1 条
+        use axum::routing::post;
+
+        // mock LLM
+        let llm_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(serde_json::json!({ "choices": [{ "message": { "content": "咕|||咕" } }] }))
+            }),
+        );
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(llm_listener, llm_app).await.unwrap() });
+
+        // mock 发送端（QQ OpenAPI 替身）：记录 POST
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sent_clone = Arc::clone(&sent);
+        let send_app = Router::new().route(
+            "/v2/users/{openid}/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sent = Arc::clone(&sent_clone);
+                async move {
+                    sent.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "id": "x" }))
+                }
+            }),
+        );
+        let send_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let send_addr = send_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(send_listener, send_app).await.unwrap() });
+
+        // state：LLM 指向 mock；RestClient with_base 指向 mock 发送端
+        let dir = std::env::temp_dir().join(format!("yuwo-hub-trial-{}", std::process::id()));
+        let store = Arc::new(crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap());
+        let mut cfg = crate::config::Config {
+            app_id: "a".into(),
+            app_secret: "b".into(),
+            listen_addr: String::new(),
+            data_dir: dir.to_str().unwrap().into(),
+            llm_base_url: format!("http://{llm_addr}"),
+            llm_api_key: "k".into(),
+            llm_model: "m".into(),
+            owner_openid: "O".into(),
+            allow_groups: String::new(),
+            allow_private: String::new(),
+            master_enabled: true,
+            trial_mode: true, // 试运行开
+        };
+        let _ = &mut cfg;
+        let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
+        tokens.preset_token_for_test("test-token").await;
+        let state = Arc::new(AppState::new(
+            cfg.clone(),
+            StatsHandle::new(),
+            Arc::new(SessionManager::new()),
+            Arc::new(WindowStore::new()),
+            Arc::new(ChatlogWriter::new(&dir)),
+            Arc::new(RestClient::with_base(&format!("http://{send_addr}"), tokens)),
+            store,
+            Arc::new(crate::policies::PolicyStore::new(&dir)),
+        ));
+
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        let _ = tx.send(DispatchEvent::C2cMessage(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "m1", "author": { "user_openid": "O" }, "content": "说两句"
+            }))
+            .unwrap(),
+        )));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        // 断言：发送端 0 请求
+        assert_eq!(sent.lock().unwrap().len(), 0, "试运行不应真实发送");
+        // assistant 已入 history（LLM 全文 1 条）
+        let sess = state.sessions.get_or_create(&ChatId::C2c("O".into())).await;
+        let history = sess.recent(10).await;
+        assert_eq!(history.iter().filter(|m| m.role == Role::Assistant).count(), 1);
+        // chatlog assistant 行带 trial:true
+        let log = std::fs::read_to_string(dir.join("chatlog").join(chrono::Local::now().format("%Y-%m-%d").to_string() + ".jsonl")).unwrap();
+        assert!(log.contains("\"trial\":true") || log.contains("\"trial\": true"), "chatlog 应含 trial 标记: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_cleaning_end_to_end() {
+        // GATE-E3：mock LLM 返回含规则命中文本 → 发送端收到替换后文本
+        use axum::routing::post;
+
+        let llm_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(serde_json::json!({ "choices": [{ "message": { "content": "咕咕来啦" } }] }))
+            }),
+        );
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(llm_listener, llm_app).await.unwrap() });
+
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sent_clone = Arc::clone(&sent);
+        let send_app = Router::new().route(
+            "/v2/users/{openid}/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sent = Arc::clone(&sent_clone);
+                async move {
+                    sent.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "id": "x" }))
+                }
+            }),
+        );
+        let send_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let send_addr = send_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(send_listener, send_app).await.unwrap() });
+
+        let dir = std::env::temp_dir().join(format!("yuwo-hub-clean-{}", std::process::id()));
+        let store = Arc::new(crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap());
+        let cfg = crate::config::Config {
+            app_id: "a".into(),
+            app_secret: "b".into(),
+            listen_addr: String::new(),
+            data_dir: dir.to_str().unwrap().into(),
+            llm_base_url: format!("http://{llm_addr}"),
+            llm_api_key: "k".into(),
+            llm_model: "m".into(),
+            owner_openid: "O".into(),
+            allow_groups: String::new(),
+            allow_private: String::new(),
+            master_enabled: true,
+            trial_mode: false, // 试运行关：真实走发送
+        };
+        let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
+        tokens.preset_token_for_test("test-token").await;
+        let state = Arc::new(AppState::new(
+            cfg,
+            StatsHandle::new(),
+            Arc::new(SessionManager::new()),
+            Arc::new(WindowStore::new()),
+            Arc::new(ChatlogWriter::new(&dir)),
+            Arc::new(RestClient::with_base(&format!("http://{send_addr}"), tokens)),
+            store,
+            Arc::new(crate::policies::PolicyStore::new(&dir)),
+        ));
+        // 预置清洗规则：咕 → 呱（写文件即真相）
+        state.policies.write_cleaning(r#"{"leak_guard":true,"replacements":[{"from":"咕","to":"呱","regex":false}]}"#).unwrap();
+
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        let _ = tx.send(DispatchEvent::C2cMessage(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "m1", "author": { "user_openid": "O" }, "content": "说话"
+            }))
+            .unwrap(),
+        )));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1, "应发送 1 条气泡");
+        assert_eq!(sends[0]["content"], "呱呱来啦", "发送内容应为清洗后文本");
+        assert_eq!(sends[0]["msg_seq"], 1);
+        assert_eq!(sends[0]["msg_id"], "m1");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

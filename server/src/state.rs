@@ -6,6 +6,7 @@ use crate::chat::llm::LlmClient;
 use crate::chat::reply_window::WindowStore;
 use crate::chat::session::SessionManager;
 use crate::gateway::StatsHandle;
+use crate::policies::PolicyStore;
 use crate::api::RestClient;
 use crate::store::ConfigRepo;
 use std::collections::VecDeque;
@@ -47,6 +48,7 @@ pub struct AppState {
     pub chatlog: Arc<ChatlogWriter>,
     pub rest: Arc<RestClient>,
     pub store: Arc<ConfigRepo>,
+    pub policies: Arc<PolicyStore>,
 }
 
 impl AppState {
@@ -59,6 +61,7 @@ impl AppState {
         chatlog: Arc<ChatlogWriter>,
         rest: Arc<RestClient>,
         store: Arc<ConfigRepo>,
+        policies: Arc<PolicyStore>,
     ) -> Self {
         let access = AccessPolicy {
             owner_openid: if cfg.owner_openid.is_empty() { None } else { Some(cfg.owner_openid.clone()) },
@@ -84,6 +87,7 @@ impl AppState {
             chatlog,
             rest,
             store,
+            policies,
         }
     }
 

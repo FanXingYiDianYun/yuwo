@@ -136,6 +136,16 @@ impl AccessTokenManager {
         }
     }
 
+    /// 测试辅助：预置 token（跳过真实接口）。仅用于本地 mock 测试。
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub async fn preset_token_for_test(&self, token: &str) {
+        *self.state.write().await = Some(TokenState {
+            access_token: token.to_string(),
+            expires_at: Instant::now() + Duration::from_secs(3600),
+        });
+    }
+
     /// 获取当前可用 token；无效则刷新。
     pub async fn get(&self) -> Result<String, TokenError> {
         let now = Instant::now();

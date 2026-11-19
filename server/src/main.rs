@@ -3,6 +3,7 @@ mod chat;
 mod config;
 mod gateway;
 mod logging;
+mod policies;
 mod state;
 mod store;
 mod web;
@@ -68,7 +69,9 @@ async fn async_main(env_cfg: config::Config) {
     let sessions = Arc::new(chat::session::SessionManager::new());
     let windows = Arc::new(chat::reply_window::WindowStore::new());
     let chatlog = Arc::new(chat::chatlog::ChatlogWriter::new(Path::new(&cfg.data_dir)));
-    let state = Arc::new(state::AppState::new(cfg, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, store));
+    let policies = Arc::new(policies::PolicyStore::new(Path::new(&cfg.data_dir)));
+    policies.ensure_seeded();
+    let state = Arc::new(state::AppState::new(cfg, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, store, Arc::clone(&policies)));
 
     // hub 主循环
     let hub = chat::hub::Hub::new(Arc::clone(&state));
