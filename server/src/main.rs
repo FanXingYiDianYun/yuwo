@@ -3,6 +3,7 @@ mod chat;
 mod config;
 mod gateway;
 mod logging;
+mod modules;
 mod policies;
 mod state;
 mod store;
@@ -46,6 +47,7 @@ async fn async_main(env_cfg: config::Config) {
         }
     };
     let cfg = config::Config::effective(&store, &env_cfg);
+    let cfg_for_state = cfg.clone();
     tracing::info!("生效配置: master_enabled={} trial_mode={} owner_bound={}", cfg.master_enabled, cfg.trial_mode, !cfg.owner_openid.is_empty());
 
     // 初始化存储（WAL + kv 占位表）
@@ -71,10 +73,16 @@ async fn async_main(env_cfg: config::Config) {
     let chatlog = Arc::new(chat::chatlog::ChatlogWriter::new(Path::new(&cfg.data_dir)));
     let policies = Arc::new(policies::PolicyStore::new(Path::new(&cfg.data_dir)));
     policies.ensure_seeded();
-    let state = Arc::new(state::AppState::new(cfg, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, store, Arc::clone(&policies)));
+
+    // 模块注册表（内置 + 插件扫描）
+    let modules = modules::ModuleRegistry::new(Arc::clone(&store), PathBuf::from(&cfg.data_dir).join("modules"));
+    modules.register_builtin(modules::BuiltinModule::PrefixCommand).await;
+    modules.scan_plugins().await;
+
+    let state = Arc::new(state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules)));
 
     // hub 主循环
-    let hub = chat::hub::Hub::new(Arc::clone(&state));
+    let hub = chat::hub::Hub::new(Arc::clone(&state), Arc::clone(&modules));
     tokio::spawn(async move { hub.run(events_rx).await });
 
     // HTTP 面板

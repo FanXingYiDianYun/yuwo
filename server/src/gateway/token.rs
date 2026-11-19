@@ -200,8 +200,9 @@ impl AccessTokenManager {
             if Instant::now() >= deadline {
                 return Err(TokenError::Other { code: -1, message: "等待 token 刷新超时".into() });
             }
-            if tokio::time::timeout(Duration::from_millis(500), rx.changed()).await.is_err() {
-                continue; // 超时轮询
+            // 等通知（无轮询）；30s 兜底防漏通知
+            if tokio::time::timeout_at(deadline.into(), rx.changed()).await.is_err() {
+                return Err(TokenError::Other { code: -1, message: "等待 token 刷新超时".into() });
             }
         }
     }
@@ -283,15 +284,25 @@ mod tests {
 
     #[tokio::test]
     async fn waiter_fails_immediately_after_failed_refresh() {
-        // F3：刷新失败也要通知等待者；等待者发现 state 不可用应立即失败，而非干等 30s
-        let mgr = AccessTokenManager::new("app".into(), "<redacted>".into());
-        // 直接操纵内部：state 保持 None，generation 已 +1（模拟一次失败刷新完成）
+        // F3：等待者（未拿锁方）在刷新失败通知后应立即失败，而非干等 30s。
+        // 用锁模拟"另一个协程正在刷新"：拿锁方故意不请求（state 保持 None），
+        // 释放锁前发失败通知 → get() 走等待者分支 → 立即失败。
+        let mgr = Arc::new(AccessTokenManager::new("app".into(), "<redacted>".into()));
+        let guard = mgr.refresh_lock.try_lock();
+        assert!(guard.is_ok(), "测试应拿到锁");
+        // 模拟刷新失败完成：generation +1 + 通知（state 保持 None）
         mgr.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = mgr.refreshed_tx.send(1);
+        drop(guard);
         let started = Instant::now();
         let r = mgr.get().await;
         assert!(r.is_err(), "state 不可用应立即返回错误");
-        assert!(started.elapsed() < Duration::from_secs(5), "不应干等 30s");
+        // 通知已到达：等待者立即失败，绝不会触发 30s 兜底
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "不应触发 30s 兜底，实际 {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

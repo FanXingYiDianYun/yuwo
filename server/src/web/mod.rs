@@ -2,8 +2,9 @@
 
 use crate::state::AppState;
 use axum::extract::{Query, State};
+use serde::{Deserialize, Serialize};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use std::path::PathBuf;
 
@@ -77,6 +78,10 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/persona", get(get_persona).put(put_persona))
         .route("/api/policy/boundary", get(get_boundary).put(put_boundary))
         .route("/api/policy/cleaning", get(get_cleaning).put(put_cleaning))
+        .route("/api/modules", get(list_modules))
+        .route("/api/modules/rescan", post(rescan_modules))
+        .route("/api/modules/{id}/enabled", put(module_enabled))
+        .route("/api/modules/{id}/reload", post(reload_module))
         .with_state(state);
 
     let static_router = if web_dist.exists() {
@@ -322,6 +327,45 @@ async fn put_cleaning(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+/// GET /api/modules。
+async fn list_modules(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let modules = state.modules.list().await;
+    Json(serde_json::json!({ "modules": modules }))
+}
+
+/// PUT /api/modules/{id}/enabled。
+async fn module_enabled(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let on = body["enabled"].as_bool().ok_or((axum::http::StatusCode::BAD_REQUEST, "缺少 enabled 布尔".into()))?;
+    match state.modules.set_enabled(&id, on).await {
+        Ok(()) => Ok(Json(serde_json::json!({ "ok": true }))),
+        Err(e) if e.contains("未知模块") => Err((axum::http::StatusCode::NOT_FOUND, e)),
+        Err(e) => Err((axum::http::StatusCode::BAD_REQUEST, e)),
+    }
+}
+
+/// POST /api/modules/rescan。
+async fn rescan_modules(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    state.modules.scan_plugins().await;
+    let modules = state.modules.list().await;
+    Json(serde_json::json!({ "ok": true, "modules": modules }))
+}
+
+/// POST /api/modules/{id}/reload。
+async fn reload_module(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    match state.modules.reload_plugin(&id).await {
+        Ok(()) => Ok(Json(serde_json::json!({ "ok": true }))),
+        Err(e) if e.contains("未知模块") => Err((axum::http::StatusCode::NOT_FOUND, e)),
+        Err(e) => Err((axum::http::StatusCode::BAD_REQUEST, e)),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ChatlogQuery {
     pub date: String,
@@ -375,8 +419,6 @@ async fn chatlog_query(
     Ok(Json(serde_json::json!({ "date": q.date, "total": total, "rows": rows })))
 }
 
-use serde::{Deserialize, Serialize};
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,6 +442,10 @@ mod tests {
             master_enabled: false,
             trial_mode: true,
         };
+        let modules = crate::modules::ModuleRegistry::new(
+            std::sync::Arc::new(crate::store::ConfigRepo::open(dir.join("mods").to_str().unwrap()).unwrap()),
+            dir.join("modules"),
+        );
         std::sync::Arc::new(AppState::new(
             cfg,
             crate::gateway::StatsHandle::new(),
@@ -411,6 +457,7 @@ mod tests {
             ))),
             store,
             std::sync::Arc::new(crate::policies::PolicyStore::new(&dir)),
+            modules,
         ))
     }
 
