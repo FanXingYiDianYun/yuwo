@@ -26,6 +26,10 @@ pub struct Config {
     pub allow_groups: String,
     /// 私聊白名单（user_openid）
     pub allow_private: String,
+    /// 总开关（默认 false：不开一句话都不发）
+    pub master_enabled: bool,
+    /// 试运行（默认 true：不实际发送仅记录）
+    pub trial_mode: bool,
 }
 
 impl Config {
@@ -45,6 +49,8 @@ impl Config {
             owner_openid: get("YUWO_OWNER_OPENID").unwrap_or_default(),
             allow_groups: get("YUWO_ALLOW_GROUPS").unwrap_or_default(),
             allow_private: get("YUWO_ALLOW_PRIVATE").unwrap_or_default(),
+            master_enabled: false,
+            trial_mode: true,
         }
     }
 
@@ -61,6 +67,37 @@ impl Config {
     /// 逗号分隔 → 集合（trim + 滤空）。
     pub fn parse_set(s: &str) -> HashSet<String> {
         s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+    }
+
+    /// 生效配置：SQLite repo（面板保存）> 环境变量 > 默认值。
+    /// master_enabled/trial_mode 解析 "true"/"false"（其余视为默认：false/true）。
+    pub fn effective(repo: &crate::store::ConfigRepo, env: &Config) -> Config {
+        let pick = |key: &str, env_val: &str, default: &str| -> String {
+            if let Some(v) = repo.get(key) { return v; }
+            if !env_val.is_empty() { return env_val.to_string(); }
+            default.to_string()
+        };
+        let parse_bool = |key: &str, default: bool| -> bool {
+            match repo.get(key).as_deref() {
+                Some("true") => true,
+                Some("false") => false,
+                _ => default,
+            }
+        };
+        Config {
+            app_id: pick("app_id", &env.app_id, ""),
+            app_secret: pick("app_secret", &env.app_secret, ""),
+            listen_addr: pick("listen_addr", &env.listen_addr, "127.0.0.1:8787"),
+            data_dir: pick("data_dir", &env.data_dir, "./data"),
+            llm_base_url: pick("llm_base_url", &env.llm_base_url, "https://api.deepseek.com"),
+            llm_api_key: pick("llm_api_key", &env.llm_api_key, ""),
+            llm_model: pick("llm_model", &env.llm_model, "deepseek-chat"),
+            owner_openid: pick("owner_openid", &env.owner_openid, ""),
+            allow_groups: pick("allow_groups", &env.allow_groups, ""),
+            allow_private: pick("allow_private", &env.allow_private, ""),
+            master_enabled: parse_bool("master_enabled", false),
+            trial_mode: parse_bool("trial_mode", true),
+        }
     }
 
     pub fn allow_groups_set(&self) -> HashSet<String> {
@@ -86,6 +123,8 @@ impl fmt::Debug for Config {
             .field("owner_openid", &self.owner_openid)
             .field("allow_groups", &self.allow_groups)
             .field("allow_private", &self.allow_private)
+            .field("master_enabled", &self.master_enabled)
+            .field("trial_mode", &self.trial_mode)
             .finish()
     }
 }
@@ -94,7 +133,7 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {} }}",
+            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {} }}",
             self.app_id,
             self.app_secret.len(),
             self.listen_addr,
@@ -104,7 +143,9 @@ impl fmt::Display for Config {
             self.llm_model,
             self.owner_openid,
             self.allow_groups,
-            self.allow_private
+            self.allow_private,
+            self.master_enabled,
+            self.trial_mode
         )
     }
 }
@@ -126,6 +167,8 @@ mod tests {
             owner_openid: "O".into(),
             allow_groups: String::new(),
             allow_private: String::new(),
+            master_enabled: false,
+            trial_mode: true,
         };
         let s = format!("{cfg:?}");
         assert!(!s.contains("super-secret-value"), "debug 不应含明文 secret: {s}");
@@ -149,11 +192,55 @@ mod tests {
             owner_openid: String::new(),
             allow_groups: String::new(),
             allow_private: String::new(),
+            master_enabled: false,
+            trial_mode: true,
         };
         assert!(!mk("", "k").has_credentials());
         assert!(mk("s", "k").has_credentials());
         assert!(!mk("s", "").has_llm());
         assert!(mk("s", "k").has_llm());
+    }
+
+    #[test]
+    fn effective_prefers_repo_over_env() {
+        // repo 有 → 覆盖 env；repo 无 → 回退 env/默认
+        let dir = std::env::temp_dir().join(format!("yuwo-eff-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let env = Config {
+            app_id: "env-app".into(),
+            app_secret: "env-sec".into(),
+            listen_addr: "127.0.0.1:1".into(),
+            data_dir: "./data".into(),
+            llm_base_url: "http://env-llm".into(),
+            llm_api_key: "env-key".into(),
+            llm_model: "env-model".into(),
+            owner_openid: String::new(),
+            allow_groups: "G1".into(),
+            allow_private: String::new(),
+            master_enabled: false,
+            trial_mode: true,
+        };
+        // repo 为空：全部回退 env
+        let c = Config::effective(&repo, &env);
+        assert_eq!(c.app_id, "env-app");
+        assert_eq!(c.llm_model, "env-model");
+        assert_eq!(c.allow_groups, "G1");
+        assert!(!c.master_enabled);
+        assert!(c.trial_mode);
+        // repo 写入 owner/llm_model/master_enabled → 覆盖 env
+        repo.set("owner_openid", "OWNER1").unwrap();
+        repo.set("llm_model", "repo-model").unwrap();
+        repo.set("master_enabled", "true").unwrap();
+        repo.set("trial_mode", "false").unwrap();
+        let c = Config::effective(&repo, &env);
+        assert_eq!(c.owner_openid, "OWNER1");
+        assert_eq!(c.llm_model, "repo-model");
+        assert!(c.master_enabled);
+        assert!(!c.trial_mode);
+        // app_secret：repo 未写 → 回退 env
+        assert_eq!(c.app_secret, "env-sec");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

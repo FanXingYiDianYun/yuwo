@@ -3,6 +3,7 @@ mod chat;
 mod config;
 mod gateway;
 mod logging;
+mod state;
 mod store;
 mod web;
 
@@ -32,72 +33,57 @@ fn main() {
     runtime.block_on(async_main(cfg));
 }
 
-async fn async_main(cfg: config::Config) {
+async fn async_main(env_cfg: config::Config) {
     let stats = gateway::StatsHandle::new();
+
+    // 配置仓库与生效配置（repo > env > 默认）
+    let store = match store::ConfigRepo::open(&env_cfg.data_dir) {
+        Ok(r) => Arc::new(r),
+        Err(e) => {
+            tracing::error!("配置仓库打开失败: {e}");
+            return;
+        }
+    };
+    let cfg = config::Config::effective(&store, &env_cfg);
+    tracing::info!("生效配置: master_enabled={} trial_mode={} owner_bound={}", cfg.master_enabled, cfg.trial_mode, !cfg.owner_openid.is_empty());
+
+    // 初始化存储（WAL + kv 占位表）
+    match store::open(&cfg.data_dir) {
+        Ok(conn) => {
+            if let Err(e) = store::kv_set(&conn, "boot", &format!("{}", now_secs())) {
+                tracing::warn!("kv 写入失败: {e}");
+            }
+        }
+        Err(e) => tracing::error!("存储初始化失败: {e}"),
+    }
 
     // 启动网关（无凭据时保持 not_configured），拿到事件广播接收器
     let events_rx = gateway::spawn(cfg.clone(), stats.clone());
 
-    // 权限策略（env 组装）
-    let access = chat::access::AccessPolicy {
-        owner_openid: if cfg.owner_openid.is_empty() { None } else { Some(cfg.owner_openid.clone()) },
-        allow_groups: cfg.allow_groups_set(),
-        allow_private: cfg.allow_private_set(),
-    };
-
-    // LLM 客户端（未配 key 时为 None）
-    let llm = if cfg.has_llm() {
-        Some(Arc::new(chat::llm::LlmClient::new(&cfg.llm_base_url, &cfg.llm_api_key, &cfg.llm_model)))
-    } else {
-        None
-    };
-
-    // token 管理器与 REST 客户端（hub 发送用）
+    // token 管理器与 REST 客户端
     let tokens = Arc::new(gateway::token::AccessTokenManager::new(cfg.app_id.clone(), cfg.app_secret.clone()));
     let rest = Arc::new(api::RestClient::new(Arc::clone(&tokens)));
 
-    // chatlog / 会话 / 窗口
-    let chatlog = Arc::new(chat::chatlog::ChatlogWriter::new(Path::new(&cfg.data_dir)));
+    // 共享状态
     let sessions = Arc::new(chat::session::SessionManager::new());
     let windows = Arc::new(chat::reply_window::WindowStore::new());
+    let chatlog = Arc::new(chat::chatlog::ChatlogWriter::new(Path::new(&cfg.data_dir)));
+    let state = Arc::new(state::AppState::new(cfg, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, store));
 
     // hub 主循环
-    let hub = chat::hub::Hub::new(
-        Arc::clone(&sessions),
-        windows,
-        access,
-        llm,
-        Arc::clone(&rest),
-        stats.clone(),
-        Arc::clone(&chatlog),
-    );
+    let hub = chat::hub::Hub::new(Arc::clone(&state));
     tokio::spawn(async move { hub.run(events_rx).await });
 
     // HTTP 面板
-    let access_mode = if cfg.owner_openid.is_empty() {
-        "unbound"
-    } else if cfg.allow_groups.is_empty() && cfg.allow_private.is_empty() {
-        "owner_only"
-    } else {
-        "allowlist"
-    };
-    let app = web::router(
-        web::WebState {
-            stats,
-            sessions,
-            access: access_mode.into(),
-            llm: if cfg.has_llm() { "ok" } else { "not_configured" }.into(),
-        },
-        PathBuf::from("web/dist"),
-    );
-    let listener = match tokio::net::TcpListener::bind(&cfg.listen_addr).await {
+    let app = web::router(Arc::clone(&state), PathBuf::from("web/dist"));
+    let listener = match tokio::net::TcpListener::bind(&state.cfg.read().await.listen_addr).await {
         Ok(l) => l,
         Err(e) => {
-            tracing::error!("监听 {} 失败: {e}", cfg.listen_addr);
+            tracing::error!("监听失败: {e}");
             return;
         }
     };
-    tracing::info!("面板监听 http://{}", cfg.listen_addr);
+    tracing::info!("面板监听 http://{}", state.cfg.read().await.listen_addr);
     let _ = axum::serve(listener, app).await;
 }
 

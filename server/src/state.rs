@@ -1,0 +1,141 @@
+//! 运行时共享状态（AppState）：配置热生效 + 访问日志 + 各管理器句柄。
+
+use crate::chat::access::AccessPolicy;
+use crate::chat::chatlog::ChatlogWriter;
+use crate::chat::llm::LlmClient;
+use crate::chat::reply_window::WindowStore;
+use crate::chat::session::SessionManager;
+use crate::gateway::StatsHandle;
+use crate::api::RestClient;
+use crate::store::ConfigRepo;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::{Mutex, RwLock};
+
+/// 访问日志条目（权限闸每条消息记录）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccessLogEntry {
+    pub t: String,
+    pub decision: String,
+    pub chat_id: String,
+    pub sender: String,
+    pub reason: String,
+}
+
+const ACCESS_LOG_CAP: usize = 50;
+
+/// 全局共享状态。
+pub struct AppState {
+    /// 生效配置（面板保存后热更新）
+    pub cfg: RwLock<crate::config::Config>,
+    /// 权限策略（随 cfg 热更新）
+    pub access: RwLock<AccessPolicy>,
+    /// LLM 客户端（None = 未配置）
+    pub llm: RwLock<Option<Arc<LlmClient>>>,
+    /// 总开关（false = 不回复任何消息）
+    pub master: AtomicBool,
+    /// 试运行（true = 不实际发送）
+    pub trial: AtomicBool,
+    /// 凭据已变更，需重启生效
+    pub needs_restart: AtomicBool,
+    pub stats: StatsHandle,
+    pub sessions: Arc<SessionManager>,
+    pub windows: Arc<WindowStore>,
+    /// 访问日志（新在前，上限 50）
+    pub access_log: Mutex<VecDeque<AccessLogEntry>>,
+    pub chatlog: Arc<ChatlogWriter>,
+    pub rest: Arc<RestClient>,
+    pub store: Arc<ConfigRepo>,
+}
+
+impl AppState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: crate::config::Config,
+        stats: StatsHandle,
+        sessions: Arc<SessionManager>,
+        windows: Arc<WindowStore>,
+        chatlog: Arc<ChatlogWriter>,
+        rest: Arc<RestClient>,
+        store: Arc<ConfigRepo>,
+    ) -> Self {
+        let access = AccessPolicy {
+            owner_openid: if cfg.owner_openid.is_empty() { None } else { Some(cfg.owner_openid.clone()) },
+            allow_groups: cfg.allow_groups_set(),
+            allow_private: cfg.allow_private_set(),
+        };
+        let llm = if cfg.has_llm() {
+            Some(Arc::new(LlmClient::new(&cfg.llm_base_url, &cfg.llm_api_key, &cfg.llm_model)))
+        } else {
+            None
+        };
+        Self {
+            cfg: RwLock::new(cfg.clone()),
+            access: RwLock::new(access),
+            llm: RwLock::new(llm),
+            master: AtomicBool::new(cfg.master_enabled),
+            trial: AtomicBool::new(cfg.trial_mode),
+            needs_restart: AtomicBool::new(false),
+            stats,
+            sessions,
+            windows,
+            access_log: Mutex::new(VecDeque::new()),
+            chatlog,
+            rest,
+            store,
+        }
+    }
+
+    /// 总开关是否开启。
+    pub fn master_enabled(&self) -> bool {
+        self.master.load(Ordering::SeqCst)
+    }
+
+    /// 是否试运行。
+    pub fn trial_enabled(&self) -> bool {
+        self.trial.load(Ordering::SeqCst)
+    }
+
+    /// 凭据是否待重启生效。
+    pub fn needs_restart(&self) -> bool {
+        self.needs_restart.load(Ordering::SeqCst)
+    }
+
+    /// 追加访问日志（新在前，超 50 淘汰最旧）。
+    pub async fn push_access_log(&self, entry: AccessLogEntry) {
+        let mut log = self.access_log.lock().await;
+        log.push_front(entry);
+        while log.len() > ACCESS_LOG_CAP {
+            log.pop_back();
+        }
+    }
+
+    /// 访问日志快照（新在前）。
+    pub async fn access_log_snapshot(&self) -> Vec<AccessLogEntry> {
+        self.access_log.lock().await.iter().cloned().collect()
+    }
+
+    /// 面板保存配置后的热更新：重算 access/llm/master/trial；凭据变更置 needs_restart。
+    pub async fn apply_config(&self, cfg: crate::config::Config, prev: &crate::config::Config) {
+        let credentials_changed = cfg.app_id != prev.app_id || cfg.app_secret != prev.app_secret;
+        let access = AccessPolicy {
+            owner_openid: if cfg.owner_openid.is_empty() { None } else { Some(cfg.owner_openid.clone()) },
+            allow_groups: cfg.allow_groups_set(),
+            allow_private: cfg.allow_private_set(),
+        };
+        *self.access.write().await = access;
+        let llm = if cfg.has_llm() {
+            Some(Arc::new(LlmClient::new(&cfg.llm_base_url, &cfg.llm_api_key, &cfg.llm_model)))
+        } else {
+            None
+        };
+        *self.llm.write().await = llm;
+        self.master.store(cfg.master_enabled, Ordering::SeqCst);
+        self.trial.store(cfg.trial_mode, Ordering::SeqCst);
+        if credentials_changed {
+            self.needs_restart.store(true, Ordering::SeqCst);
+        }
+        *self.cfg.write().await = cfg;
+    }
+}

@@ -18,11 +18,22 @@ impl ChatlogWriter {
     /// 记一条流水。行格式：{"t": rfc3339, "chat_id", "openid", "role", "text"}。
     pub async fn record(&self, chat_id: &str, openid: &str, role: &str, text: &str) {
         let now = chrono::Local::now();
-        self.record_with_day(chat_id, openid, role, text, &now.format("%Y-%m-%d").to_string()).await;
+        self.record_full(chat_id, openid, role, text, &now.format("%Y-%m-%d").to_string(), false).await;
+    }
+
+    /// 试运行记录：行内附加 "trial": true。
+    pub async fn record_trial(&self, chat_id: &str, openid: &str, role: &str, text: &str, trial: bool) {
+        let now = chrono::Local::now();
+        self.record_full(chat_id, openid, role, text, &now.format("%Y-%m-%d").to_string(), trial).await;
     }
 
     /// 内部：可注入日期（测试跨日换文件用）。
+    #[allow(dead_code)]
     async fn record_with_day(&self, chat_id: &str, openid: &str, role: &str, text: &str, day: &str) {
+        self.record_full(chat_id, openid, role, text, day, false).await;
+    }
+
+    async fn record_full(&self, chat_id: &str, openid: &str, role: &str, text: &str, day: &str, trial: bool) {
         let mut guard = self.current.lock().await;
         // 日期变更自动换文件
         let need_open = match &*guard {
@@ -40,13 +51,16 @@ impl ChatlogWriter {
                 }
             }
         }
-        let line = serde_json::json!({
+        let mut line = serde_json::json!({
             "t": chrono::Local::now().to_rfc3339(),
             "chat_id": chat_id,
             "openid": openid,
             "role": role,
             "text": text,
         });
+        if trial {
+            line["trial"] = serde_json::Value::Bool(true);
+        }
         if let Some((_, f)) = guard.as_mut()
             && let Err(e) = writeln!(f, "{line}") {
                 tracing::warn!("chatlog 写入失败: {e}");
