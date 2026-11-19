@@ -71,14 +71,29 @@ impl LlmClient {
             "messages": messages,
             "stream": false,
         });
-        let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| LlmError::Request(e.to_string()))?;
+        // 传输错误重试 2 次（1s/2s 退避）：第三方端点偶发 error sending request
+        let mut resp = None;
+        for attempt in 0..=2 {
+            match self
+                .http
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) => {
+                    resp = Some(r);
+                    break;
+                }
+                Err(e) if attempt < 2 => {
+                    tracing::warn!("LLM 请求失败（第 {} 次），重试: {e}", attempt + 1);
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                }
+                Err(e) => return Err(LlmError::Request(e.to_string())),
+            }
+        }
+        let resp = resp.expect("循环内必有响应");
         let status = resp.status();
         let text = resp.text().await.map_err(|e| LlmError::Request(e.to_string()))?;
         if !status.is_success() {
