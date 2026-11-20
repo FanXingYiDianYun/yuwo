@@ -1,3 +1,5 @@
+pub mod keyboard;
+pub mod media;
 pub mod message;
 
 use crate::gateway::token::AccessTokenManager;

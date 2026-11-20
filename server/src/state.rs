@@ -9,6 +9,7 @@ use crate::gateway::StatsHandle;
 use crate::policies::PolicyStore;
 use crate::modules::ModuleRegistry;
 use crate::api::RestClient;
+use crate::stickers::Collector;
 use crate::store::ConfigRepo;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +52,7 @@ pub struct AppState {
     pub store: Arc<ConfigRepo>,
     pub policies: Arc<PolicyStore>,
     pub modules: Arc<ModuleRegistry>,
+    pub stickers: Arc<Collector>,
 }
 
 impl AppState {
@@ -65,6 +67,7 @@ impl AppState {
         store: Arc<ConfigRepo>,
         policies: Arc<PolicyStore>,
         modules: Arc<ModuleRegistry>,
+        stickers: Arc<Collector>,
     ) -> Self {
         let access = AccessPolicy {
             owner_openid: if cfg.owner_openid.is_empty() { None } else { Some(cfg.owner_openid.clone()) },
@@ -92,6 +95,7 @@ impl AppState {
             store,
             policies,
             modules,
+            stickers,
         }
     }
 

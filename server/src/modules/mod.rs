@@ -4,6 +4,7 @@
 //! notify_message（旁路）→ handle_command（命令短路）→ collect_injections（pre_llm 注入）。
 //! enabled 持久化于 ConfigRepo（键 module.enabled.<id>），无记录时用 enabled_by_default。
 
+pub mod command;
 pub mod plugin;
 
 use std::collections::HashMap;
@@ -13,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 
+pub use crate::modules::command::CommandAction;
 pub use crate::modules::plugin::PluginProcess;
 
 /// 消息上下文（hub 构造，模块只读）。
@@ -53,6 +55,7 @@ pub struct ModuleManifest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinModule {
     PrefixCommand,
+    StickerMeme,
 }
 
 impl BuiltinModule {
@@ -62,15 +65,24 @@ impl BuiltinModule {
                 id: "builtin.prefix_command".into(),
                 name: "前缀命令".into(),
                 version: "0.1.0".into(),
-                description: "处理 /help、/ping、/echo 等以 / 开头的命令，命中即短路不走 LLM".into(),
+                description: "处理 /help、/ping、/echo、/about 等以 / 开头的命令，命中即短路不走 LLM".into(),
+                kind: ModuleKind::Builtin,
+                enabled_by_default: true,
+            },
+            BuiltinModule::StickerMeme => ModuleManifest {
+                id: "builtin.sticker_meme".into(),
+                name: "表情包".into(),
+                version: "0.1.0".into(),
+                description: "/meme 随机发一张表情库图片，/meme list 查看数量".into(),
                 kind: ModuleKind::Builtin,
                 enabled_by_default: true,
             },
         }
     }
 
-    /// 命令短路：Some(reply_text) = 该消息由命令处理、不走 LLM。
-    pub async fn handle_command(&self, ctx: &MsgCtx) -> Option<String> {
+    /// 命令短路：Some(action) = 该消息由命令处理、不走 LLM。
+    /// sticker_count：表情库张数（/meme list 与空库提示用）。
+    pub async fn handle_command(&self, ctx: &MsgCtx, sticker_count: i64) -> Option<CommandAction> {
         let text = ctx.text.trim();
         if !text.starts_with('/') {
             return None;
@@ -79,16 +91,31 @@ impl BuiltinModule {
         let cmd = parts.next().unwrap_or("").to_lowercase();
         let arg = parts.next().unwrap_or("").trim();
         match cmd.as_str() {
-            "/help" => Some("可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复".into()),
-            "/ping" => Some("pong".into()),
+            "/help" => Some(CommandAction::Text(
+                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝".into(),
+            )),
+            "/ping" => Some(CommandAction::Text("pong".into())),
             "/echo" => {
                 if arg.is_empty() {
-                    Some("用法：/echo 内容".into())
+                    Some(CommandAction::Text("用法：/echo 内容".into()))
                 } else {
-                    Some(arg.to_string())
+                    Some(CommandAction::Text(arg.to_string()))
                 }
             }
-            _ => Some("未知命令，发送 /help 查看可用命令".into()),
+            "/meme" if arg == "list" => Some(CommandAction::Text(format!(
+                "表情库共 {sticker_count} 张，发送 /meme 随机发一张"
+            ))),
+            "/meme" => {
+                if sticker_count == 0 {
+                    Some(CommandAction::Text("表情库还是空的，在会话里给我发图就有了".into()))
+                } else {
+                    Some(CommandAction::SendSticker)
+                }
+            }
+            "/about" => Some(CommandAction::SendMarkdown(
+                "**yuwo · 鱼窝**\n\n以 QQ 官方 Bot API（WebSocket）为接入的模块化 AI 陪伴机器人。\n\n发送 /help 查看命令".into(),
+            )),
+            _ => Some(CommandAction::Text("未知命令，发送 /help 查看可用命令".into())),
         }
     }
 
@@ -105,6 +132,7 @@ pub struct ModuleRegistry {
     enabled: RwLock<HashMap<String, bool>>,
     plugins: RwLock<HashMap<String, Arc<Mutex<PluginProcess>>>>,
     repo: Arc<ConfigRepoInner>,
+    store: Arc<ConfigRepoInner>,
     modules_dir: PathBuf,
 }
 
@@ -112,11 +140,24 @@ type ConfigRepoInner = crate::store::ConfigRepo;
 
 impl ModuleRegistry {
     pub fn new(repo: Arc<ConfigRepoInner>, modules_dir: PathBuf) -> Arc<Self> {
+        let store = Arc::new(ConfigRepoInner::open(
+            // 与 repo 同目录（data_dir 之下）：从 repo 无法反推路径，直接以 repo 打开时的目录为准——
+            // 这里用 modules_dir 的父目录（modules/ 的上级即 data_dir）。
+            modules_dir
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or("./data"),
+        ).expect("ConfigRepo 打开失败"));
+        Self::with_store(repo, store, modules_dir)
+    }
+
+    pub fn with_store(repo: Arc<ConfigRepoInner>, store: Arc<ConfigRepoInner>, modules_dir: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             manifests: RwLock::new(HashMap::new()),
             enabled: RwLock::new(HashMap::new()),
             plugins: RwLock::new(HashMap::new()),
             repo,
+            store,
             modules_dir,
         })
     }
@@ -195,15 +236,8 @@ impl ModuleRegistry {
 
     /// spawn 插件进程并握手（失败时保留 Error 状态供面板展示）。
     async fn spawn_plugin(&self, id: &str) -> Result<(), String> {
-        let manifest = self
-            .manifests
-            .read()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| format!("未知模块 {id}"))?;
         let dir = self.modules_dir.join(id);
-        match plugin::spawn(id, &dir, &manifest).await {
+        match plugin::spawn(id, &dir).await {
             Ok(proc) => {
                 self.plugins.write().await.insert(id.to_string(), proc);
                 Ok(())
@@ -257,8 +291,8 @@ impl ModuleRegistry {
         Ok(())
     }
 
-    /// 命令短路：遍历 enabled 内置模块，第一个命中的回复生效。
-    pub async fn handle_command(&self, ctx: &MsgCtx) -> Option<String> {
+    /// 命令短路：遍历 enabled 内置模块，第一个命中的动作生效。
+    pub async fn handle_command(&self, ctx: &MsgCtx) -> Option<CommandAction> {
         let entries: Vec<(ModuleManifest, ModuleKind)> = {
             let manifests = self.manifests.read().await;
             manifests.values().map(|m| (m.clone(), m.kind)).collect()
@@ -267,12 +301,19 @@ impl ModuleRegistry {
             if kind != ModuleKind::Builtin || !self.is_enabled(&manifest.id).await {
                 continue;
             }
-            if let Ok(builtin) = BuiltinModule::try_from_id(&manifest.id)
-                && let Some(reply) = builtin.handle_command(ctx).await {
-                    return Some(reply);
+            if let Ok(builtin) = BuiltinModule::try_from_id(&manifest.id) {
+                let sticker_count = self.sticker_count().await;
+                if let Some(action) = builtin.handle_command(ctx, sticker_count).await {
+                    return Some(action);
                 }
+            }
         }
         None
+    }
+
+    /// 表情库张数（/meme list、/about、StickerMeme 判空用）。
+    pub async fn sticker_count(&self) -> i64 {
+        self.store.sticker_count()
     }
 
     /// 旁路通知：内置 pre 钩子预留 + 插件 on_message（错误仅 warn，绝不 fail 消息流）。
@@ -323,16 +364,17 @@ impl ModuleRegistry {
                 }
                 ModuleKind::Plugin => {
                     let p = self.plugins.read().await.get(&manifest.id).cloned();
-                    if let Some(p) = p
-                        && let Some(inject) =
-                            tokio::time::timeout(Duration::from_secs(3), plugin::request_pre_llm(&p, ctx))
-                                .await
-                                .unwrap_or_else(|_| {
-                                    tracing::warn!("插件 {} pre_llm 超时（3s），跳过", manifest.id);
-                                    None
-                                })
-                    {
-                        out.push(inject);
+                    if let Some(p) = p {
+                        let fut = plugin::request_pre_llm(&p, ctx);
+                        match tokio::time::timeout(Duration::from_secs(3), fut).await {
+                            Ok(Some(inject)) => out.push(inject),
+                            Ok(None) => {}
+                            Err(_) => {
+                                // F-G4：超时后清掉该次请求的 pending 项，防泄漏
+                                plugin::cancel_pending(&p).await;
+                                tracing::warn!("插件 {} pre_llm 超时（3s），跳过", manifest.id);
+                            }
+                        }
                     }
                 }
             }
@@ -419,6 +461,7 @@ impl BuiltinModule {
     pub fn try_from_id(id: &str) -> Result<BuiltinModule, String> {
         match id {
             "builtin.prefix_command" => Ok(BuiltinModule::PrefixCommand),
+            "builtin.sticker_meme" => Ok(BuiltinModule::StickerMeme),
             other => Err(format!("未知内置模块 {other}")),
         }
     }
@@ -439,18 +482,41 @@ mod tests {
     async fn prefix_command_spec() {
         let m = BuiltinModule::PrefixCommand;
         assert_eq!(
-            m.handle_command(&ctx("/help")).await,
-            Some("可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复".into())
+            m.handle_command(&ctx("/help"), 0).await,
+            Some(CommandAction::Text(
+                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝".into(),
+            ))
         );
-        assert_eq!(m.handle_command(&ctx("/ping")).await, Some("pong".into()));
-        assert_eq!(m.handle_command(&ctx("/echo 你好")).await, Some("你好".into()));
-        assert_eq!(m.handle_command(&ctx("/echo")).await, Some("用法：/echo 内容".into()));
+        assert_eq!(m.handle_command(&ctx("/ping"), 0).await, Some(CommandAction::Text("pong".into())));
         assert_eq!(
-            m.handle_command(&ctx("/nope")).await,
-            Some("未知命令，发送 /help 查看可用命令".into())
+            m.handle_command(&ctx("/echo 你好"), 0).await,
+            Some(CommandAction::Text("你好".into()))
         );
-        assert_eq!(m.handle_command(&ctx("普通消息")).await, None);
-        assert_eq!(m.handle_command(&ctx("  /ping")).await, Some("pong".into()));
+        assert_eq!(
+            m.handle_command(&ctx("/echo"), 0).await,
+            Some(CommandAction::Text("用法：/echo 内容".into()))
+        );
+        assert_eq!(
+            m.handle_command(&ctx("/nope"), 0).await,
+            Some(CommandAction::Text("未知命令，发送 /help 查看可用命令".into()))
+        );
+        assert_eq!(m.handle_command(&ctx("普通消息"), 0).await, None);
+        assert_eq!(m.handle_command(&ctx("  /ping"), 0).await, Some(CommandAction::Text("pong".into())));
+        // /meme：空库提示、list 文案、非空 → SendSticker
+        assert_eq!(
+            m.handle_command(&ctx("/meme"), 0).await,
+            Some(CommandAction::Text("表情库还是空的，在会话里给我发图就有了".into()))
+        );
+        assert_eq!(
+            m.handle_command(&ctx("/meme list"), 7).await,
+            Some(CommandAction::Text("表情库共 7 张，发送 /meme 随机发一张".into()))
+        );
+        assert_eq!(m.handle_command(&ctx("/meme"), 3).await, Some(CommandAction::SendSticker));
+        // /about → markdown
+        assert!(matches!(
+            m.handle_command(&ctx("/about"), 0).await,
+            Some(CommandAction::SendMarkdown(_))
+        ));
     }
 
     async fn test_registry(tag: &str) -> (Arc<ModuleRegistry>, PathBuf, PathBuf) {

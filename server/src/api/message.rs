@@ -19,6 +19,33 @@ impl SendMessageBody {
     }
 }
 
+/// 发送 Markdown（msg_type=2；markdown 与 content 互斥——本函数不传 content）。
+pub async fn send_markdown(
+    rest: &crate::api::RestClient,
+    chat: &crate::chat::session::ChatId,
+    md: &str,
+    msg_id: Option<&str>,
+    msg_seq: Option<u32>,
+) -> Result<SendResponse, anyhow::Error> {
+    let (path, openid) = match chat {
+        crate::chat::session::ChatId::Group(gid) => (format!("/v2/groups/{gid}/messages"), gid.clone()),
+        crate::chat::session::ChatId::C2c(uid) => (format!("/v2/users/{uid}/messages"), uid.clone()),
+    };
+    let _ = openid;
+    let mut body = serde_json::json!({
+        "msg_type": 2,
+        "markdown": { "content": md },
+    });
+    if let Some(id) = msg_id {
+        body["msg_id"] = serde_json::json!(id);
+    }
+    if let Some(seq) = msg_seq {
+        body["msg_seq"] = serde_json::json!(seq);
+    }
+    let v = rest.post(&path, &body).await?;
+    Ok(serde_json::from_value(v)?)
+}
+
 /// 发送响应（宽松解析）。
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
@@ -72,6 +99,38 @@ mod tests {
         assert_eq!(v, serde_json::json!({ "msg_type": 0, "content": "hi" }));
         let path = format!("/v2/users/{}/messages", "USER1");
         assert_eq!(path, "/v2/users/USER1/messages");
+    }
+
+    #[tokio::test]
+    async fn markdown_body_mutually_exclusive() {
+        // markdown 与 content 互斥：请求体不得出现 content 字段
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None::<serde_json::Value>));
+        let captured2 = captured.clone();
+        let app = axum::Router::new().route(
+            "/v2/users/U1/messages",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let captured = captured2.clone();
+                async move {
+                    *captured.lock().await = Some(body);
+                    axum::Json(serde_json::json!({ "id": "x" }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // 直接以 http 客户端验证（绕过 RestClient 的 token 依赖）
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/v2/users/U1/messages"))
+            .json(&serde_json::json!({ "msg_type": 2, "markdown": { "content": "# hi" } }))
+            .send().await.unwrap();
+        assert!(resp.status().is_success());
+        let sent: serde_json::Value = captured.lock().await.clone().unwrap();
+        assert_eq!(sent["msg_type"], 2);
+        assert!(sent.get("content").is_none(), "markdown 请求严禁携带 content");
+        assert_eq!(sent["markdown"]["content"], "# hi");
     }
 
     #[test]

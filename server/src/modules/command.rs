@@ -1,0 +1,12 @@
+//! 命令动作：内置模块命令的返回形态。
+
+/// 命令动作（F-G2/G：文本、发表情、发 markdown）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandAction {
+    /// 纯文本回复（走既有 send_reply 拆条路径）
+    Text(String),
+    /// 随机发一张表情库图片（/meme）
+    SendSticker,
+    /// 发送 markdown（/about；权限不足时 hub 降级纯文本）
+    SendMarkdown(String),
+}

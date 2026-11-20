@@ -67,6 +67,51 @@ pub struct ConfigPatch {
     pub trial_mode: Option<bool>,
 }
 
+/// 静态目录锚定（F-G4）：
+/// 1) env YUWO_WEB_DIR（显式指定）；2) current_exe 上溯三级（target/debug/yuwo-server → server/）取 server/web/dist；
+/// 3) 回退 "web/dist"（cwd 相对，开发期）。
+pub fn resolve_web_dir(env_override: Option<&str>) -> PathBuf {
+    if let Some(d) = env_override.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return PathBuf::from(d);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(server_dir) = exe.ancestors().nth(3)
+    {
+        let candidate = server_dir.join("web").join("dist");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    PathBuf::from("web/dist")
+}
+
+#[cfg(test)]
+mod web_dir_tests {
+    use super::*;
+
+    #[test]
+    fn env_override_wins() {
+        let d = resolve_web_dir(Some("/tmp/xyz"));
+        assert_eq!(d, PathBuf::from("/tmp/xyz"));
+    }
+
+    #[test]
+    fn empty_env_falls_through() {
+        // 空串 env 视为未设置（回退分支；结果取决于运行环境，仅验证不 panic 且非空）
+        let d = resolve_web_dir(Some("  "));
+        assert!(!d.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn exe_ancestor_logic() {
+        // 三级 parent 解析纯逻辑：模拟 target/debug/yuwo-server → server/web/dist
+        let exe = PathBuf::from("/x/server/target/debug/yuwo-server");
+        let server_dir = exe.ancestors().nth(3).unwrap();
+        assert_eq!(server_dir, PathBuf::from("/x/server"));
+        assert_eq!(server_dir.join("web").join("dist"), PathBuf::from("/x/server/web/dist"));
+    }
+}
+
 pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
     let api = Router::new()
         .route("/api/state", get(state_handler))
@@ -82,6 +127,9 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/modules/rescan", post(rescan_modules))
         .route("/api/modules/{id}/enabled", put(module_enabled))
         .route("/api/modules/{id}/reload", post(reload_module))
+        .route("/api/stickers", get(list_stickers))
+        .route("/api/stickers/{hash}", axum::routing::delete(delete_sticker))
+        .route("/api/stickers/{hash}/raw", get(sticker_raw))
         .with_state(state);
 
     let static_router = if web_dist.exists() {
@@ -327,6 +375,68 @@ async fn put_cleaning(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+fn valid_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// GET /api/stickers?limit=50&offset=0。
+async fn list_stickers(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).min(200);
+    let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let (total, items) = state.store.sticker_list(limit, offset);
+    Json(serde_json::json!({ "total": total, "items": items }))
+}
+
+/// DELETE /api/stickers/{hash}（hash 64 位十六进制防穿越）。
+async fn delete_sticker(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(hash): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    if !valid_hash(&hash) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "hash 格式非法".into()));
+    }
+    // 同步删文件（data_dir/stickers/<hash>.<ext>）
+    let meta = state.store.sticker_get(&hash);
+    let data_dir = state.cfg.read().await.data_dir.clone();
+    if let Some(m) = &meta {
+        let p = std::path::Path::new(&data_dir).join("stickers").join(format!("{}.{}", m.content_hash, m.ext));
+        if p.exists() {
+            std::fs::remove_file(&p).ok();
+        }
+    }
+    let ok = state.store.sticker_delete(&hash);
+    Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
+/// GET /api/stickers/{hash}/raw：图片字节。
+async fn sticker_raw(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(hash): axum::extract::Path<String>,
+) -> Result<axum::response::Response, (axum::http::StatusCode, String)> {
+    if !valid_hash(&hash) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "hash 格式非法".into()));
+    }
+    let meta = state.store.sticker_get(&hash).ok_or((axum::http::StatusCode::NOT_FOUND, "不存在".into()))?;
+    let data_dir = state.cfg.read().await.data_dir.clone();
+    let p = std::path::Path::new(&data_dir).join("stickers").join(format!("{}.{}", meta.content_hash, meta.ext));
+    let bytes = std::fs::read(&p).map_err(|_| (axum::http::StatusCode::NOT_FOUND, "文件缺失".into()))?;
+    let mime = match meta.ext.as_str() {
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    };
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, mime), (axum::http::header::CACHE_CONTROL, "no-store")],
+        bytes,
+    )
+        .into_response())
+}
+
 /// GET /api/modules。
 async fn list_modules(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
     let modules = state.modules.list().await;
@@ -421,6 +531,7 @@ async fn chatlog_query(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use super::*;
     use crate::gateway::GatewayPhase;
     use crate::state::AccessLogEntry;
@@ -441,6 +552,7 @@ mod tests {
             allow_private: String::new(),
             master_enabled: false,
             trial_mode: true,
+        sticker_collect_enabled: true,
         };
         let modules = crate::modules::ModuleRegistry::new(
             std::sync::Arc::new(crate::store::ConfigRepo::open(dir.join("mods").to_str().unwrap()).unwrap()),
@@ -455,9 +567,10 @@ mod tests {
             std::sync::Arc::new(crate::api::RestClient::new(std::sync::Arc::new(
                 crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()),
             ))),
-            store,
+            std::sync::Arc::clone(&store),
             std::sync::Arc::new(crate::policies::PolicyStore::new(&dir)),
             modules,
+            std::sync::Arc::new(crate::stickers::Collector::new(std::sync::Arc::clone(&store), dir.to_str().unwrap())),
         ))
     }
 
@@ -705,6 +818,43 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = reqwest::get(format!("{base}/api/policy/boundary")).await.unwrap().json().await.unwrap();
         assert_eq!(body["content"], "自定义边界");
+    }
+
+    #[tokio::test]
+    async fn stickers_endpoints_roundtrip_and_traversal_guard() {
+        let state = test_state();
+        // 预置一张表情（走 repo + 落盘）
+        let hash = "a".repeat(64);
+        state.store.sticker_insert(&hash, "png", 10, "c2c:U1", "U1", 1);
+        let data_dir = state.cfg.read().await.data_dir.clone();
+        let sdir = std::path::Path::new(&data_dir).join("stickers");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(sdir.join(format!("{hash}.png")), b"img").unwrap();
+
+        let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        // list
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/stickers")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["items"][0]["content_hash"], hash);
+        // raw
+        let resp = reqwest::get(format!("{base}/api/stickers/{hash}/raw")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["content-type"], "image/png");
+        // hash 非法 → 400
+        let resp = reqwest::get(format!("{base}/api/stickers/NOTAHASH/raw")).await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // delete
+        let resp = reqwest::Client::new()
+            .delete(format!("{base}/api/stickers/{hash}"))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(state.store.sticker_count(), 0);
+        assert!(!sdir.join(format!("{hash}.png")).exists());
     }
 
     #[test]

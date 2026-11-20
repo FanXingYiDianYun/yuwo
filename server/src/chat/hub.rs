@@ -44,6 +44,12 @@ impl Hub {
     }
 
     async fn handle(&self, ev: DispatchEvent) {
+        // 表情收集附件（match 消耗 ev 前先取）
+        let ev_attachments: Vec<crate::gateway::events::MessageAttachment> = match &ev {
+            DispatchEvent::GroupAtMessage(m) => m.attachments.clone(),
+            DispatchEvent::C2cMessage(m) => m.attachments.clone(),
+            DispatchEvent::Other { .. } => Vec::new(),
+        };
         let (chat, sender_openid, msg_id, text) = match ev {
             DispatchEvent::GroupAtMessage(m) => (
                 ChatId::Group(m.group_openid.clone()),
@@ -98,6 +104,11 @@ impl Hub {
         // 3) 用户侧 chatlog
         self.state.chatlog.record(&chat.to_string(), &sender_openid, "user", &text).await;
 
+        // 3.5) 表情收集（尽力而为，不阻塞；开关可关）
+        if self.state.cfg.read().await.sticker_collect_enabled {
+            self.state.stickers.collect(&chat.to_string(), &sender_openid, &ev_attachments);
+        }
+
         // 4) 模块旁路通知（on_message；错误仅 warn）
         let ctx = crate::modules::MsgCtx {
             chat_id: chat.to_string(),
@@ -116,14 +127,54 @@ impl Hub {
         // 6) 同会话串行 + 全局 LLM 并发上限
         let _turn = session.turn_lock().await;
 
-        // 6.5) 命令短路：命中则直接发送回复（不走 LLM），入史 + chatlog。
-        // 试运行：不真实发送，仅记录。
-        if let Some(reply) = self.modules.handle_command(&ctx).await {
-            if self.state.trial_enabled() {
+        // 6.5) 命令短路：命中则直接发送回复（不走 LLM）。
+        // F-G2 留痕：命令是元操作，回复记 chatlog（assistant 行）但【不入会话历史】（避免污染 LLM 上下文）。
+        // 试运行：不真实发送，chatlog 照记（trial=true）。
+        if let Some(action) = self.modules.handle_command(&ctx).await {
+            let trial = self.state.trial_enabled();
+            let log_line: String = match &action {
+                crate::modules::CommandAction::Text(t) => t.clone(),
+                crate::modules::CommandAction::SendSticker => "[sticker]".into(),
+                crate::modules::CommandAction::SendMarkdown(_) => "[markdown]".into(),
+            };
+            if trial {
                 tracing::info!("[试运行] 拦截命令回复 1 条");
             } else {
-                let _ = self.send_reply(&chat, &[reply]).await;
+                match &action {
+                    crate::modules::CommandAction::Text(t) => {
+                        let _ = self.send_reply(&chat, std::slice::from_ref(t)).await;
+                    }
+                    crate::modules::CommandAction::SendSticker => {
+                        // 随机取一张 → 上传 → 发送；任一步失败降级为文字提示
+                        let sent = self.send_random_sticker(&chat).await;
+                        if !sent {
+                            let _ = self.send_reply(&chat, &["表情发送失败，稍后再试".to_string()]).await;
+                        }
+                    }
+                    crate::modules::CommandAction::SendMarkdown(md) => {
+                        match self.state.windows.acquire(&chat).await {
+                            Some((window_msg_id, seq)) => {
+                                let r = crate::api::message::send_markdown(
+                                    &self.state.rest,
+                                    &chat,
+                                    md,
+                                    Some(&window_msg_id),
+                                    Some(seq),
+                                )
+                                .await;
+                                if let Err(e) = r {
+                                    tracing::warn!("markdown 发送失败，降级纯文本: {e}");
+                                    let _ = self.send_reply(&chat, std::slice::from_ref(md)).await;
+                                }
+                            }
+                            None => {
+                                tracing::warn!("被动回复窗口耗尽/过期，markdown 未发");
+                            }
+                        }
+                    }
+                }
             }
+            self.state.chatlog.record_trial(&chat.to_string(), "yuwo", "assistant", &log_line, trial).await;
             return;
         }
         let llm = match &*self.state.llm.read().await {
@@ -189,6 +240,37 @@ impl Hub {
         }
     }
 
+    /// /meme：随机取表情 → 上传（现传现用）→ msg_type=7 发送。
+    /// 返回是否成功；失败由调用方降级为文字提示。
+    async fn send_random_sticker(&self, chat: &ChatId) -> bool {
+        let Some(meta) = self.state.store.sticker_random() else { return false };
+        let file_name = format!("{}.{}", meta.content_hash, meta.ext);
+        let path = std::path::Path::new(&self.state.cfg.read().await.data_dir)
+            .join("stickers")
+            .join(&file_name);
+        let file_info = match crate::api::media::upload_image(&self.state.rest, chat, &path, &file_name).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!("表情上传失败: {e}");
+                return false;
+            }
+        };
+        let Some((msg_id, seq)) = self.state.windows.acquire(chat).await else {
+            tracing::warn!("被动回复窗口耗尽/过期，表情未发");
+            return false;
+        };
+        match crate::api::media::send_media(&self.state.rest, chat, &file_info, &msg_id, seq).await {
+            Ok(_) => {
+                self.state.stats.set(|s| s.messages_sent += 1);
+                true
+            }
+            Err(e) => {
+                tracing::warn!("表情发送失败: {e}");
+                false
+            }
+        }
+    }
+
     /// 发送拆条气泡（LLM 路径与命令路径共用）：循环 acquire 窗口→发送→200ms→失败 break。
     /// 返回成功条数；messages_sent 在此计数。trial 判断由调用方负责。
     async fn send_reply(&self, chat: &ChatId, bubbles: &[String]) -> usize {
@@ -242,6 +324,7 @@ mod tests {
             allow_private: String::new(),
             master_enabled: true,
             trial_mode: false,
+        sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(
             {
@@ -258,9 +341,10 @@ mod tests {
             Arc::new(WindowStore::new()),
             Arc::new(ChatlogWriter::new(&dir)),
             Arc::new(RestClient::new(Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into())))),
-            store,
+            Arc::clone(&store),
             Arc::new(crate::policies::PolicyStore::new(&dir)),
             Arc::clone(&modules),
+            Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
         ));
         (state, modules)
     }
@@ -381,6 +465,7 @@ mod tests {
             allow_private: String::new(),
             master_enabled: true,
             trial_mode: true, // 试运行开
+        sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
         tokens.preset_token_for_test("test-token").await;
@@ -395,9 +480,10 @@ mod tests {
             Arc::new(WindowStore::new()),
             Arc::new(ChatlogWriter::new(&dir)),
             Arc::new(RestClient::with_base(&format!("http://{send_addr}"), tokens)),
-            store,
+            Arc::clone(&store),
             Arc::new(crate::policies::PolicyStore::new(&dir)),
             Arc::clone(&modules),
+            Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
         ));
 
         let (tx, rx) = broadcast::channel(8);
@@ -471,6 +557,7 @@ mod tests {
             allow_private: String::new(),
             master_enabled: true,
             trial_mode: false, // 试运行关：真实走发送
+        sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
         tokens.preset_token_for_test("test-token").await;
@@ -485,9 +572,10 @@ mod tests {
             Arc::new(WindowStore::new()),
             Arc::new(ChatlogWriter::new(&dir)),
             Arc::new(RestClient::with_base(&format!("http://{send_addr}"), tokens)),
-            store,
+            Arc::clone(&store),
             Arc::new(crate::policies::PolicyStore::new(&dir)),
             Arc::clone(&modules),
+            Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
         ));
         // 预置清洗规则：咕 → 呱（写文件即真相）
         state.policies.write_cleaning(r#"{"leak_guard":true,"replacements":[{"from":"咕","to":"呱","regex":false}]}"#).unwrap();
@@ -510,6 +598,222 @@ mod tests {
         assert_eq!(sends[0]["content"], "呱呱来啦", "发送内容应为清洗后文本");
         assert_eq!(sends[0]["msg_seq"], 1);
         assert_eq!(sends[0]["msg_id"], "m1");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_command_short_circuit_e2e() {
+        // GATE-G1/F-G3：/help 命令短路——发送端收到文本、LLM 请求数 0、chatlog 含 assistant 行
+        use axum::routing::post;
+
+        // mock 发送端
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sent2 = Arc::clone(&sent);
+        let send_app = Router::new().route(
+            "/v2/users/{openid}/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sent = Arc::clone(&sent2);
+                async move {
+                    sent.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "id": "x" }))
+                }
+            }),
+        );
+        let send_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let send_addr = send_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(send_listener, send_app).await.unwrap() });
+
+        // mock LLM：计数请求
+        let llm_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let llm_hits2 = Arc::clone(&llm_hits);
+        let llm_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                llm_hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Json(serde_json::json!({
+                    "choices": [{"message": {"content": "不应出现"}}]
+                }))
+            }),
+        );
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(llm_listener, llm_app).await.unwrap() });
+
+        let dir = std::env::temp_dir().join(format!("yuwo-cmd-e2e-{}", std::process::id()));
+        let store = Arc::new(crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap());
+        let cfg = crate::config::Config {
+            app_id: "a".into(),
+            app_secret: "b".into(),
+            listen_addr: String::new(),
+            data_dir: dir.to_str().unwrap().into(),
+            llm_base_url: format!("http://{llm_addr}"),
+            llm_api_key: "k".into(),
+            llm_model: "m".into(),
+            owner_openid: "O".into(),
+            allow_groups: String::new(),
+            allow_private: String::new(),
+            master_enabled: true,
+            trial_mode: false,
+            sticker_collect_enabled: true,
+        };
+        let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
+        tokens.preset_token_for_test("t").await;
+        let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
+        modules.register_builtin(BuiltinModule::PrefixCommand).await;
+        let state = Arc::new(AppState::new(
+            cfg,
+            StatsHandle::new(),
+            Arc::new(SessionManager::new()),
+            Arc::new(WindowStore::new()),
+            Arc::new(ChatlogWriter::new(&dir)),
+            Arc::new(RestClient::with_base(&format!("http://{send_addr}"), tokens)),
+            Arc::clone(&store),
+            Arc::new(crate::policies::PolicyStore::new(&dir)),
+            Arc::clone(&modules),
+            Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
+        ));
+
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        let _ = tx.send(DispatchEvent::C2cMessage(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "m1", "author": { "user_openid": "O" }, "content": "/help"
+            }))
+            .unwrap(),
+        )));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        // 断言：发送端收到 /help 文本
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1, "应发送 1 条命令回复");
+        assert!(sends[0]["content"].as_str().unwrap().contains("可用命令"));
+        // LLM 请求数 0
+        assert_eq!(llm_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "命令不应走 LLM");
+        // chatlog 含 assistant 行
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap();
+        assert!(log.contains("assistant") && log.contains("可用命令"), "chatlog 应有命令 assistant 行: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_injection_e2e_tail_system() {
+        // GATE-G1/F-G3：echo 插件注入 → mock LLM 收到的 messages 末条为 system 且含注入文本
+        use axum::routing::post;
+
+        let llm_seen = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+        let llm_seen2 = Arc::clone(&llm_seen);
+        let llm_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| async move {
+                *llm_seen2.lock().unwrap() = Some(body);
+                Json(serde_json::json!({
+                    "choices": [{"message": {"content": "ok"}}]
+                }))
+            }),
+        );
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(llm_listener, llm_app).await.unwrap() });
+
+        let send_app = Router::new().route(
+            "/v2/users/{openid}/messages",
+            post(|| async { Json(serde_json::json!({ "id": "x" })) }),
+        );
+        let send_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let send_addr = send_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(send_listener, send_app).await.unwrap() });
+
+        let dir = std::env::temp_dir().join(format!("yuwo-inject-e2e-{}", std::process::id()));
+        let modules_dir = dir.join("modules").join("echo");
+        std::fs::create_dir_all(&modules_dir).unwrap();
+        std::fs::write(modules_dir.join("module.json"), serde_json::json!({
+            "id": "echo", "name": "echo", "version": "0.1.0", "entry": "echo_plugin", "enabled_by_default": true
+        }).to_string()).unwrap();
+        std::fs::copy(env!("CARGO_MANIFEST_DIR").to_string() + "/target/debug/echo_plugin", modules_dir.join("echo_plugin")).unwrap();
+
+        let store = Arc::new(crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap());
+        let cfg = crate::config::Config {
+            app_id: "a".into(),
+            app_secret: "b".into(),
+            listen_addr: String::new(),
+            data_dir: dir.to_str().unwrap().into(),
+            llm_base_url: format!("http://{llm_addr}"),
+            llm_api_key: "k".into(),
+            llm_model: "m".into(),
+            owner_openid: "O".into(),
+            allow_groups: String::new(),
+            allow_private: String::new(),
+            master_enabled: true,
+            trial_mode: false,
+            sticker_collect_enabled: true,
+        };
+        let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
+        tokens.preset_token_for_test("t").await;
+        let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
+        modules.register_builtin(BuiltinModule::PrefixCommand).await;
+        modules.scan_plugins().await;
+        let state = Arc::new(AppState::new(
+            cfg,
+            StatsHandle::new(),
+            Arc::new(SessionManager::new()),
+            Arc::new(WindowStore::new()),
+            Arc::new(ChatlogWriter::new(&dir)),
+            Arc::new(RestClient::with_base(&format!("http://{send_addr}"), tokens)),
+            Arc::clone(&store),
+            Arc::new(crate::policies::PolicyStore::new(&dir)),
+            Arc::clone(&modules),
+            Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
+        ));
+
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        let _ = tx.send(DispatchEvent::C2cMessage(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "m1", "author": { "user_openid": "O" }, "content": "hello"
+            }))
+            .unwrap(),
+        )));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        let seen = llm_seen.lock().unwrap().clone().expect("LLM 应被调用");
+        let msgs = seen["messages"].as_array().unwrap();
+        let last = msgs.last().unwrap();
+        assert_eq!(last["role"], "system", "注入应在末条 system（F-4 裁决：注入在 recent 之后）");
+        assert!(last["content"].as_str().unwrap().contains("[echo-plugin 在场]"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn slow_plugin_pre_llm_times_out() {
+        // GATE-G1/F-G3：slow_plugin 10s 不应答 → collect_injections 3s 超时返回空，总耗时 <5s
+        let dir = std::env::temp_dir().join(format!("yuwo-slow-e2e-{}", std::process::id()));
+        let modules_dir = dir.join("modules").join("slow");
+        std::fs::create_dir_all(&modules_dir).unwrap();
+        std::fs::write(modules_dir.join("module.json"), serde_json::json!({
+            "id": "slow", "name": "slow", "version": "0.1.0", "entry": "slow_plugin", "enabled_by_default": true
+        }).to_string()).unwrap();
+        std::fs::copy(env!("CARGO_MANIFEST_DIR").to_string() + "/target/debug/slow_plugin", modules_dir.join("slow_plugin")).unwrap();
+
+        let store = Arc::new(crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap());
+        let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
+        modules.scan_plugins().await;
+        modules.set_enabled("slow", true).await.unwrap();
+
+        let started = std::time::Instant::now();
+        let msg_ctx = crate::modules::MsgCtx { chat_id: "c2c:U1".into(), sender: "U1".into(), text: "hi".into() };
+        let injects = modules.collect_injections(&msg_ctx).await;
+        let elapsed = started.elapsed();
+        assert!(injects.is_empty(), "超时应返回空");
+        assert!(elapsed < Duration::from_secs(5), "3s 超时应生效，实际 {elapsed:?}");
+        // 清理：kill 插件
+        modules.set_enabled("slow", false).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 

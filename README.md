@@ -35,7 +35,7 @@ pnpm dev               # 代理到 http://127.0.0.1:8787
 | `YUWO_DATA_DIR` | `./data` | 本地数据目录（SQLite 等） |
 | `YUWO_LLM_BASE_URL` | `https://api.deepseek.com` | OpenAI 兼容端点；实现自动补 /v1 前缀（base 已以 /v1 结尾则直拼）；其他版本段端点暂不支持 |
 
-> 面板保存的配置存储于本地 SQLite，**优先于 .env** 中的同名变量；总开关默认关、试运行默认开。在面板保存过配置后，.env 中对应字段不再生效（面板优先）。
+> 面板保存的配置存储于本地 SQLite，**优先于 .env** 中的同名变量；总开关默认关、试运行默认开。在面板保存过配置后，.env 中对应字段不再生效（面板优先）。修改服务端口后，vite dev 代理目标用环境变量 YUWO_API_TARGET 同步。
 
 ## 插件开发
 

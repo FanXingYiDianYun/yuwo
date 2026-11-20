@@ -95,6 +95,7 @@ impl PluginProcess {
     }
 
     /// kill：子进程终止 + stdin 关闭 + pending 全部回递错误。
+    /// 状态保护：当前已是 Error（spawn 失败占位/握手失败）时不覆写为 Exited。
     pub async fn kill(&mut self) {
         let _ = self.child.kill().await;
         // stdin 随 self 释放关闭
@@ -102,24 +103,32 @@ impl PluginProcess {
         for (_, tx) in pending.drain() {
             let _ = tx.send(serde_json::json!({ "error": "plugin killed" }));
         }
-        self.state = PluginState::Exited;
+        if !matches!(self.state, PluginState::Error(_)) {
+            self.state = PluginState::Exited;
+        }
     }
 
 }
 
 /// spawn 插件并完成 3s 握手。失败时子进程已被 kill。
-pub async fn spawn(id: &str, dir: &Path, _manifest: &ModuleManifest) -> Result<Arc<Mutex<PluginProcess>>, String> {
+pub async fn spawn(id: &str, dir: &Path) -> Result<Arc<Mutex<PluginProcess>>, String> {
     // entry 为相对插件目录的路径。current_dir + 相对 entry 在 std 的 exec 语义下
-    // 会按"调用方 cwd"解析导致 ENOENT（实测），因此这里先把 dir/entry 规范化为绝对路径：
-    // dir 必须存在（canonicalize 校验），entry 仅拼接其下，不接受用户传绝对路径越权。
+    // 会按"调用方 cwd"解析导致 ENOENT（实测），因此这里先把 dir/entry 规范化为绝对路径。
+    // F-G1：entry canonicalize 后必须仍在插件目录内（防绝对路径/../../ 上跳穿越）。
     let manifest_file: PluginManifestFile = serde_json::from_str(
         &std::fs::read_to_string(dir.join("module.json")).map_err(|e| format!("读 module.json 失败: {e}"))?,
     )
     .map_err(|e| format!("module.json 解析失败: {e}"))?;
     let abs_dir = std::fs::canonicalize(dir).map_err(|e| format!("插件目录不可用: {e}"))?;
     let entry_path = abs_dir.join(&manifest_file.entry);
+    let entry_canon = entry_path
+        .canonicalize()
+        .map_err(|e| format!("entry 不可用: {e}"))?;
+    if !entry_canon.starts_with(&abs_dir) {
+        return Err("entry 越界插件目录".into());
+    }
 
-    let mut child = tokio::process::Command::new(&entry_path)
+    let mut child = tokio::process::Command::new(&entry_canon)
         .current_dir(&abs_dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -170,7 +179,9 @@ pub async fn spawn(id: &str, dir: &Path, _manifest: &ModuleManifest) -> Result<A
             }
         }
         let mut p = pending_ref.lock().await;
-        p.state = PluginState::Exited;
+        if !matches!(p.state, PluginState::Error(_)) {
+            p.state = PluginState::Exited;
+        }
         let mut pending = p.pending.lock().await;
         for (_, tx) in pending.drain() {
             let _ = tx.send(serde_json::json!({ "error": "plugin exited" }));
@@ -222,6 +233,11 @@ async fn write_line(proc: &Arc<Mutex<PluginProcess>>, v: &serde_json::Value) -> 
         .map_err(|e| format!("写 stdin 失败: {e}"))?;
     p.stdin.flush().await.map_err(|e| format!("flush 失败: {e}"))?;
     Ok(())
+}
+
+/// F-G4：超时后清空 pending（防泄漏；oneshot 已被调用方丢弃，响应到达时找不到即忽略）。
+pub async fn cancel_pending(proc: &Arc<Mutex<PluginProcess>>) {
+    proc.lock().await.pending.lock().await.clear();
 }
 
 /// on_message 通知（无 id；写失败 → state=Exited）。
@@ -277,5 +293,46 @@ pub async fn request_pre_llm(proc: &Arc<Mutex<PluginProcess>>, ctx: &MsgCtx) -> 
     match rx.await {
         Ok(v) => v["result"]["inject"].as_str().map(|s| s.to_string()),
         Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spawn_rejects_absolute_entry_traversal() {
+        // F-G1：entry 为绝对路径（/bin/true）→ 拒绝（不允许越出插件目录）
+        let dir = std::env::temp_dir().join(format!("yuwo-trav-abs-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("module.json"),
+            serde_json::json!({ "id": "t", "name": "t", "version": "0.1.0", "entry": "/bin/true" }).to_string(),
+        )
+        .unwrap();
+        let r = spawn("t", &dir).await;
+        let err = match r {
+            Err(e) => e,
+            Ok(_) => panic!("绝对路径 entry 应被拒"),
+        };
+        assert!(err.contains("越界") || err.contains("不可用"), "实际错误: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn spawn_rejects_relative_upward_traversal() {
+        // F-G1：entry 相对上跳（../../）→ canonicalize 后不在插件目录内 → 拒绝
+        let dir = std::env::temp_dir().join(format!("yuwo-trav-rel-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("module.json"),
+            serde_json::json!({ "id": "t", "name": "t", "version": "0.1.0", "entry": "../../echo_plugin" }).to_string(),
+        )
+        .unwrap();
+        let r = spawn("t", &dir).await;
+        assert!(r.is_err(), "上跳 entry 应被拒");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -30,6 +30,8 @@ pub struct Config {
     pub master_enabled: bool,
     /// 试运行（默认 true：不实际发送仅记录）
     pub trial_mode: bool,
+    /// 表情收集开关（默认 true）
+    pub sticker_collect_enabled: bool,
 }
 
 impl Config {
@@ -51,6 +53,7 @@ impl Config {
             allow_private: get("YUWO_ALLOW_PRIVATE").unwrap_or_default(),
             master_enabled: false,
             trial_mode: true,
+            sticker_collect_enabled: true,
         }
     }
 
@@ -84,6 +87,14 @@ impl Config {
                 _ => default,
             }
         };
+        let sticker_collect_enabled = match repo.get("sticker_collect_enabled").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("YUWO_STICKER_COLLECT")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(true),
+        };
         Config {
             app_id: pick("app_id", &env.app_id, ""),
             app_secret: pick("app_secret", &env.app_secret, ""),
@@ -97,6 +108,7 @@ impl Config {
             allow_private: pick("allow_private", &env.allow_private, ""),
             master_enabled: parse_bool("master_enabled", false),
             trial_mode: parse_bool("trial_mode", true),
+            sticker_collect_enabled,
         }
     }
 
@@ -125,6 +137,7 @@ impl fmt::Debug for Config {
             .field("allow_private", &self.allow_private)
             .field("master_enabled", &self.master_enabled)
             .field("trial_mode", &self.trial_mode)
+            .field("sticker_collect_enabled", &self.sticker_collect_enabled)
             .finish()
     }
 }
@@ -133,7 +146,7 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {} }}",
+            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {} }}",
             self.app_id,
             self.app_secret.len(),
             self.listen_addr,
@@ -145,7 +158,8 @@ impl fmt::Display for Config {
             self.allow_groups,
             self.allow_private,
             self.master_enabled,
-            self.trial_mode
+            self.trial_mode,
+            self.sticker_collect_enabled
         )
     }
 }
@@ -169,6 +183,7 @@ mod tests {
             allow_private: String::new(),
             master_enabled: false,
             trial_mode: true,
+            sticker_collect_enabled: true,
         };
         let s = format!("{cfg:?}");
         assert!(!s.contains("super-secret-value"), "debug 不应含明文 secret: {s}");
@@ -194,6 +209,7 @@ mod tests {
             allow_private: String::new(),
             master_enabled: false,
             trial_mode: true,
+            sticker_collect_enabled: true,
         };
         assert!(!mk("", "k").has_credentials());
         assert!(mk("s", "k").has_credentials());
@@ -220,6 +236,7 @@ mod tests {
             allow_private: String::new(),
             master_enabled: false,
             trial_mode: true,
+            sticker_collect_enabled: true,
         };
         // repo 为空：全部回退 env
         let c = Config::effective(&repo, &env);

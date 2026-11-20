@@ -6,6 +6,7 @@ mod logging;
 mod modules;
 mod policies;
 mod state;
+mod stickers;
 mod store;
 mod web;
 
@@ -20,16 +21,6 @@ fn main() {
 
     let cfg = config::Config::from_env();
     tracing::info!("yuwo-server 启动: {cfg:?}");
-
-    // 初始化存储（WAL + kv 占位表）
-    match store::open(&cfg.data_dir) {
-        Ok(conn) => {
-            if let Err(e) = store::kv_set(&conn, "boot", &format!("{}", now_secs())) {
-                tracing::warn!("kv 写入失败: {e}");
-            }
-        }
-        Err(e) => tracing::error!("存储初始化失败: {e}"),
-    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
     runtime.block_on(async_main(cfg));
@@ -74,19 +65,23 @@ async fn async_main(env_cfg: config::Config) {
     let policies = Arc::new(policies::PolicyStore::new(Path::new(&cfg.data_dir)));
     policies.ensure_seeded();
 
+    // 表情收集器
+    let stickers = Arc::new(stickers::Collector::new(Arc::clone(&store), &cfg.data_dir));
+
     // 模块注册表（内置 + 插件扫描）
     let modules = modules::ModuleRegistry::new(Arc::clone(&store), PathBuf::from(&cfg.data_dir).join("modules"));
     modules.register_builtin(modules::BuiltinModule::PrefixCommand).await;
     modules.scan_plugins().await;
 
-    let state = Arc::new(state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules)));
+    let state = Arc::new(state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules), Arc::clone(&stickers)));
 
     // hub 主循环
     let hub = chat::hub::Hub::new(Arc::clone(&state), Arc::clone(&modules));
     tokio::spawn(async move { hub.run(events_rx).await });
 
-    // HTTP 面板
-    let app = web::router(Arc::clone(&state), PathBuf::from("web/dist"));
+    // HTTP 面板（静态目录锚定：env 优先，其次 current_exe 上溯，最后相对 cwd）
+    let web_dist = web::resolve_web_dir(std::env::var("YUWO_WEB_DIR").ok().as_deref());
+    let app = web::router(Arc::clone(&state), web_dist);
     let listener = match tokio::net::TcpListener::bind(&state.cfg.read().await.listen_addr).await {
         Ok(l) => l,
         Err(e) => {
