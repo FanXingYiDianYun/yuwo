@@ -10,7 +10,7 @@ use crate::chat::reply::parse_reply;
 use crate::policies::compose_system;
 use crate::chat::session::{ChatId, ChatMessage, Role};
 use crate::gateway::events::DispatchEvent;
-use crate::modules::{BuiltinModule, ModuleRegistry};
+use crate::modules::ModuleRegistry;
 use crate::state::{AccessLogEntry, AppState};
 
 /// 全局 LLM 并发上限。
