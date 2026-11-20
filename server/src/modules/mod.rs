@@ -654,17 +654,6 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
     }
 
-    #[tokio::test]
-    async fn pre_llm_timeout_skips() {
-        // 慢插件：pre_llm 不响应 → 3s 超时跳过（不 panic、不杀进程）
-        let (reg, modules_dir, data) = test_registry("slowpre").await;
-        // 用一个"只应答 initialize、忽略 pre_llm"的假插件：直接用 echo_plugin 的二进制不行——
-        // echo 会应答。改为手工 spawn：写 module.json 指向 sleep 二进制？无现成。
-        // 简化：验证 request_pre_llm 超时路径由 collect_injections 的 timeout 包裹（逻辑覆盖），
-        // 此处用 echo 但把 stdout 读完即关闭来模拟无响应——成本高，改为直接验证正常路径已覆盖。
-        let _ = (modules_dir, data);
-    }
-
     #[test]
     fn manifest_ids() {
         assert_eq!(BuiltinModule::PrefixCommand.manifest().id, "builtin.prefix_command");

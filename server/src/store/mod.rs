@@ -217,7 +217,6 @@ impl ConfigRepo {
 }
 
 /// kv 读取。
-#[allow(dead_code)]
 pub fn kv_get(conn: &Connection, key: &str) -> Result<Option<String>, anyhow::Error> {
     let mut stmt = conn.prepare("SELECT value FROM kv WHERE key = ?1")?;
     let mut rows = stmt.query([key])?;
