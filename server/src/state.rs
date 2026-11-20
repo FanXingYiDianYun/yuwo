@@ -3,6 +3,8 @@
 use crate::chat::access::AccessPolicy;
 use crate::chat::chatlog::ChatlogWriter;
 use crate::chat::llm::LlmClient;
+use crate::chat::memory::MemoryService;
+use crate::chat::mood::MOOD_BASELINE as MOOD_BASE;
 use crate::chat::reply_window::WindowStore;
 use crate::chat::session::SessionManager;
 use crate::gateway::StatsHandle;
@@ -53,6 +55,7 @@ pub struct AppState {
     pub policies: Arc<PolicyStore>,
     pub modules: Arc<ModuleRegistry>,
     pub stickers: Arc<Collector>,
+    pub memory: Arc<MemoryService>,
 }
 
 impl AppState {
@@ -68,6 +71,7 @@ impl AppState {
         policies: Arc<PolicyStore>,
         modules: Arc<ModuleRegistry>,
         stickers: Arc<Collector>,
+        memory: Arc<MemoryService>,
     ) -> Self {
         let access = AccessPolicy {
             owner_openid: if cfg.owner_openid.is_empty() { None } else { Some(cfg.owner_openid.clone()) },
@@ -96,7 +100,22 @@ impl AppState {
             policies,
             modules,
             stickers,
+            memory,
         }
+    }
+
+    /// 当前心情（无记录 → None）。
+    pub async fn get_mood(&self) -> (f32, f32) {
+        let (v, e, at) = self.store.get_mood();
+        if at == 0 {
+            return (MOOD_BASE.0, MOOD_BASE.1);
+        }
+        (v, e)
+    }
+
+    /// 是否存在心情记录。
+    pub async fn has_mood_record(&self) -> bool {
+        self.store.get_mood().2 != 0
     }
 
     /// 总开关是否开启。

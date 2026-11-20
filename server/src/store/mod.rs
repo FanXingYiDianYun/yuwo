@@ -45,6 +45,22 @@ fn migrate(conn: &Connection) -> Result<(), anyhow::Error> {
              COMMIT;",
         )?;
     }
+    if version < 3 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS memories (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 content TEXT NOT NULL,
+                 chat_id TEXT NOT NULL,
+                 weight REAL NOT NULL DEFAULT 1.0,
+                 created_at INTEGER NOT NULL,
+                 last_hit_at INTEGER NOT NULL,
+                 hit_count INTEGER NOT NULL DEFAULT 0
+             );
+             PRAGMA user_version = 3;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -183,6 +199,205 @@ impl ConfigRepo {
     }
 }
 
+/// 记忆容量上限（生产；测试可传小 cap）。
+pub const MEMORY_CAP: usize = 3000;
+
+/// 记忆条目。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MemoryItem {
+    pub id: i64,
+    pub content: String,
+    pub chat_id: String,
+    pub weight: f64,
+    pub created_at: i64,
+    pub last_hit_at: i64,
+    pub hit_count: i64,
+}
+
+/// LIKE 查询转义：% _ \。
+pub fn escape_like(q: &str) -> String {
+    q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+impl ConfigRepo {
+    /// 插入记忆（同 chat 同 content 精确匹配存在 → false）。
+    /// 插入后 count > cap → 按 score = weight/(1+距 last_hit 天数) 反复淘汰最低者直至 ≤ cap。
+    pub fn memory_insert(
+        &self,
+        content: &str,
+        chat_id: &str,
+        weight: f64,
+        now: i64,
+        cap: usize,
+    ) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        let exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE chat_id = ?1 AND content = ?2",
+                [chat_id, content],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if exists {
+            return false;
+        }
+        if conn
+            .execute(
+                "INSERT INTO memories(content, chat_id, weight, created_at, last_hit_at, hit_count)
+                 VALUES(?1, ?2, ?3, ?4, ?4, 0)",
+                [content, chat_id, &weight.to_string(), &now.to_string()],
+            )
+            .is_err()
+        {
+            return false;
+        }
+        // 容量淘汰：取 last_hit_at 最旧的前 2*超出数条，在 Rust 算分删最低，直至 ≤ cap
+        loop {
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+                .unwrap_or(0);
+            if count <= cap as i64 {
+                break;
+            }
+            let overflow = (count - cap as i64) as usize;
+            let take = (overflow * 2).to_string();
+            let mut stmt = match conn.prepare(
+                "SELECT id, weight, last_hit_at FROM memories ORDER BY last_hit_at ASC LIMIT ?1",
+            ) {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let candidates: Vec<(i64, f64, i64)> = stmt
+                .query_map([&take], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map(|rows| rows.flatten().collect::<Vec<_>>())
+                .unwrap_or_default();
+            drop(stmt);
+            if candidates.is_empty() {
+                break;
+            }
+            let mut scored: Vec<(f64, i64)> = candidates
+                .into_iter()
+                .map(|(id, weight, last_hit)| {
+                    let days = (now - last_hit).max(0) as f64 / 86400.0;
+                    (weight / (1.0 + days), id)
+                })
+                .collect();
+            scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let victims = scored.into_iter().take(overflow).map(|(_, id)| id).collect::<Vec<_>>();
+            for vid in victims {
+                let _ = conn.execute("DELETE FROM memories WHERE id = ?1", [vid]);
+            }
+        }
+        true
+    }
+
+    /// 搜索/分页（q 非空 → content LIKE；chat_id Some → 过滤；新在前）。
+    pub fn memory_search(
+        &self,
+        chat_id: Option<&str>,
+        q: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> (i64, Vec<MemoryItem>) {
+        let Ok(conn) = self.conn.lock() else { return (0, vec![]) };
+        let mut where_clauses: Vec<String> = Vec::new();
+        let mut params: Vec<String> = Vec::new();
+        if let Some(chat) = chat_id {
+            where_clauses.push("chat_id = ?".into());
+            params.push(chat.to_string());
+        }
+        if let Some(q) = q.filter(|s| !s.is_empty()) {
+            where_clauses.push("content LIKE '%' || ? || '%' ESCAPE '\\'".into());
+            params.push(escape_like(q));
+        }
+        let where_sql = if where_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", where_clauses.join(" AND "))
+        };
+        let total: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM memories {where_sql}"),
+                rusqlite::params_from_iter(params.iter()),
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let mut stmt = match conn.prepare(&format!(
+            "SELECT id, content, chat_id, weight, created_at, last_hit_at, hit_count
+             FROM memories {where_sql} ORDER BY last_hit_at DESC LIMIT ? OFFSET ?"
+        )) {
+            Ok(s) => s,
+            Err(_) => return (total, vec![]),
+        };
+        params.push(limit.to_string());
+        params.push(offset.to_string());
+        let items = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                Ok(MemoryItem {
+                    id: r.get(0)?,
+                    content: r.get(1)?,
+                    chat_id: r.get(2)?,
+                    weight: r.get(3)?,
+                    created_at: r.get(4)?,
+                    last_hit_at: r.get(5)?,
+                    hit_count: r.get(6)?,
+                })
+            })
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default();
+        (total, items)
+    }
+
+    /// 删除；返回是否删除了行。
+    pub fn memory_delete(&self, id: i64) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute("DELETE FROM memories WHERE id = ?1", [id])
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    /// 总数。
+    pub fn memory_count(&self) -> i64 {
+        let Ok(conn) = self.conn.lock() else { return 0 };
+        conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    /// 命中数与 last_hit 更新（循环调用即可）。
+    pub fn memory_bump_hits(&self, ids: &[i64], now: i64) {
+        let Ok(conn) = self.conn.lock() else { return };
+        for id in ids {
+            let _ = conn.execute(
+                "UPDATE memories SET hit_count = hit_count + 1, last_hit_at = ?1 WHERE id = ?2",
+                [now.to_string(), id.to_string()],
+            );
+        }
+    }
+
+    /// 心情读取（无记录 → baseline, updated_at=0）。
+    pub fn get_mood(&self) -> (f32, f32, i64) {
+        let v = self.get("mood.valence");
+        let e = self.get("mood.energy");
+        let at = self.get("mood.updated_at");
+        match (v, e) {
+            (Some(v), Some(e)) => (
+                v.parse().unwrap_or(crate::chat::mood::MOOD_BASELINE.0),
+                e.parse().unwrap_or(crate::chat::mood::MOOD_BASELINE.1),
+                at.and_then(|a| a.parse().ok()).unwrap_or(0),
+            ),
+            _ => (crate::chat::mood::MOOD_BASELINE.0, crate::chat::mood::MOOD_BASELINE.1, 0),
+        }
+    }
+
+    /// 心情写入。
+    pub fn set_mood(&self, valence: f32, energy: f32, now: i64) {
+        let _ = self.set("mood.valence", &valence.to_string());
+        let _ = self.set("mood.energy", &energy.to_string());
+        let _ = self.set("mood.updated_at", &now.to_string());
+    }
+}
+
 /// kv 写入（占位表的最小用法）。
 pub fn kv_set(conn: &Connection, key: &str, value: &str) -> Result<(), anyhow::Error> {
     conn.execute(
@@ -244,7 +459,7 @@ mod tests {
         // 幂等迁移
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, 3);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -281,7 +496,103 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, 3);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn escape_like_escapes_wildcards() {
+        assert_eq!(escape_like("100%"), "100\\%");
+        assert_eq!(escape_like("a_b"), "a\\_b");
+        assert_eq!(escape_like("a\\b"), "a\\\\b");
+        assert_eq!(escape_like("普通文字"), "普通文字");
+    }
+
+    #[test]
+    fn memory_insert_dedup_and_cap_eviction() {
+        let dir = std::env::temp_dir().join(format!("yuwo-mem-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        // cap=5 插 8 条（last_hit 递增，越新越后插）
+        for i in 0..8 {
+            assert!(repo.memory_insert(&format!("fact-{i}"), "c2c:U1", 1.0, 1000 + i, 5));
+        }
+        assert_eq!(repo.memory_count(), 5);
+        // 重复内容 → false
+        assert!(!repo.memory_insert("fact-7", "c2c:U1", 1.0, 2000, 5));
+        // 淘汰的是低分（旧 last_hit）条目
+        let (_, items) = repo.memory_search(Some("c2c:U1"), None, 10, 0);
+        for it in &items {
+            assert!(it.content.as_str() >= "fact-3", "应淘汰最旧者: {:?}", items);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn memory_search_filter_and_paging() {
+        let dir = std::env::temp_dir().join(format!("yuwo-mems-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        repo.memory_insert("苹果", "c2c:A", 1.0, 1, 3000);
+        repo.memory_insert("香蕉", "c2c:B", 1.0, 2, 3000);
+        let (total, items) = repo.memory_search(None, Some("苹"), 10, 0);
+        assert_eq!(total, 1);
+        assert_eq!(items[0].content, "苹果");
+        // LIKE 通配符被转义：搜 "苹果%" 不应命中
+        let (total, _) = repo.memory_search(None, Some("苹果%"), 10, 0);
+        assert_eq!(total, 0);
+        // chat_id 过滤 + 分页
+        let (total, _) = repo.memory_search(Some("c2c:A"), None, 10, 0);
+        assert_eq!(total, 1);
+        let (total, items) = repo.memory_search(None, None, 1, 1);
+        assert_eq!(total, 2);
+        assert_eq!(items.len(), 1);
+        // bump_hits 更新 last_hit
+        repo.memory_bump_hits(&[items[0].id], 999);
+        let (_, items) = repo.memory_search(None, None, 10, 0);
+        assert!(items.iter().any(|m| m.last_hit_at == 999));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mood_roundtrip_and_baseline() {
+        let dir = std::env::temp_dir().join(format!("yuwo-mood-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        // 无记录 → baseline
+        let (v, e, at) = repo.get_mood();
+        assert_eq!((v, e, at), (0.0, 0.5, 0));
+        repo.set_mood(0.6, 0.8, 12345);
+        let (v, e, at) = repo.get_mood();
+        assert_eq!((v, e, at), (0.6, 0.8, 12345));
+        // 解析失败 → 该字段回 baseline（另一字段保持）
+        repo.set("mood.valence", "not-a-number");
+        let (v, e, _) = repo.get_mood();
+        assert_eq!(v, crate::chat::mood::MOOD_BASELINE.0);
+        assert_eq!(e, 0.8);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_v2_to_v3_upgrades_old_db() {
+        // 手工构造 v2 旧库（只建 kv+stickers），open 后应升到 v3 且 memories 表存在
+        let dir = std::env::temp_dir().join(format!("yuwo-mig23-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("yuwo.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE stickers(content_hash TEXT PRIMARY KEY, ext TEXT NOT NULL, bytes INTEGER NOT NULL, chat_id TEXT NOT NULL, sender TEXT NOT NULL, first_seen INTEGER NOT NULL, use_count INTEGER NOT NULL DEFAULT 0);
+                 PRAGMA user_version = 2;",
+            ).unwrap();
+        }
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let conn = open(dir.to_str().unwrap()).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 3);
+        // memories 表可写
+        assert!(repo.memory_insert("x", "c2c:U", 1.0, 1, 3000));
         std::fs::remove_dir_all(&dir).ok();
     }
 

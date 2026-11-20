@@ -5,6 +5,8 @@
 pub enum CommandAction {
     /// 纯文本回复（走既有 send_reply 拆条路径）
     Text(String),
+    /// 记住一条内容（/remember；写入当前会话作用域记忆）
+    Remember(String),
     /// 随机发一张表情库图片（/meme）
     SendSticker,
     /// 发送 markdown（/about；权限不足时 hub 降级纯文本）

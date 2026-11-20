@@ -116,17 +116,6 @@ fn write_file(path: &Path, content: &str) -> Result<(), anyhow::Error> {
 }
 
 /// system 提示词组装（纯函数）：人格卡在前、行为边界在后；均 trim；全空返回空串。
-pub fn compose_system(persona: &str, boundary: &str) -> String {
-    let persona = persona.trim();
-    let boundary = boundary.trim();
-    match (persona.is_empty(), boundary.is_empty()) {
-        (false, false) => format!("{persona}\n\n{boundary}"),
-        (false, true) => persona.to_string(),
-        (true, false) => boundary.to_string(),
-        (true, true) => String::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,23 +176,4 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn compose_system_joins_persona_then_boundary() {
-        assert_eq!(compose_system("人格", "边界"), "人格\n\n边界");
-    }
-
-    #[test]
-    fn compose_system_empty_boundary_uses_persona_only() {
-        assert_eq!(compose_system("  人格  ", "  "), "人格");
-    }
-
-    #[test]
-    fn compose_system_empty_persona_uses_boundary_only() {
-        assert_eq!(compose_system(" ", "边界"), "边界");
-    }
-
-    #[test]
-    fn compose_system_both_empty_is_empty() {
-        assert_eq!(compose_system("  ", "  "), "");
-    }
 }

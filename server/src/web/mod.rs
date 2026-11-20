@@ -137,6 +137,10 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/stickers", get(list_stickers))
         .route("/api/stickers/{hash}", axum::routing::delete(delete_sticker))
         .route("/api/stickers/{hash}/raw", get(sticker_raw))
+        .route("/api/memories", get(list_memories).post(add_memory))
+        .route("/api/memory/{id}", axum::routing::delete(delete_memory))
+        .route("/api/mood", get(get_mood).put(put_mood))
+        .route("/api/mood/reset", post(reset_mood))
         .with_state(state);
 
     let static_router = if web_dist.exists() {
@@ -467,6 +471,89 @@ async fn sticker_raw(
         .into_response())
 }
 
+/// GET /api/memories?q=&limit=&offset=。
+async fn list_memories(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).min(200);
+    let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let query = q.get("q").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let (total, items) = state.store.memory_search(None, query, limit, offset);
+    let count = state.store.memory_count();
+    Json(serde_json::json!({ "total": total, "count": count, "items": items }))
+}
+
+/// POST /api/memory {"content"}：手动添加（chat_id="manual"）。
+async fn add_memory(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let content = body["content"].as_str().unwrap_or("").trim();
+    let n = content.chars().count();
+    if n == 0 || n > 500 {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "content 需 1~500 字符".into()));
+    }
+    let now = crate::chat::memory::now_secs();
+    let ok = state.store.memory_insert(content, "manual", 1.0, now, crate::store::MEMORY_CAP);
+    Ok(Json(serde_json::json!({ "ok": ok, "error": if ok { "" } else { "重复" } })))
+}
+
+/// DELETE /api/memory/{id}。
+async fn delete_memory(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": state.store.memory_delete(id) }))
+}
+
+/// GET /api/mood。
+async fn get_mood(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let (v, e, at) = state.store.get_mood();
+    Json(serde_json::json!({
+        "valence": v, "energy": e,
+        "descriptor": crate::chat::mood::mood_descriptor(v, e),
+        "updated_at": at,
+    }))
+}
+
+/// PUT /api/mood {"valence","energy"}：校验范围后写 kv。
+async fn put_mood(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let Some(v) = body["valence"].as_f64() else {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "缺少 valence".into()));
+    };
+    let Some(e) = body["energy"].as_f64() else {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "缺少 energy".into()));
+    };
+    if !(-1.0..=1.0).contains(&v) || !(0.0..=1.0).contains(&e) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "valence 需在 [-1,1]、energy 需在 [0,1]".into()));
+    }
+    let now = crate::chat::memory::now_secs();
+    state.store.set_mood(v as f32, e as f32, now);
+    let (v, e, at) = state.store.get_mood();
+    Ok(Json(serde_json::json!({
+        "valence": v, "energy": e,
+        "descriptor": crate::chat::mood::mood_descriptor(v, e),
+        "updated_at": at,
+    })))
+}
+
+/// POST /api/mood/reset：回到基线。
+async fn reset_mood(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let now = crate::chat::memory::now_secs();
+    let (bv, be) = crate::chat::mood::MOOD_BASELINE;
+    state.store.set_mood(bv, be, now);
+    let (v, e, at) = state.store.get_mood();
+    Json(serde_json::json!({
+        "valence": v, "energy": e,
+        "descriptor": crate::chat::mood::mood_descriptor(v, e),
+        "updated_at": at,
+    }))
+}
+
 /// GET /api/modules。
 async fn list_modules(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
     let modules = state.modules.list().await;
@@ -582,6 +669,7 @@ mod tests {
             allow_private: String::new(),
             master_enabled: false,
             trial_mode: true,
+            memory_extract_enabled: true,
         sticker_collect_enabled: true,
         };
         let modules = crate::modules::ModuleRegistry::new(
@@ -601,6 +689,7 @@ mod tests {
             std::sync::Arc::new(crate::policies::PolicyStore::new(&dir)),
             modules,
             std::sync::Arc::new(crate::stickers::Collector::new(std::sync::Arc::clone(&store), dir.to_str().unwrap())),
+            std::sync::Arc::new(crate::chat::memory::MemoryService::new(std::sync::Arc::clone(&store))),
         ))
     }
 

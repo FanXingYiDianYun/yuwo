@@ -65,15 +65,16 @@ async fn async_main(env_cfg: config::Config) {
     let policies = Arc::new(policies::PolicyStore::new(Path::new(&cfg.data_dir)));
     policies.ensure_seeded();
 
-    // 表情收集器
+    // 表情收集器与记忆服务
     let stickers = Arc::new(stickers::Collector::new(Arc::clone(&store), &cfg.data_dir));
+    let memory = Arc::new(chat::memory::MemoryService::new(Arc::clone(&store)));
 
     // 模块注册表（内置 + 插件扫描）
     let modules = modules::ModuleRegistry::new(Arc::clone(&store), PathBuf::from(&cfg.data_dir).join("modules"));
     modules.register_builtin(modules::BuiltinModule::PrefixCommand).await;
     modules.scan_plugins().await;
 
-    let state = Arc::new(state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules), Arc::clone(&stickers)));
+    let state = Arc::new(state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules), Arc::clone(&stickers), Arc::clone(&memory)));
 
     // hub 主循环
     let hub = chat::hub::Hub::new(Arc::clone(&state), Arc::clone(&modules));

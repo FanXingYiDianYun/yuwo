@@ -32,6 +32,8 @@ pub struct Config {
     pub trial_mode: bool,
     /// 表情收集开关（默认 true）
     pub sticker_collect_enabled: bool,
+    /// 记忆自动提取开关（默认 true）
+    pub memory_extract_enabled: bool,
 }
 
 impl Config {
@@ -53,6 +55,7 @@ impl Config {
             allow_private: get("YUWO_ALLOW_PRIVATE").unwrap_or_default(),
             master_enabled: false,
             trial_mode: true,
+            memory_extract_enabled: true,
             sticker_collect_enabled: true,
         }
     }
@@ -95,6 +98,14 @@ impl Config {
                 .map(|v| v == "true")
                 .unwrap_or(true),
         };
+        let memory_extract_enabled = match repo.get("memory_extract_enabled").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("YUWO_MEMORY_EXTRACT")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(true),
+        };
         Config {
             app_id: pick("app_id", &env.app_id, ""),
             app_secret: pick("app_secret", &env.app_secret, ""),
@@ -109,6 +120,7 @@ impl Config {
             master_enabled: parse_bool("master_enabled", false),
             trial_mode: parse_bool("trial_mode", true),
             sticker_collect_enabled,
+            memory_extract_enabled,
         }
     }
 
@@ -138,6 +150,7 @@ impl fmt::Debug for Config {
             .field("master_enabled", &self.master_enabled)
             .field("trial_mode", &self.trial_mode)
             .field("sticker_collect_enabled", &self.sticker_collect_enabled)
+            .field("memory_extract_enabled", &self.memory_extract_enabled)
             .finish()
     }
 }
@@ -146,7 +159,7 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {} }}",
+            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {} }}",
             self.app_id,
             self.app_secret.len(),
             self.listen_addr,
@@ -159,7 +172,8 @@ impl fmt::Display for Config {
             self.allow_private,
             self.master_enabled,
             self.trial_mode,
-            self.sticker_collect_enabled
+            self.sticker_collect_enabled,
+            self.memory_extract_enabled
         )
     }
 }
@@ -183,6 +197,7 @@ mod tests {
             allow_private: String::new(),
             master_enabled: false,
             trial_mode: true,
+            memory_extract_enabled: true,
             sticker_collect_enabled: true,
         };
         let s = format!("{cfg:?}");
@@ -209,6 +224,7 @@ mod tests {
             allow_private: String::new(),
             master_enabled: false,
             trial_mode: true,
+            memory_extract_enabled: true,
             sticker_collect_enabled: true,
         };
         assert!(!mk("", "k").has_credentials());
@@ -236,6 +252,7 @@ mod tests {
             allow_private: String::new(),
             master_enabled: false,
             trial_mode: true,
+            memory_extract_enabled: true,
             sticker_collect_enabled: true,
         };
         // repo 为空：全部回退 env

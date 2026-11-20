@@ -112,6 +112,71 @@ fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+impl LlmClient {
+    /// JSON 模式调用：请求体加 "response_format":{"type":"json_object"}；
+    /// 请求失败（HTTP 4xx/传输错误）→ 去掉 response_format 降级重试一次。
+    /// 响应 content 直接解析 JSON；失败 → 取第一个 '{' 到最后一个 '}' 子串再解析；仍失败 → Err。
+    pub async fn extract_json(&self, messages: &[ChatTurn]) -> Result<serde_json::Value, LlmError> {
+        if !self.configured() {
+            return Err(LlmError::NotConfigured);
+        }
+        let url = if self.base_url.ends_with("/v1") {
+            format!("{}/chat/completions", self.base_url)
+        } else {
+            format!("{}/v1/chat/completions", self.base_url)
+        };
+        let base_body = serde_json::json!({
+            "model": self.model,
+            "messages": messages,
+            "stream": false,
+        });
+        // 1) 带 response_format 尝试；失败（HTTP 4xx/传输错误）→ 2) 去掉重试一次
+        let mut body = base_body.clone();
+        body["response_format"] = serde_json::json!({ "type": "json_object" });
+        let mut resp = self
+            .http
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| LlmError::Request(e.to_string()))?;
+        if !resp.status().is_success() {
+            resp = self
+                .http
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .json(&base_body)
+                .send()
+                .await
+                .map_err(|e| LlmError::Request(e.to_string()))?;
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(LlmError::Request(format!("HTTP {status}: {}", truncate(&text, 200))));
+        }
+        let text = resp.text().await.map_err(|e| LlmError::Request(e.to_string()))?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| LlmError::Request(format!("响应解析失败: {e}")))?;
+        let content = v["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or_else(|| LlmError::Request(format!("响应缺少 content: {}", truncate(&text, 200))))?;
+        // 直接解析；失败 → 取 {..} 子串再解析
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(content) {
+            return Ok(parsed);
+        }
+        let first = content.find('{').ok_or_else(|| {
+            LlmError::Request(format!("content 非 JSON: {}", truncate(content, 200)))
+        })?;
+        let last = content.rfind('}').ok_or_else(|| {
+            LlmError::Request(format!("content 非 JSON: {}", truncate(content, 200)))
+        })?;
+        serde_json::from_str(&content[first..=last])
+            .map_err(|e| LlmError::Request(format!("content JSON 解析失败: {e}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

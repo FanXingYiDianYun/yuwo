@@ -7,7 +7,7 @@ use crate::api::message::{send_c2c, send_group, SendMessageBody};
 use crate::chat::access::Decision;
 use crate::chat::llm::{ChatTurn, LlmError};
 use crate::chat::reply::parse_reply;
-use crate::policies::compose_system;
+use crate::chat::memory::{build_system, mood_line};
 use crate::chat::session::{ChatId, ChatMessage, Role};
 use crate::gateway::events::DispatchEvent;
 use crate::modules::ModuleRegistry;
@@ -145,6 +145,7 @@ impl Hub {
             let trial = self.state.trial_enabled();
             let log_line: String = match &action {
                 crate::modules::CommandAction::Text(t) => t.clone(),
+                crate::modules::CommandAction::Remember(_) => "[remember]".into(),
                 crate::modules::CommandAction::SendSticker => "[sticker]".into(),
                 crate::modules::CommandAction::SendMarkdown(_) => "[markdown]".into(),
             };
@@ -154,6 +155,18 @@ impl Hub {
                 match &action {
                     crate::modules::CommandAction::Text(t) => {
                         let _ = self.send_reply(&chat, std::slice::from_ref(t)).await;
+                    }
+                    crate::modules::CommandAction::Remember(content) => {
+                        // /remember：先过清洗（防密钥落库），写入当前会话作用域
+                        let cfg_view = self.state.cfg.read().await.clone();
+                        let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
+                        let cleaned = self.state.policies.read_cleaning().apply(content, &secrets);
+                        let ok = self
+                            .state
+                            .memory
+                            .insert_scoped(&cleaned, &chat.to_string(), crate::store::MEMORY_CAP);
+                        let reply = if ok { "已记住" } else { "这条我已经记过了" };
+                        let _ = self.send_reply(&chat, &[reply.to_string()]).await;
                     }
                     crate::modules::CommandAction::SendSticker => {
                         // 随机取一张 → 上传 → 发送；任一步失败降级为文字提示
@@ -197,11 +210,21 @@ impl Hub {
         };
         let _permit = self.llm_permits.acquire().await;
 
-        // 7) 组装 messages：system（人格卡+行为边界，文件即真相每事件现读）+ 最近 12 条
+        // 7) 组装 messages：system = 心情行 → 记忆块 → 人格 → 行为边界（边界最后=最高遵从显著性）
         let persona = self.state.policies.read_persona();
         let boundary = self.state.policies.read_boundary();
+        let (mv, me) = self.state.get_mood().await;
+        let mood_text = if self.state.has_mood_record().await { mood_line(mv, me) } else { String::new() };
+        let mut memory_block = self.state.memory.inject_context(&chat).await;
+        let injects = self.modules.collect_injections(&ctx).await;
+        if !injects.is_empty() {
+            if !memory_block.is_empty() {
+                memory_block.push_str("\n\n");
+            }
+            memory_block.push_str(&injects.join("\n\n"));
+        }
         let recent = session.recent(12).await;
-        let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: compose_system(&persona, &boundary) }];
+        let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: build_system(&persona, &boundary, &mood_text, &memory_block) }];
         for m in recent {
             messages.push(ChatTurn {
                 role: match m.role {
@@ -210,12 +233,6 @@ impl Hub {
                 },
                 content: m.content,
             });
-        }
-
-        // 11) pre_llm 注入（模块）：非空时作为第二条 system
-        let injects = self.modules.collect_injections(&ctx).await;
-        if !injects.is_empty() {
-            messages.push(ChatTurn { role: "system", content: injects.join("\n\n") });
         }
 
         // 12) LLM 调用
@@ -249,6 +266,26 @@ impl Hub {
             session.push_history(ChatMessage { role: Role::Assistant, content: reply_full.clone() }).await;
             self.state.chatlog.record_trial(&chat.to_string(), "yuwo", "assistant", &reply_full, trial).await;
         }
+
+        // 17) 后台提取记忆 + 更新心情（fire-and-forget；试运行不跑；开关可关）
+        if !trial && sent_count > 0 && self.state.cfg.read().await.memory_extract_enabled
+            && let Some(llm) = &*self.state.llm.read().await {
+                let llm = Arc::clone(llm);
+                let memory = Arc::clone(&self.state.memory);
+                let permits = Arc::clone(&self.llm_permits);
+                let chat_id = chat.to_string();
+                let user_text = text;
+                let assistant_text = reply_full;
+                let cleaning = self.state.policies.read_cleaning();
+                let cfg_view = self.state.cfg.read().await.clone();
+                let secrets: Vec<String> = vec![cfg_view.app_secret.clone(), cfg_view.llm_api_key.clone()];
+                let now = crate::chat::memory::now_secs();
+                tokio::spawn(async move {
+                    memory
+                        .extract_and_update(&llm, permits, &chat_id, &user_text, &assistant_text, &cleaning, &secrets, now)
+                        .await;
+                });
+            }
     }
 
     /// /meme：随机取表情 → 上传（现传现用）→ msg_type=7 发送。
@@ -337,6 +374,7 @@ mod tests {
             allow_private: String::new(),
             master_enabled: true,
             trial_mode: false,
+            memory_extract_enabled: true,
         sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(
@@ -358,6 +396,7 @@ mod tests {
             Arc::new(crate::policies::PolicyStore::new(&dir)),
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
+            Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
         ));
         (state, modules)
     }
@@ -471,13 +510,14 @@ mod tests {
             listen_addr: String::new(),
             data_dir: dir.to_str().unwrap().into(),
             llm_base_url: format!("http://{llm_addr}"),
-            llm_api_key: "k".into(),
+            llm_api_key: "test-key-0123456789abcdef".into(),
             llm_model: "m".into(),
             owner_openid: "O".into(),
             allow_groups: String::new(),
             allow_private: String::new(),
             master_enabled: true,
             trial_mode: true, // 试运行开
+            memory_extract_enabled: true,
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -497,6 +537,7 @@ mod tests {
             Arc::new(crate::policies::PolicyStore::new(&dir)),
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
+            Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
         ));
 
         let (tx, rx) = broadcast::channel(8);
@@ -563,13 +604,14 @@ mod tests {
             listen_addr: String::new(),
             data_dir: dir.to_str().unwrap().into(),
             llm_base_url: format!("http://{llm_addr}"),
-            llm_api_key: "k".into(),
+            llm_api_key: "test-key-0123456789abcdef".into(),
             llm_model: "m".into(),
             owner_openid: "O".into(),
             allow_groups: String::new(),
             allow_private: String::new(),
             master_enabled: true,
             trial_mode: false, // 试运行关：真实走发送
+            memory_extract_enabled: true,
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -589,6 +631,7 @@ mod tests {
             Arc::new(crate::policies::PolicyStore::new(&dir)),
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
+            Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
         ));
         // 预置清洗规则：咕 → 呱（写文件即真相）
         state.policies.write_cleaning(r#"{"leak_guard":true,"replacements":[{"from":"咕","to":"呱","regex":false}]}"#).unwrap();
@@ -660,13 +703,14 @@ mod tests {
             listen_addr: String::new(),
             data_dir: dir.to_str().unwrap().into(),
             llm_base_url: format!("http://{llm_addr}"),
-            llm_api_key: "k".into(),
+            llm_api_key: "test-key-0123456789abcdef".into(),
             llm_model: "m".into(),
             owner_openid: "O".into(),
             allow_groups: String::new(),
             allow_private: String::new(),
             master_enabled: true,
             trial_mode: false,
+            memory_extract_enabled: true,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -684,6 +728,7 @@ mod tests {
             Arc::new(crate::policies::PolicyStore::new(&dir)),
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
+            Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
         ));
 
         let (tx, rx) = broadcast::channel(8);
@@ -713,16 +758,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hub_injection_e2e_tail_system() {
+    async fn hub_injection_e2e_first_system() {
         // GATE-G1/F-G3：echo 插件注入 → mock LLM 收到的 messages 末条为 system 且含注入文本
+        crate::logging::init();
         use axum::routing::post;
 
-        let llm_seen = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+        let llm_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
         let llm_seen2 = Arc::clone(&llm_seen);
         let llm_app = Router::new().route(
             "/v1/chat/completions",
             post(move |Json(body): Json<serde_json::Value>| async move {
-                *llm_seen2.lock().unwrap() = Some(body);
+                llm_seen2.lock().unwrap().push(body);
                 Json(serde_json::json!({
                     "choices": [{"message": {"content": "ok"}}]
                 }))
@@ -755,13 +801,14 @@ mod tests {
             listen_addr: String::new(),
             data_dir: dir.to_str().unwrap().into(),
             llm_base_url: format!("http://{llm_addr}"),
-            llm_api_key: "k".into(),
+            llm_api_key: "test-key-0123456789abcdef".into(),
             llm_model: "m".into(),
             owner_openid: "O".into(),
             allow_groups: String::new(),
             allow_private: String::new(),
             master_enabled: true,
             trial_mode: false,
+            memory_extract_enabled: true,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -769,6 +816,7 @@ mod tests {
         let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
         modules.register_builtin(BuiltinModule::PrefixCommand).await;
         modules.scan_plugins().await;
+        assert!(modules.is_enabled("echo").await, "scan 后 echo 应启用");
         let state = Arc::new(AppState::new(
             cfg,
             StatsHandle::new(),
@@ -780,26 +828,51 @@ mod tests {
             Arc::new(crate::policies::PolicyStore::new(&dir)),
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
+            Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
         ));
 
         let (tx, rx) = broadcast::channel(8);
         let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
         let h = tokio::spawn(async move { hub.run(rx).await });
+        // 等 hub.run 进入 recv（广播无滞留重放：订阅前 send 会丢）
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let _ = tx.send(DispatchEvent::C2cMessage(Box::new(
             serde_json::from_value(serde_json::json!({
                 "id": "m1", "author": { "user_openid": "O" }, "content": "hello"
             }))
             .unwrap(),
         )));
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let probe = modules.collect_injections(&crate::modules::MsgCtx {
+            chat_id: "c2c:O".into(), sender: "O".into(), text: "hello".into(),
+        }).await;
+        assert!(!probe.is_empty(), "直接探测 collect_injections 应有注入");
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
 
-        let seen = llm_seen.lock().unwrap().clone().expect("LLM 应被调用");
-        let msgs = seen["messages"].as_array().unwrap();
-        let last = msgs.last().unwrap();
-        assert_eq!(last["role"], "system", "注入应在末条 system（F-4 裁决：注入在 recent 之后）");
-        assert!(last["content"].as_str().unwrap().contains("[echo-plugin 在场]"));
+        let seen = llm_seen.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "LLM 应被调用");
+        eprintln!("LLM SEEN: {seen:?}");
+        // 找到主 exchange 的调用（system 含人格/边界；提取调用的 system 是"你是记忆提取器"）
+        let main_call = seen
+            .iter()
+            .find(|b| {
+                b["messages"].as_array().unwrap().first().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("鱼窝")
+            })
+            .expect("应有一轮主 exchange 调用");
+        let msgs = main_call["messages"].as_array().unwrap();
+        // I 轮：注入并入首条 system（build_system：心情→记忆→人格→边界）
+        let first_system = msgs.first().unwrap();
+        assert_eq!(first_system["role"], "system");
+        assert!(first_system["content"].as_str().unwrap().contains("[echo-plugin 在场]"));
+        // 边界文案必须在注入之后（遵从显著性顺序）
+        let content = first_system["content"].as_str().unwrap();
+        let inject_i = content.find("[echo-plugin 在场]").unwrap();
+        let boundary_i = content.find("边界").unwrap_or(usize::MAX);
+        assert!(inject_i < boundary_i, "注入应先于行为边界");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -967,13 +1040,14 @@ mod tests {
             listen_addr: String::new(),
             data_dir: dir.to_str().unwrap().into(),
             llm_base_url: "http://127.0.0.1:1".into(),
-            llm_api_key: "k".into(),
+            llm_api_key: "test-key-0123456789abcdef".into(),
             llm_model: "m".into(),
             owner_openid: "O".into(),
             allow_groups: String::new(),
             allow_private: String::new(),
             master_enabled: true,
             trial_mode: false,
+            memory_extract_enabled: true,
             sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
@@ -990,6 +1064,7 @@ mod tests {
             Arc::new(crate::policies::PolicyStore::new(&dir)),
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
+            Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
         ));
         // 预置表情：真实 PNG 字节写入 stickers/ + 入库
         const TINY_PNG: &[u8] = &[

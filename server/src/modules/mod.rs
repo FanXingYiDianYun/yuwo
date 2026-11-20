@@ -115,6 +115,13 @@ impl BuiltinModule {
             "/about" => Some(CommandAction::SendMarkdown(
                 "**yuwo · 鱼窝**\n\n以 QQ 官方 Bot API（WebSocket）为接入的模块化 AI 陪伴机器人。\n\n发送 /help 查看命令".into(),
             )),
+            "/remember" => {
+                if arg.is_empty() {
+                    Some(CommandAction::Text("用法：/remember 内容".into()))
+                } else {
+                    Some(CommandAction::Remember(arg.to_string()))
+                }
+            }
             _ => Some(CommandAction::Text("未知命令，发送 /help 查看可用命令".into())),
         }
     }
