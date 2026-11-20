@@ -9,6 +9,8 @@ import PersonaView from './views/PersonaView.vue'
 import SafetyView from './views/SafetyView.vue'
 import ModulesView from './views/ModulesView.vue'
 import StickersView from './views/StickersView.vue'
+import MemoryView from './views/MemoryView.vue'
+import MoodView from './views/MoodView.vue'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -18,8 +20,8 @@ export const router = createRouter({
     { path: '/persona/persona', component: PersonaView },
     { path: '/persona/chat', component: PlaceholderView },
     { path: '/persona/proactive', component: PlaceholderView },
-    { path: '/persona/mood', component: PlaceholderView },
-    { path: '/persona/memory', component: PlaceholderView },
+    { path: '/persona/mood', component: MoodView },
+    { path: '/persona/memory', component: MemoryView },
     // 表达
     { path: '/expression/voice', component: PlaceholderView },
     { path: '/expression/stickers', component: StickersView },

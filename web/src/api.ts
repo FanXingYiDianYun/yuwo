@@ -12,6 +12,7 @@ export interface AppState {
   master_enabled: boolean
   trial_mode: boolean
   sticker_collect_enabled: boolean
+  memory_extract_enabled: boolean
   needs_restart: boolean
 }
 
@@ -43,6 +44,7 @@ export interface ConfigPatch {
   master_enabled?: boolean
   trial_mode?: boolean
   sticker_collect_enabled?: boolean
+  memory_extract_enabled?: boolean
 }
 
 export interface AccessLogEntry {
@@ -193,6 +195,57 @@ export function deleteSticker(hash: string): Promise<{ ok: boolean }> {
 
 export function stickerRawUrl(hash: string): string {
   return `/api/stickers/${encodeURIComponent(hash)}/raw`
+}
+
+export interface MemoryItem {
+  id: number
+  content: string
+  chat_id: string
+  weight: number
+  created_at: number
+  last_hit_at: number
+  hit_count: number
+}
+
+export function getMemories(q?: string, limit = 50, offset = 0): Promise<{ total: number; count: number; items: MemoryItem[] }> {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+  if (q) params.set('q', q)
+  return request<{ total: number; count: number; items: MemoryItem[] }>(`/memories?${params}`)
+}
+
+export function addMemory(content: string): Promise<{ ok: boolean; error?: string }> {
+  return request<{ ok: boolean; error?: string }>('/memory', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  })
+}
+
+export function deleteMemory(id: number): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(`/memory/${id}`, { method: 'DELETE' })
+}
+
+export interface MoodState {
+  valence: number
+  energy: number
+  descriptor: string
+  updated_at: number
+}
+
+export function getMood(): Promise<MoodState> {
+  return request<MoodState>('/mood')
+}
+
+export function putMood(valence: number, energy: number): Promise<MoodState> {
+  return request<MoodState>('/mood', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ valence, energy }),
+  })
+}
+
+export function resetMood(): Promise<MoodState> {
+  return request<MoodState>('/mood/reset', { method: 'POST' })
 }
 
 export function getChatlogDates(): Promise<{ dates: string[] }> {

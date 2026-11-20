@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Long-term memory（长期记忆：每轮对话自动提取（最多 2 条，入库前过泄漏防护）、按会话存储、容量 3000 淘汰、/remember 手动添加、面板搜索/删除）
+- Mood system（心情系统：全局单一状态，随对话更新并按半衰期向基线回归；注入 system 提示词）
+
 ## [0.1.0-alpha.1] - 2026-11-20
 
 ### Added
