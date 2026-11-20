@@ -8,6 +8,7 @@ import PlaceholderView from './views/PlaceholderView.vue'
 import PersonaView from './views/PersonaView.vue'
 import SafetyView from './views/SafetyView.vue'
 import ModulesView from './views/ModulesView.vue'
+import StickersView from './views/StickersView.vue'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -21,7 +22,7 @@ export const router = createRouter({
     { path: '/persona/memory', component: PlaceholderView },
     // 表达
     { path: '/expression/voice', component: PlaceholderView },
-    { path: '/expression/stickers', component: PlaceholderView },
+    { path: '/expression/stickers', component: StickersView },
     { path: '/expression/image', component: PlaceholderView },
     // 平台
     { path: '/platform/bilibili', component: PlaceholderView },

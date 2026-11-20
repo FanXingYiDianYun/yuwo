@@ -11,6 +11,7 @@ export interface AppState {
   messages_sent: number
   master_enabled: boolean
   trial_mode: boolean
+  sticker_collect_enabled: boolean
   needs_restart: boolean
 }
 
@@ -27,6 +28,7 @@ export interface ConfigView {
   allow_private: string
   master_enabled: boolean
   trial_mode: boolean
+  sticker_collect_enabled: boolean
 }
 
 export interface ConfigPatch {
@@ -40,6 +42,7 @@ export interface ConfigPatch {
   allow_private?: string
   master_enabled?: boolean
   trial_mode?: boolean
+  sticker_collect_enabled?: boolean
 }
 
 export interface AccessLogEntry {
@@ -167,6 +170,29 @@ export function rescanModules(): Promise<{ ok: boolean; modules: ModuleView[] }>
 
 export function reloadModule(id: string): Promise<{ ok: boolean }> {
   return request<{ ok: boolean }>(`/modules/${encodeURIComponent(id)}/reload`, { method: 'POST' })
+}
+
+export interface StickerMeta {
+  content_hash: string
+  ext: string
+  bytes: number
+  chat_id: string
+  sender: string
+  first_seen: number
+  use_count: number
+}
+
+export function getStickers(limit?: number, offset?: number): Promise<{ total: number; items: StickerMeta[] }> {
+  const q = `limit=${limit ?? 50}&offset=${offset ?? 0}`
+  return request<{ total: number; items: StickerMeta[] }>(`/stickers?${q}`)
+}
+
+export function deleteSticker(hash: string): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(`/stickers/${encodeURIComponent(hash)}`, { method: 'DELETE' })
+}
+
+export function stickerRawUrl(hash: string): string {
+  return `/api/stickers/${encodeURIComponent(hash)}/raw`
 }
 
 export function getChatlogDates(): Promise<{ dates: string[] }> {
