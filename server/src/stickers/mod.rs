@@ -33,6 +33,11 @@ impl Collector {
     /// 遍历附件收集图片（异步执行，hub 不等待）。
     pub fn collect(&self, chat: &str, sender: &str, attachments: &[MessageAttachment]) {
         for att in attachments {
+            tracing::debug!(
+                "sticker collect: url={:?} content_type={:?}",
+                att.url.as_deref().map(|u| u.chars().take(60).collect::<String>()),
+                att.content_type
+            );
             let Some(url) = att.url.as_deref() else { continue };
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 continue;

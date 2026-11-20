@@ -44,6 +44,15 @@ impl Hub {
     }
 
     async fn handle(&self, ev: DispatchEvent) {
+        tracing::debug!(
+            "hub 收到事件: {} attachments={}",
+            ev.event_name(),
+            match &ev {
+                DispatchEvent::GroupAtMessage(m) => m.attachments.len(),
+                DispatchEvent::C2cMessage(m) => m.attachments.len(),
+                DispatchEvent::Other { .. } => 0,
+            }
+        );
         // 表情收集附件（match 消耗 ev 前先取）
         let ev_attachments: Vec<crate::gateway::events::MessageAttachment> = match &ev {
             DispatchEvent::GroupAtMessage(m) => m.attachments.clone(),
@@ -68,6 +77,11 @@ impl Hub {
                 return;
             }
         };
+        // 1.6) 表情收集：纯图片消息（无文字）也要收集，故置于空文本检查之前
+        if self.state.cfg.read().await.sticker_collect_enabled {
+            self.state.stickers.collect(&chat.to_string(), &sender_openid, &ev_attachments);
+        }
+
         if text.trim().is_empty() {
             return;
         }
@@ -103,11 +117,6 @@ impl Hub {
 
         // 3) 用户侧 chatlog
         self.state.chatlog.record(&chat.to_string(), &sender_openid, "user", &text).await;
-
-        // 3.5) 表情收集（尽力而为，不阻塞；开关可关）
-        if self.state.cfg.read().await.sticker_collect_enabled {
-            self.state.stickers.collect(&chat.to_string(), &sender_openid, &ev_attachments);
-        }
 
         // 4) 模块旁路通知（on_message；错误仅 warn）
         let ctx = crate::modules::MsgCtx {

@@ -80,8 +80,10 @@ pub fn resolve_web_dir(env_override: Option<&str>) -> PathBuf {
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(server_dir) = exe.ancestors().nth(3)
+        && let Some(project_dir) = server_dir.parent()
     {
-        let candidate = server_dir.join("web").join("dist");
+        // server/../web/dist = 项目根下的 web/dist
+        let candidate = project_dir.join("web").join("dist");
         if candidate.exists() {
             return candidate;
         }
@@ -108,11 +110,12 @@ mod web_dir_tests {
 
     #[test]
     fn exe_ancestor_logic() {
-        // 三级 parent 解析纯逻辑：模拟 target/debug/yuwo-server → server/web/dist
-        let exe = PathBuf::from("/x/server/target/debug/yuwo-server");
+        // 三级 parent = server/，取 server/../web/dist = 项目根 web/dist（F-G4 实测修正）
+        let exe = PathBuf::from("/x/yuwo/server/target/debug/yuwo-server");
         let server_dir = exe.ancestors().nth(3).unwrap();
-        assert_eq!(server_dir, PathBuf::from("/x/server"));
-        assert_eq!(server_dir.join("web").join("dist"), PathBuf::from("/x/server/web/dist"));
+        assert_eq!(server_dir, PathBuf::from("/x/yuwo/server"));
+        let project = server_dir.parent().unwrap();
+        assert_eq!(project.join("web").join("dist"), PathBuf::from("/x/yuwo/web/dist"));
     }
 }
 
@@ -137,7 +140,24 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .with_state(state);
 
     let static_router = if web_dist.exists() {
-        Router::new().fallback_service(tower_http::services::ServeDir::new(&web_dist))
+        // SPA 回退：前端 history 路由（如 /expression/stickers）深链接必须回 index.html，
+        // 否则刷新 404。显式 fallback 返回 index.html（API 路由已在上层，不会落到这里）。
+        let index = web_dist.join("index.html");
+        Router::new()
+            .nest_service("/assets", tower_http::services::ServeDir::new(web_dist.join("assets")))
+            .fallback(move || {
+                let index = index.clone();
+                async move {
+                    match tokio::fs::read(&index).await {
+                        Ok(bytes) => (
+                            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            bytes,
+                        )
+                            .into_response(),
+                        Err(_) => (axum::http::StatusCode::NOT_FOUND, "index.html 缺失").into_response(),
+                    }
+                }
+            })
     } else {
         Router::new().fallback(|| async {
             (
