@@ -23,6 +23,7 @@ pub struct StateResponse {
     pub master_enabled: bool,
     pub trial_mode: bool,
     pub sticker_collect_enabled: bool,
+    pub memory_extract_enabled: bool,
     pub needs_restart: bool,
 }
 
@@ -42,6 +43,7 @@ pub struct ConfigView {
     pub master_enabled: bool,
     pub trial_mode: bool,
     pub sticker_collect_enabled: bool,
+    pub memory_extract_enabled: bool,
 }
 
 /// PUT /api/config 请求体（各字段均可选）。
@@ -69,6 +71,8 @@ pub struct ConfigPatch {
     pub trial_mode: Option<bool>,
     #[serde(default)]
     pub sticker_collect_enabled: Option<bool>,
+    #[serde(default)]
+    pub memory_extract_enabled: Option<bool>,
 }
 
 /// 静态目录锚定（F-G4）：
@@ -191,6 +195,7 @@ async fn state_handler(State(state): State<std::sync::Arc<AppState>>) -> Json<St
         master_enabled: state.master_enabled(),
         trial_mode: state.trial_enabled(),
         sticker_collect_enabled: state.cfg.read().await.sticker_collect_enabled,
+        memory_extract_enabled: state.cfg.read().await.memory_extract_enabled,
         needs_restart: state.needs_restart(),
     })
 }
@@ -225,6 +230,7 @@ fn config_view(cfg: &crate::config::Config) -> ConfigView {
         master_enabled: cfg.master_enabled,
         trial_mode: cfg.trial_mode,
         sticker_collect_enabled: cfg.sticker_collect_enabled,
+        memory_extract_enabled: cfg.memory_extract_enabled,
     }
 }
 
@@ -282,9 +288,12 @@ async fn put_config(
     if let Some(v) = patch.sticker_collect_enabled {
         next.sticker_collect_enabled = v;
     }
+    if let Some(v) = patch.memory_extract_enabled {
+        next.memory_extract_enabled = v;
+    }
 
     // 写 repo（secret 写入本地 SQLite，与 .env 同级风险，可接受）
-    let repo_pairs: [(&str, String); 11] = [
+    let repo_pairs: [(&str, String); 12] = [
         ("app_id", next.app_id.clone()),
         ("app_secret", next.app_secret.clone()),
         ("llm_base_url", next.llm_base_url.clone()),
@@ -296,6 +305,7 @@ async fn put_config(
         ("master_enabled", next.master_enabled.to_string()),
         ("trial_mode", next.trial_mode.to_string()),
         ("sticker_collect_enabled", next.sticker_collect_enabled.to_string()),
+        ("memory_extract_enabled", next.memory_extract_enabled.to_string()),
     ];
     for (k, v) in &repo_pairs {
         if let Err(e) = state.store.set(k, v) {
