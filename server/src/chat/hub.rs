@@ -309,6 +309,7 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use crate::modules::BuiltinModule;
     use axum::{Json, Router};
     use crate::api::RestClient;
     use crate::chat::chatlog::ChatlogWriter;
