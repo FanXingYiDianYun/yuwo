@@ -77,15 +77,6 @@ impl Hub {
                 return;
             }
         };
-        // 1.6) 表情收集：纯图片消息（无文字）也要收集，故置于空文本检查之前
-        if self.state.cfg.read().await.sticker_collect_enabled {
-            self.state.stickers.collect(&chat.to_string(), &sender_openid, &ev_attachments);
-        }
-
-        if text.trim().is_empty() {
-            return;
-        }
-
         // 2) 权限闸（先于总开关：绑定流程需要 deny 日志里的完整 openid）
         let access = self.state.access.read().await.clone();
         let decision = access.decide(&chat, &sender_openid);
@@ -112,6 +103,17 @@ impl Hub {
         // 1.5) 总开关：关闭时跳过（不 chatlog、不记历史；访问日志已记，绑定流程可用）
         if !self.state.master_enabled() {
             tracing::debug!("总开关关闭，跳过");
+            return;
+        }
+
+        // 2.5) 表情收集：仅在权限闸与总开关之后执行——未授权用户与停机状态的图片一律不收集。
+        // 置于空文本检查之前以覆盖纯图片消息。
+        if self.state.cfg.read().await.sticker_collect_enabled {
+            self.state.stickers.collect(&chat.to_string(), &sender_openid, &ev_attachments);
+        }
+
+        // 2.6) 空文本检查：纯文本流程维持不回复；纯图片消息（content 空）已在上面收集步骤处理。
+        if text.trim().is_empty() {
             return;
         }
 
@@ -270,6 +272,7 @@ impl Hub {
         };
         match crate::api::media::send_media(&self.state.rest, chat, &file_info, &msg_id, seq).await {
             Ok(_) => {
+                self.state.store.sticker_bump_use(&meta.content_hash);
                 self.state.stats.set(|s| s.messages_sent += 1);
                 true
             }
@@ -824,6 +827,219 @@ mod tests {
         assert!(elapsed < Duration::from_secs(5), "3s 超时应生效，实际 {elapsed:?}");
         // 清理：kill 插件
         modules.set_enabled("slow", false).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 构造纯图片 C2C 事件（content 空、附件指向 mock 图片服务器）。
+    fn image_event(msg_id: &str, url: &str) -> DispatchEvent {
+        DispatchEvent::C2cMessage(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": msg_id,
+                "author": { "user_openid": "O" },
+                "content": "",
+                "attachments": [ { "url": url, "content_type": "image/png" } ]
+            }))
+            .unwrap(),
+        ))
+    }
+
+    /// 启动 mock 图片服务器，返回基地址。
+    async fn spawn_image_server() -> String {
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let app = Router::new().route(
+            "/img.png",
+            axum::routing::get(|| async {
+                ([(axum::http::header::CONTENT_TYPE, "image/png")], TINY_PNG.to_vec())
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/img.png")
+    }
+
+    #[tokio::test]
+    async fn hub_deny_user_image_not_collected() {
+        // H-G1：未绑定（陌生人）私聊纯图 → 不收集（sticker_count==0），访问日志含 deny
+        let img_url = spawn_image_server().await;
+        let (state, modules) = test_state(None, false); // owner 未绑定
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), modules);
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        let _ = tx.send(image_event("m1", &img_url));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(state.store.sticker_count(), 0, "未授权用户图片不应收集");
+        let log = state.access_log_snapshot().await;
+        assert!(log.iter().any(|e| e.decision == "deny"), "应有 deny 条目");
+    }
+
+    #[tokio::test]
+    async fn hub_allow_user_pure_image_collected() {
+        // H-G1：owner 私聊纯图 → 收集 1 张；空文本消息不落 chatlog（既有语义）
+        let img_url = spawn_image_server().await;
+        let (state, modules) = test_state(Some("O"), false);
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), modules);
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        let _ = tx.send(image_event("m1", &img_url));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(state.store.sticker_count(), 1, "owner 纯图应收集");
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(dir_of(&state).await.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(!log.contains("m1"), "空文本消息不应落 chatlog");
+    }
+
+    #[tokio::test]
+    async fn hub_master_off_image_not_collected() {
+        // H-G1：master off + owner 纯图 → 不收集
+        let img_url = spawn_image_server().await;
+        let (state, modules) = test_state(Some("O"), false);
+        state.master.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), modules);
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        let _ = tx.send(image_event("m1", &img_url));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(state.store.sticker_count(), 0, "停机状态不应收集");
+    }
+
+    async fn dir_of(state: &Arc<AppState>) -> std::path::PathBuf {
+        std::path::PathBuf::from(state.cfg.read().await.data_dir.clone())
+    }
+
+    #[tokio::test]
+    async fn hub_meme_send_e2e() {
+        // H-G2：/meme 富媒体端到端——files 上传（file_type=1/base64/srv_send_msg=false）
+        // → messages 发送（msg_type=7、file_info 透传、msg_id/msg_seq），messages_sent +1
+        use axum::routing::post;
+
+        // 1) mock files 端点：记录请求并返回 file_info
+        let files_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let files_seen2 = Arc::clone(&files_seen);
+        let files_app = Router::new().route(
+            "/v2/users/{openid}/files",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&files_seen2);
+                async move {
+                    seen.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "file_info": "FI123", "file_uuid": "u1", "ttl": 3600 }))
+                }
+            }),
+        );
+
+        // 2) mock messages 端点：记录发送
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sent2 = Arc::clone(&sent);
+        let send_app = Router::new().route(
+            "/v2/users/{openid}/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sent = Arc::clone(&sent2);
+                async move {
+                    sent.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "id": "x" }))
+                }
+            }),
+        );
+        // 3) 合并 mock（files + messages 同 server）
+        let combined = Router::new().merge(files_app).merge(send_app);
+        let combined_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let combined_addr = combined_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(combined_listener, combined).await.unwrap() });
+        let dir = std::env::temp_dir().join(format!("yuwo-meme-e2e-{}", std::process::id()));
+        let store = Arc::new(crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap());
+        let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
+        tokens.preset_token_for_test("t").await;
+        let cfg = crate::config::Config {
+            app_id: "a".into(),
+            app_secret: "b".into(),
+            listen_addr: String::new(),
+            data_dir: dir.to_str().unwrap().into(),
+            llm_base_url: "http://127.0.0.1:1".into(),
+            llm_api_key: "k".into(),
+            llm_model: "m".into(),
+            owner_openid: "O".into(),
+            allow_groups: String::new(),
+            allow_private: String::new(),
+            master_enabled: true,
+            trial_mode: false,
+            sticker_collect_enabled: true,
+        };
+        let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
+        modules.register_builtin(BuiltinModule::PrefixCommand).await;
+        modules.register_builtin(BuiltinModule::StickerMeme).await;
+        let state = Arc::new(AppState::new(
+            cfg,
+            StatsHandle::new(),
+            Arc::new(SessionManager::new()),
+            Arc::new(WindowStore::new()),
+            Arc::new(ChatlogWriter::new(&dir)),
+            Arc::new(RestClient::with_base(&format!("http://{combined_addr}"), tokens)),
+            Arc::clone(&store),
+            Arc::new(crate::policies::PolicyStore::new(&dir)),
+            Arc::clone(&modules),
+            Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
+        ));
+        // 预置表情：真实 PNG 字节写入 stickers/ + 入库
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        use sha2::Digest as _;
+        let mut hasher = sha2::Sha256::default();
+        hasher.update(TINY_PNG);
+        let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let sdir = dir.join("stickers");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(sdir.join(format!("{hash}.png")), TINY_PNG).unwrap();
+        store.sticker_insert(&hash, "png", TINY_PNG.len() as i64, "c2c:O", "O", 1);
+
+        // 4) 投递 /meme
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        let _ = tx.send(DispatchEvent::C2cMessage(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "m1", "author": { "user_openid": "O" }, "content": "/meme"
+            }))
+            .unwrap(),
+        )));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        // 5) 断言：files 上传 1 次（file_type=1/base64 可解码/srv_send_msg=false）
+        let files = files_seen.lock().unwrap();
+        assert_eq!(files.len(), 1, "应上传一次");
+        assert_eq!(files[0]["file_type"], 1);
+        assert_eq!(files[0]["srv_send_msg"], false);
+        let b64 = files[0]["file_data"].as_str().unwrap();
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD.decode(b64).expect("file_data 应为合法 base64");
+        assert!(!decoded.is_empty());
+        // 6) messages 发送 1 次：msg_type=7、file_info 透传、msg_id/msg_seq
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1, "应发送 1 条富媒体");
+        assert_eq!(sends[0]["msg_type"], 7);
+        assert_eq!(sends[0]["media"]["file_info"], "FI123", "file_info 应透传");
+        assert_eq!(sends[0]["msg_id"], "m1");
+        assert_eq!(sends[0]["msg_seq"], 1);
+        // messages_sent +1
+        assert_eq!(state.stats.get().messages_sent, 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 

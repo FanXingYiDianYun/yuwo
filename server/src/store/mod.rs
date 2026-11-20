@@ -143,6 +143,16 @@ impl ConfigRepo {
             .unwrap_or(false)
     }
 
+    /// 使用计数 +1（面板展示留后续）。
+    pub fn sticker_bump_use(&self, hash: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE stickers SET use_count = use_count + 1 WHERE content_hash = ?1",
+                [hash],
+            );
+        }
+    }
+
     /// 总数。
     pub fn sticker_count(&self) -> i64 {
         let Ok(conn) = self.conn.lock() else { return 0 };
