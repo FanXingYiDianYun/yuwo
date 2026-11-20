@@ -116,9 +116,14 @@ impl Hub {
         // 6) 同会话串行 + 全局 LLM 并发上限
         let _turn = session.turn_lock().await;
 
-        // 6.5) 命令短路：命中则直接发送回复（不走 LLM），入史 + chatlog
+        // 6.5) 命令短路：命中则直接发送回复（不走 LLM），入史 + chatlog。
+        // 试运行：不真实发送，仅记录。
         if let Some(reply) = self.modules.handle_command(&ctx).await {
-            let _ = self.send_reply(&chat, &[reply]).await;
+            if self.state.trial_enabled() {
+                tracing::info!("[试运行] 拦截命令回复 1 条");
+            } else {
+                let _ = self.send_reply(&chat, &[reply]).await;
+            }
             return;
         }
         let llm = match &*self.state.llm.read().await {
