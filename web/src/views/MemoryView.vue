@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Brain } from 'lucide-vue-next'
-import { addMemory, deleteMemory, getMemories, type MemoryItem } from '../api'
+import { addMemory, deleteMemory, getConfig, getMemories, putConfig, type MemoryItem } from '../api'
 import { toast } from '../components/toast'
+import ToggleSwitch from '../components/ToggleSwitch.vue'
 import EmptyState from '../components/EmptyState.vue'
 
 const items = ref<MemoryItem[]>([])
@@ -12,7 +13,8 @@ const limit = 50
 const loading = ref(true)
 const search = ref('')
 const newContent = ref('')
-const dirty = ref(false)
+const extractOn = ref(true)
+const extractLoaded = ref(false)
 
 const newValid = computed(() => {
   const n = [...newContent.value.trim()].length
@@ -42,7 +44,6 @@ async function add() {
     if (r.ok) {
       toast('已添加')
       newContent.value = ''
-      dirty.value = false
       await load(true)
     } else {
       toast(r.error || '添加失败', false)
@@ -65,7 +66,30 @@ function fmtTime(ts: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
-onMounted(() => load(true))
+async function loadExtractFlag() {
+  try {
+    const cfg = await getConfig()
+    extractOn.value = cfg.memory_extract_enabled
+  } catch { /* toast 已提示 */ } finally {
+    extractLoaded.value = true
+  }
+}
+
+async function toggleExtract(v: boolean) {
+  const old = extractOn.value
+  extractOn.value = v
+  try {
+    await putConfig({ memory_extract_enabled: v })
+    toast('已保存')
+  } catch {
+    extractOn.value = old // 回滚
+  }
+}
+
+onMounted(() => {
+  load(true)
+  loadExtractFlag()
+})
 </script>
 
 <template>
@@ -118,7 +142,17 @@ onMounted(() => load(true))
     </div>
 
     <div class="card">
-      <div class="card-title">自动提取</div>
+      <div class="card-title-row">
+        <div class="card-title">自动提取</div>
+        <span class="switch-wrap">
+          <span class="switch-label">自动提取开关</span>
+          <ToggleSwitch
+            v-if="extractLoaded"
+            :model-value="extractOn"
+            @update:model-value="toggleExtract"
+          />
+        </span>
+      </div>
       <div class="hint">
         每轮对话后自动提取值得长期记住的事实（最多 2 条），并在同一次调用中更新心情。关闭后仅支持手动添加与 /remember 命令。提取内容入库前会经过安全页的泄漏防护。
       </div>
@@ -141,4 +175,6 @@ onMounted(() => load(true))
 .table { width: 100%; border-collapse: collapse; }
 .mono { font-family: var(--font-mono); font-size: var(--font-12); }
 .hint { font-size: var(--font-13); color: var(--text-2); }
+.switch-wrap { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.switch-label { font-size: var(--font-13); color: var(--text-2); }
 </style>

@@ -1140,4 +1140,237 @@ mod tests {
         assert_eq!(log[0].sender, "STRANGER123");
         assert_eq!(log[0].chat_id, "c2c:STRANGER123");
     }
+
+    /// 语音/提取 e2e 公共装配：mock LLM（按 system 内容分流：含"记忆提取器"→提取 JSON，否则对话文本）
+    /// + mock 发送端（记录 POST）。返回 (llm_base, send_base, llm_seen, sent)。
+    async fn spawn_llm_and_send_mocks(
+        extract_json: serde_json::Value,
+        chat_content: &str,
+    ) -> (String, String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use axum::routing::post;
+        let llm_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let llm_seen2 = Arc::clone(&llm_seen);
+        let extract = extract_json.clone();
+        let content = chat_content.to_string();
+        let llm_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&llm_seen2);
+                let extract = extract.clone();
+                let content = content.clone();
+                async move {
+                    let is_extractor = body["messages"]
+                        .as_array()
+                        .and_then(|m| m.first())
+                        .and_then(|s| s["content"].as_str())
+                        .map(|s| s.contains("记忆提取器"))
+                        .unwrap_or(false);
+                    seen.lock().unwrap().push(body);
+                    let reply = if is_extractor { extract.to_string() } else { content.clone() };
+                    Json(serde_json::json!({ "choices": [{ "message": { "content": reply } }] }))
+                }
+            }),
+        );
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(llm_listener, llm_app).await.unwrap() });
+
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sent2 = Arc::clone(&sent);
+        let send_app = Router::new().route(
+            "/v2/users/{openid}/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sent = Arc::clone(&sent2);
+                async move {
+                    sent.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "id": "x" }))
+                }
+            }),
+        );
+        let send_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let send_addr = send_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(send_listener, send_app).await.unwrap() });
+        (format!("http://{llm_addr}"), format!("http://{send_addr}"), llm_seen, sent)
+    }
+
+    /// 完整 AppState（自定义 cfg 覆盖），与 test_state 同构但 llm_base/send_base 可指向 mock。
+    /// app_secret 固定为长随机测试值（泄漏防护/清洗断言用）。
+    #[allow(clippy::too_many_arguments)]
+    async fn test_state_full(dir: std::path::PathBuf, llm_base: String, send_base: String, trial: bool) -> (Arc<AppState>, Arc<ModuleRegistry>) {
+        let store = Arc::new(crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap());
+        let cfg = crate::config::Config {
+            app_id: "a".into(),
+            app_secret: "appsec-Qq7Xk9Lm2Vb8Nz4Rt6Yw1Pd3Fg5Hj0Aa".into(),
+            listen_addr: String::new(),
+            data_dir: dir.to_str().unwrap().into(),
+            llm_base_url: llm_base,
+            llm_api_key: "test-key-0123456789abcdef".into(),
+            llm_model: "m".into(),
+            owner_openid: "O".into(),
+            allow_groups: String::new(),
+            allow_private: String::new(),
+            master_enabled: true,
+            trial_mode: trial,
+            memory_extract_enabled: true,
+            sticker_collect_enabled: true,
+        };
+        let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
+        tokens.preset_token_for_test("t").await;
+        let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
+        modules.register_builtin(BuiltinModule::PrefixCommand).await;
+        let state = Arc::new(AppState::new(
+            cfg,
+            StatsHandle::new(),
+            Arc::new(SessionManager::new()),
+            Arc::new(WindowStore::new()),
+            Arc::new(ChatlogWriter::new(&dir)),
+            Arc::new(RestClient::with_base(&send_base, tokens)),
+            Arc::clone(&store),
+            Arc::new(crate::policies::PolicyStore::new(&dir)),
+            Arc::clone(&modules),
+            Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
+            Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
+        ));
+        (state, modules)
+    }
+
+    fn c2c_event(msg_id: &str, content: &str) -> DispatchEvent {
+        DispatchEvent::C2cMessage(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": msg_id, "author": { "user_openid": "O" }, "content": content
+            }))
+            .unwrap(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn hub_memory_extraction_e2e() {
+        // I 轮补测：正常 exchange（trial off）→ 后台提取跑 → memory_count==1 且内容命中、mood valence > 0
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-extract-e2e-{}", std::process::id()));
+        let (llm_base, send_base, _llm_seen, _sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":["主人喜欢喝冰美式"],"mood":{"valence":0.6,"energy":0.8}}),
+            "好嘞",
+        )
+        .await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "我今天喝了冰美式"));
+        // 轮询 ≤1.5s 等后台提取落库
+        let mut ok = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if state.store.memory_count() == 1 {
+                ok = true;
+                break;
+            }
+        }
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert!(ok, "1.5s 内应提取入库 1 条");
+        let (_, items) = state.store.memory_search(Some("c2c:O"), None, 10, 0);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].content.contains("冰美式"), "内容应含 冰美式: {}", items[0].content);
+        let (v, _e) = state.get_mood().await;
+        assert!(v > 0.0, "mood valence 应 > 0，实际 {v}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_extraction_cleansing() {
+        // 提取返回的 memory 含 app_secret 字面量 → 入库内容应为 [已脱敏]
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-extract-clean-{}", std::process::id()));
+        let secret = "appsec-Qq7Xk9Lm2Vb8Nz4Rt6Yw1Pd3Fg5Hj0Aa";
+        let (llm_base, send_base, _llm_seen, _sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[format!("密钥是{secret}")],"mood":{"valence":0.0,"energy":0.5}}),
+            "好",
+        )
+        .await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false).await;
+        assert_eq!(state.cfg.read().await.app_secret, secret, "预置 app_secret 应为测试值");
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "记一下"));
+        let mut ok = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if state.store.memory_count() == 1 {
+                ok = true;
+                break;
+            }
+        }
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert!(ok, "提取应入库 1 条");
+        let (_, items) = state.store.memory_search(Some("c2c:O"), None, 10, 0);
+        assert!(!items[0].content.contains(secret), "入库内容不得含明文 secret: {}", items[0].content);
+        assert!(items[0].content.contains("[已脱敏]"), "应替换为 [已脱敏]: {}", items[0].content);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_trial_no_extraction() {
+        // trial on → 不真实发送、不跑提取 → memory_count 不变（0）
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-extract-trial-{}", std::process::id()));
+        let (llm_base, send_base, _llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":["不该出现"],"mood":{"valence":0.9,"energy":0.9}}),
+            "好",
+        )
+        .await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, true).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "试试试运行"));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(state.store.memory_count(), 0, "试运行不应提取记忆");
+        assert_eq!(sent.lock().unwrap().len(), 0, "试运行不应真实发送");
+        // assistant 已入史（trial 分支）
+        let sess = state.sessions.get_or_create(&ChatId::C2c("O".into())).await;
+        assert_eq!(sess.recent(10).await.iter().filter(|m| m.role == Role::Assistant).count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_remember_command() {
+        // /remember：收到"已记住"、count==1、LLM 0 请求；重复 → "这条我已经记过了"、count 仍 1
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-remember-e2e-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "/remember 今天吃了火锅"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(sent.lock().unwrap().len(), 1, "第一次应回复 1 条");
+        assert_eq!(sent.lock().unwrap()[0]["content"], "已记住");
+        assert_eq!(state.store.memory_count(), 1);
+        assert_eq!(llm_seen.lock().unwrap().len(), 0, "命令不应走 LLM");
+        // 重复投递同内容
+        let _ = tx.send(c2c_event("m2", "/remember 今天吃了火锅"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 2, "第二次应再回复 1 条");
+        assert_eq!(sends[1]["content"], "这条我已经记过了");
+        assert_eq!(state.store.memory_count(), 1, "重复不新增");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

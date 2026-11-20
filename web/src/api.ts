@@ -30,6 +30,7 @@ export interface ConfigView {
   master_enabled: boolean
   trial_mode: boolean
   sticker_collect_enabled: boolean
+  memory_extract_enabled: boolean
 }
 
 export interface ConfigPatch {

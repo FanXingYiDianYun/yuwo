@@ -92,7 +92,7 @@ impl BuiltinModule {
         let arg = parts.next().unwrap_or("").trim();
         match cmd.as_str() {
             "/help" => Some(CommandAction::Text(
-                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝".into(),
+                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事".into(),
             )),
             "/ping" => Some(CommandAction::Text("pong".into())),
             "/echo" => {
@@ -291,7 +291,11 @@ impl ModuleRegistry {
             } else {
                 self.kill_plugin(id).await;
                 if let Some(p) = self.plugins.read().await.get(id) {
-                    p.lock().await.state = plugin::PluginState::Exited;
+                    let mut st = p.lock().await;
+                    // Error 态保留错误信息供面板展示，不覆盖为 Exited
+                    if !matches!(st.state, plugin::PluginState::Error(_)) {
+                        st.state = plugin::PluginState::Exited;
+                    }
                 }
             }
         }
@@ -491,7 +495,7 @@ mod tests {
         assert_eq!(
             m.handle_command(&ctx("/help"), 0).await,
             Some(CommandAction::Text(
-                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝".into(),
+                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事".into(),
             ))
         );
         assert_eq!(m.handle_command(&ctx("/ping"), 0).await, Some(CommandAction::Text("pong".into())));
@@ -650,6 +654,25 @@ mod tests {
         let b = list.iter().find(|m| m.id == "broken").unwrap();
         assert_eq!(b.state, "error");
         assert!(b.error_msg.is_some());
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    #[tokio::test]
+    async fn disable_failed_plugin_keeps_error_state() {
+        let (reg, modules_dir, data) = test_registry("disableerr").await;
+        // entry 不存在 → spawn 失败 → Error 态
+        write_plugin(&modules_dir, "broken", "no_such_binary", false);
+        reg.scan_plugins().await;
+        reg.set_enabled("broken", true).await.unwrap_err();
+        assert_eq!(reg.list().await.iter().find(|m| m.id == "broken").unwrap().state, "error");
+        // 关闭：kill 后仍保留 Error 态与错误信息（不被覆盖为 Exited）
+        reg.set_enabled("broken", false).await.unwrap();
+        let b = reg.list().await.iter().find(|m| m.id == "broken").unwrap().clone();
+        assert_eq!(b.state, "error", "Error 态不应被 set_enabled(false) 覆盖");
+        assert!(b.error_msg.is_some(), "错误信息应保留");
+        // 再开启（仍失败）→ 仍是 error
+        reg.set_enabled("broken", true).await.unwrap_err();
+        assert_eq!(reg.list().await.iter().find(|m| m.id == "broken").unwrap().state, "error");
         std::fs::remove_dir_all(&data).ok();
     }
 

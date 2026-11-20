@@ -133,24 +133,26 @@ impl LlmClient {
         // 1) 带 response_format 尝试；失败（HTTP 4xx/传输错误）→ 2) 去掉重试一次
         let mut body = base_body.clone();
         body["response_format"] = serde_json::json!({ "type": "json_object" });
-        let mut resp = self
+        let first = self
             .http
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(&body)
             .send()
-            .await
-            .map_err(|e| LlmError::Request(e.to_string()))?;
-        if !resp.status().is_success() {
-            resp = self
-                .http
-                .post(&url)
-                .header("Authorization", format!("Bearer {}", self.api_key))
-                .json(&base_body)
-                .send()
-                .await
-                .map_err(|e| LlmError::Request(e.to_string()))?;
-        }
+            .await;
+        // 传输错误（send Err）或非 2xx → 降级（无 response_format）重试一次
+        let resp = match first {
+            Ok(r) if r.status().is_success() => r,
+            _ => {
+                self.http
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .json(&base_body)
+                    .send()
+                    .await
+                    .map_err(|e| LlmError::Request(e.to_string()))?
+            }
+        };
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -258,5 +260,139 @@ mod tests {
         let client = LlmClient::new("http://127.0.0.1:1", "super-secret", "m");
         let s = format!("{client:?}");
         assert!(!s.contains("super-secret"), "Debug 不应含明文 key: {s}");
+    }
+
+    // ---- extract_json 四分支 ----
+
+    /// mock 端点：按调用次数返回不同响应。
+    async fn spawn_mock(
+        handler: std::sync::Arc<
+            dyn Fn(usize, serde_json::Value) -> (axum::http::StatusCode, serde_json::Value)
+                + Send
+                + Sync,
+        >,
+    ) -> String {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let calls = Arc::clone(&calls2);
+                let handler = Arc::clone(&handler);
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let (status, resp) = handler(n, body);
+                    (status, axum::Json(resp))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    fn content_resp(content: &str) -> serde_json::Value {
+        serde_json::json!({ "choices": [{ "message": { "content": content } }] })
+    }
+
+    #[tokio::test]
+    async fn extract_json_plain_json_hits() {
+        // 分支1：content 即纯 JSON，直接命中；且请求应带 response_format
+        let addr = spawn_mock(std::sync::Arc::new(|_n, body| {
+            assert_eq!(body["response_format"]["type"], "json_object", "首次应带 response_format");
+            (axum::http::StatusCode::OK, content_resp(r#"{"memories":["a"],"mood":{"valence":0.5,"energy":0.5}}"#))
+        }))
+        .await;
+        let client = LlmClient::new(&addr, "k", "m");
+        let v = client.extract_json(&turns()).await.expect("纯 JSON 应命中");
+        assert_eq!(v["memories"][0], "a");
+        assert_eq!(v["mood"]["valence"], 0.5);
+    }
+
+    #[tokio::test]
+    async fn extract_json_wrapped_in_prose_hits() {
+        // 分支2：content 为杂文包裹的 JSON → 宽松解析（首 { 到末 }）命中
+        let addr = spawn_mock(std::sync::Arc::new(|_n, _b| {
+            (axum::http::StatusCode::OK, content_resp("好的，结果如下：{\"memories\":[\"冰美式\"]} 请查收"))
+        }))
+        .await;
+        let client = LlmClient::new(&addr, "k", "m");
+        let v = client.extract_json(&turns()).await.expect("宽松解析应命中");
+        assert_eq!(v["memories"][0], "冰美式");
+    }
+
+    #[tokio::test]
+    async fn extract_json_garbage_is_err() {
+        // 分支3：纯垃圾（无花括号）→ Err
+        let addr = spawn_mock(std::sync::Arc::new(
+            |_n, _b| (axum::http::StatusCode::OK, content_resp("抱歉我不明白")),
+        ))
+        .await;
+        let client = LlmClient::new(&addr, "k", "m");
+        let err = client.extract_json(&turns()).await.expect_err("垃圾应 Err");
+        let msg = err.to_string();
+        assert!(!msg.contains("k"), "错误信息不得含 api_key");
+        assert!(msg.contains("content") || msg.contains("JSON"), "应提示 content 非 JSON: {msg}");
+    }
+
+    #[tokio::test]
+    async fn extract_json_4xx_falls_back_without_response_format() {
+        // 分支4：首次 4xx → 去掉 response_format 降级重试一次 → 成功
+        let addr = spawn_mock(std::sync::Arc::new(|n, body| {
+            if n == 0 {
+                assert_eq!(body["response_format"]["type"], "json_object");
+                (axum::http::StatusCode::BAD_REQUEST, serde_json::json!({"error":"no json mode"}))
+            } else {
+                assert!(body["response_format"].is_null(), "降级请求不得带 response_format");
+                (axum::http::StatusCode::OK, content_resp(r#"{"memories":[]}"#))
+            }
+        }))
+        .await;
+        let client = LlmClient::new(&addr, "k", "m");
+        let v = client.extract_json(&turns()).await.expect("降级重试应成功");
+        assert!(v["memories"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn extract_json_transport_error_falls_back() {
+        // 传输错误（服务端直接断开连接）也走一次降级重试：
+        // 手写 TCP 服务器：请求体含 response_format → 直接断开（传输错误）；否则回正常 JSON。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(x) => x,
+                    Err(_) => return,
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.contains("response_format") {
+                        // 直接断开 → 客户端传输错误
+                        return;
+                    }
+                    let body = serde_json::json!({
+                        "choices": [{ "message": { "content": "{\"memories\":[\"降级成功\"]}" } }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let client = LlmClient::new(&format!("http://{addr}"), "k", "m");
+        let v = client.extract_json(&turns()).await.expect("传输错误后降级重试应成功");
+        assert_eq!(v["memories"][0], "降级成功");
     }
 }
