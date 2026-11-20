@@ -2,6 +2,8 @@
 
 以 QQ 官方 Bot API（WebSocket）为接入、纯 Rust 后端的模块化 AI 陪伴机器人。
 
+状态：Alpha——功能可用，API 与数据结构可能变更。
+
 ## 特性（当前阶段）
 
 - [x] QQ 官方 Bot WebSocket 网关接入：Access Token 管理（到期自动刷新）、Gateway 状态机（Hello/Identify/心跳/Resume/自动重连/致命错误停机）
