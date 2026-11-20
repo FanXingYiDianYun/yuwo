@@ -8,27 +8,28 @@ use crate::chat::session::ChatId;
 
 pub const MAX_MEDIA_BYTES: usize = 5 * 1024 * 1024;
 
-/// 上传图片（二进制直传），返回 file_info（不透明串，透传给发送接口）。
-pub async fn upload_image(
+/// 通用富媒体直传：file_type 1=图片 2=视频 3=语音 4=文件。
+/// 返回 file_info（不透明串，透传给发送接口）。
+pub async fn upload_media(
     rest: &crate::api::RestClient,
     chat: &ChatId,
-    file_path: &Path,
+    file_type: u8,
+    data: &[u8],
     file_name: &str,
 ) -> Result<String, anyhow::Error> {
-    let bytes = std::fs::read(file_path)?;
-    if bytes.len() > MAX_MEDIA_BYTES {
-        anyhow::bail!("文件超过 5MB 上限（{} 字节）", bytes.len());
+    if data.len() > MAX_MEDIA_BYTES {
+        anyhow::bail!("文件超过 5MB 上限（{} 字节）", data.len());
     }
     let b64 = {
         use base64::Engine as _;
-        base64::engine::general_purpose::STANDARD.encode(&bytes)
+        base64::engine::general_purpose::STANDARD.encode(data)
     };
     let (path, openid) = match chat {
         ChatId::Group(gid) => (format!("/v2/groups/{gid}/files"), gid.clone()),
         ChatId::C2c(uid) => (format!("/v2/users/{uid}/files"), uid.clone()),
     };
     let body = serde_json::json!({
-        "file_type": 1,
+        "file_type": file_type,
         "file_name": file_name,
         "file_data": b64,
         "srv_send_msg": false,
@@ -40,6 +41,17 @@ pub async fn upload_image(
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow::anyhow!("上传响应缺少 file_info: {openid}"))?;
     Ok(file_info)
+}
+
+/// 上传图片（二进制直传），返回 file_info（不透明串，透传给发送接口）。
+pub async fn upload_image(
+    rest: &crate::api::RestClient,
+    chat: &ChatId,
+    file_path: &Path,
+    file_name: &str,
+) -> Result<String, anyhow::Error> {
+    let bytes = std::fs::read(file_path)?;
+    upload_media(rest, chat, 1, &bytes, file_name).await
 }
 
 /// 发送富媒体（msg_type=7，media.file_info 透传）。

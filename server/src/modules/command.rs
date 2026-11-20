@@ -11,4 +11,6 @@ pub enum CommandAction {
     SendSticker,
     /// 发送 markdown（/about；权限不足时 hub 降级纯文本）
     SendMarkdown(String),
+    /// 语音合成并发送语音条（/voice；Edge TTS 合成 mp3）
+    Speak(String),
 }

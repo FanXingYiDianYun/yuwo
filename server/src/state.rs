@@ -56,6 +56,8 @@ pub struct AppState {
     pub modules: Arc<ModuleRegistry>,
     pub stickers: Arc<Collector>,
     pub memory: Arc<MemoryService>,
+    /// 语音合成服务
+    pub voice: Arc<crate::chat::tts::TtsService>,
 }
 
 impl AppState {
@@ -72,6 +74,7 @@ impl AppState {
         modules: Arc<ModuleRegistry>,
         stickers: Arc<Collector>,
         memory: Arc<MemoryService>,
+        voice: Arc<crate::chat::tts::TtsService>,
     ) -> Self {
         let access = AccessPolicy {
             owner_openid: if cfg.owner_openid.is_empty() { None } else { Some(cfg.owner_openid.clone()) },
@@ -101,6 +104,7 @@ impl AppState {
             modules,
             stickers,
             memory,
+            voice,
         }
     }
 

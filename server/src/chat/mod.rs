@@ -7,3 +7,4 @@ pub mod mood;
 pub mod reply;
 pub mod reply_window;
 pub mod session;
+pub mod tts;

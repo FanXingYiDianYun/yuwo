@@ -44,6 +44,9 @@ pub struct ConfigView {
     pub trial_mode: bool,
     pub sticker_collect_enabled: bool,
     pub memory_extract_enabled: bool,
+    pub voice_enabled: bool,
+    pub voice_voice: String,
+    pub voice_rate: String,
 }
 
 /// PUT /api/config 请求体（各字段均可选）。
@@ -73,6 +76,12 @@ pub struct ConfigPatch {
     pub sticker_collect_enabled: Option<bool>,
     #[serde(default)]
     pub memory_extract_enabled: Option<bool>,
+    #[serde(default)]
+    pub voice_enabled: Option<bool>,
+    #[serde(default)]
+    pub voice_voice: Option<String>,
+    #[serde(default)]
+    pub voice_rate: Option<String>,
 }
 
 /// 静态目录锚定（F-G4）：
@@ -145,6 +154,7 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/memory/{id}", axum::routing::delete(delete_memory))
         .route("/api/mood", get(get_mood).put(put_mood))
         .route("/api/mood/reset", post(reset_mood))
+        .route("/api/voice/test", post(voice_test))
         .with_state(state);
 
     let static_router = if web_dist.exists() {
@@ -231,6 +241,9 @@ fn config_view(cfg: &crate::config::Config) -> ConfigView {
         trial_mode: cfg.trial_mode,
         sticker_collect_enabled: cfg.sticker_collect_enabled,
         memory_extract_enabled: cfg.memory_extract_enabled,
+        voice_enabled: cfg.voice_enabled,
+        voice_voice: cfg.voice_voice.clone(),
+        voice_rate: cfg.voice_rate.clone(),
     }
 }
 
@@ -291,9 +304,21 @@ async fn put_config(
     if let Some(v) = patch.memory_extract_enabled {
         next.memory_extract_enabled = v;
     }
+    if let Some(v) = patch.voice_enabled {
+        next.voice_enabled = v;
+    }
+    // 语音相关字符串：空串 = 回退默认值（比报错更友好，任务书第 5 节）
+    if let Some(v) = &patch.voice_voice {
+        let t = v.trim();
+        next.voice_voice = if t.is_empty() { "zh-CN-XiaoxiaoNeural".into() } else { t.to_string() };
+    }
+    if let Some(v) = &patch.voice_rate {
+        let t = v.trim();
+        next.voice_rate = if t.is_empty() { "+0%".into() } else { t.to_string() };
+    }
 
     // 写 repo（secret 写入本地 SQLite，与 .env 同级风险，可接受）
-    let repo_pairs: [(&str, String); 12] = [
+    let repo_pairs: [(&str, String); 15] = [
         ("app_id", next.app_id.clone()),
         ("app_secret", next.app_secret.clone()),
         ("llm_base_url", next.llm_base_url.clone()),
@@ -306,6 +331,9 @@ async fn put_config(
         ("trial_mode", next.trial_mode.to_string()),
         ("sticker_collect_enabled", next.sticker_collect_enabled.to_string()),
         ("memory_extract_enabled", next.memory_extract_enabled.to_string()),
+        ("voice_enabled", next.voice_enabled.to_string()),
+        ("voice_voice", next.voice_voice.clone()),
+        ("voice_rate", next.voice_rate.clone()),
     ];
     for (k, v) in &repo_pairs {
         if let Err(e) = state.store.set(k, v) {
@@ -322,6 +350,27 @@ async fn put_config(
 }
 
 /// POST /api/llm/test：用当前 LLM 设置发一条 "ping"。
+/// POST /api/voice/test {"text"}：用当前 voice_voice/voice_rate 合成（不发送 QQ）。
+/// 返回 {ok:true, bytes:n} 或 {ok:false, error}。text 上限 200 字（禁止做成长文本免费合成代理）。
+async fn voice_test(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let text = body["text"].as_str().unwrap_or("").trim();
+    let n = text.chars().count();
+    if n == 0 {
+        return Json(serde_json::json!({ "ok": false, "error": "text 不能为空" }));
+    }
+    if n > 200 {
+        return Json(serde_json::json!({ "ok": false, "error": "text 最长 200 字" }));
+    }
+    let cfg = state.cfg.read().await.clone();
+    match state.voice.synthesize(text, &cfg.voice_voice, &cfg.voice_rate).await {
+        Ok(bytes) => Json(serde_json::json!({ "ok": true, "bytes": bytes.len() })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
 async fn llm_test(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
     let llm = state.llm.read().await.clone();
     let Some(llm) = llm else {
@@ -680,6 +729,9 @@ mod tests {
             master_enabled: false,
             trial_mode: true,
             memory_extract_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
         sticker_collect_enabled: true,
         };
         let modules = crate::modules::ModuleRegistry::new(
@@ -700,6 +752,7 @@ mod tests {
             modules,
             std::sync::Arc::new(crate::stickers::Collector::new(std::sync::Arc::clone(&store), dir.to_str().unwrap())),
             std::sync::Arc::new(crate::chat::memory::MemoryService::new(std::sync::Arc::clone(&store))),
+            std::sync::Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
         ))
     }
 

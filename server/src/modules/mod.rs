@@ -92,8 +92,17 @@ impl BuiltinModule {
         let arg = parts.next().unwrap_or("").trim();
         match cmd.as_str() {
             "/help" => Some(CommandAction::Text(
-                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事".into(),
+                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来".into(),
             )),
+            "/voice" => {
+                if arg.is_empty() {
+                    Some(CommandAction::Text("用法：/voice 内容".into()))
+                } else if arg.chars().count() > 300 {
+                    Some(CommandAction::Text("太长了，短一点我再念".into()))
+                } else {
+                    Some(CommandAction::Speak(arg.to_string()))
+                }
+            }
             "/ping" => Some(CommandAction::Text("pong".into())),
             "/echo" => {
                 if arg.is_empty() {
@@ -495,7 +504,7 @@ mod tests {
         assert_eq!(
             m.handle_command(&ctx("/help"), 0).await,
             Some(CommandAction::Text(
-                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事".into(),
+                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来".into(),
             ))
         );
         assert_eq!(m.handle_command(&ctx("/ping"), 0).await, Some(CommandAction::Text("pong".into())));
@@ -527,6 +536,26 @@ mod tests {
         assert!(matches!(
             m.handle_command(&ctx("/about"), 0).await,
             Some(CommandAction::SendMarkdown(_))
+        ));
+        // /voice：空参用法、超长拒绝、正常 → Speak
+        assert_eq!(
+            m.handle_command(&ctx("/voice"), 0).await,
+            Some(CommandAction::Text("用法：/voice 内容".into()))
+        );
+        let long = "长".repeat(301);
+        assert_eq!(
+            m.handle_command(&ctx(&format!("/voice {long}")), 0).await,
+            Some(CommandAction::Text("太长了，短一点我再念".into()))
+        );
+        assert_eq!(
+            m.handle_command(&ctx("/voice 你好呀"), 0).await,
+            Some(CommandAction::Speak("你好呀".into()))
+        );
+        // 300 字整 → 允许
+        let ok300 = "字".repeat(300);
+        assert!(matches!(
+            m.handle_command(&ctx(&format!("/voice {ok300}")), 0).await,
+            Some(CommandAction::Speak(_))
         ));
     }
 

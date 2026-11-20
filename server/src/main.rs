@@ -69,12 +69,21 @@ async fn async_main(env_cfg: config::Config) {
     let stickers = Arc::new(stickers::Collector::new(Arc::clone(&store), &cfg.data_dir));
     let memory = Arc::new(chat::memory::MemoryService::new(Arc::clone(&store)));
 
+    // 语音合成服务（Edge TTS；初始化失败不阻断启动，调用期报错降级）
+    let voice: Arc<chat::tts::TtsService> = match chat::tts::EdgeTtsSynth::new() {
+        Ok(synth) => Arc::new(chat::tts::TtsService::new(Arc::new(synth))),
+        Err(e) => {
+            tracing::warn!("EdgeTts 初始化失败（语音功能不可用）: {e}");
+            Arc::new(chat::tts::TtsService::new(Arc::new(chat::tts::UnimplementedSynth)))
+        }
+    };
+
     // 模块注册表（内置 + 插件扫描）
     let modules = modules::ModuleRegistry::new(Arc::clone(&store), PathBuf::from(&cfg.data_dir).join("modules"));
     modules.register_builtin(modules::BuiltinModule::PrefixCommand).await;
     modules.scan_plugins().await;
 
-    let state = Arc::new(state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules), Arc::clone(&stickers), Arc::clone(&memory)));
+    let state = Arc::new(state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules), Arc::clone(&stickers), Arc::clone(&memory), voice));
 
     // hub 主循环
     let hub = chat::hub::Hub::new(Arc::clone(&state), Arc::clone(&modules));

@@ -77,6 +77,17 @@ impl Hub {
                 return;
             }
         };
+        // 语音消息（content 为空）：取官方 ASR 转写文本作为消息内容，进入正常对话流程
+        let text = if text.trim().is_empty() {
+            ev_attachments
+                .iter()
+                .find_map(|a| a.asr_refer_text.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or(text)
+        } else {
+            text
+        };
         // 2) 权限闸（先于总开关：绑定流程需要 deny 日志里的完整 openid）
         let access = self.state.access.read().await.clone();
         let decision = access.decide(&chat, &sender_openid);
@@ -148,6 +159,7 @@ impl Hub {
                 crate::modules::CommandAction::Remember(_) => "[remember]".into(),
                 crate::modules::CommandAction::SendSticker => "[sticker]".into(),
                 crate::modules::CommandAction::SendMarkdown(_) => "[markdown]".into(),
+                crate::modules::CommandAction::Speak(_) => "[voice]".into(),
             };
             if trial {
                 tracing::info!("[试运行] 拦截命令回复 1 条");
@@ -195,6 +207,9 @@ impl Hub {
                                 tracing::warn!("被动回复窗口耗尽/过期，markdown 未发");
                             }
                         }
+                    }
+                    crate::modules::CommandAction::Speak(arg) => {
+                        self.handle_speak(&chat, arg).await;
                     }
                 }
             }
@@ -288,10 +303,57 @@ impl Hub {
             }
     }
 
+    /// /voice：TTS 合成 → upload_media(file_type=3) → msg_type=7 发送语音条。
+    /// 未开启/合成失败/上传失败 → 文字提示降级；窗口耗尽仅 warn（无窗口可降级）。
+    async fn handle_speak(&self, chat: &ChatId, arg: &str) {
+        if !self.state.cfg.read().await.voice_enabled {
+            let _ = self
+                .send_reply(chat, &["语音功能未开启，可在面板开启".to_string()])
+                .await;
+            return;
+        }
+        let cfg = self.state.cfg.read().await.clone();
+        let bytes = match self.state.voice.synthesize(arg, &cfg.voice_voice, &cfg.voice_rate).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("语音合成失败: {e}");
+                let _ = self.send_reply(chat, &["语音合成失败，稍后再试".to_string()]).await;
+                return;
+            }
+        };
+        let file_info = match crate::api::media::upload_media(
+            &self.state.rest,
+            chat,
+            3,
+            &bytes,
+            "voice.mp3",
+        )
+        .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!("语音上传失败: {e}");
+                let _ = self.send_reply(chat, &["语音合成失败，稍后再试".to_string()]).await;
+                return;
+            }
+        };
+        let Some((msg_id, seq)) = self.state.windows.acquire(chat).await else {
+            tracing::warn!("被动回复窗口耗尽/过期，语音未发");
+            return;
+        };
+        match crate::api::media::send_media(&self.state.rest, chat, &file_info, &msg_id, seq).await {
+            Ok(_) => {
+                self.state.stats.set(|s| s.messages_sent += 1);
+            }
+            Err(e) => {
+                tracing::warn!("语音发送失败: {e}");
+            }
+        }
+    }
+
     /// /meme：随机取表情 → 上传（现传现用）→ msg_type=7 发送。
     /// 返回是否成功；失败由调用方降级为文字提示。
-    async fn send_random_sticker(&self, chat: &ChatId) -> bool {
-        let Some(meta) = self.state.store.sticker_random() else { return false };
+    async fn send_random_sticker(&self, chat: &ChatId) -> bool {        let Some(meta) = self.state.store.sticker_random() else { return false };
         let file_name = format!("{}.{}", meta.content_hash, meta.ext);
         let path = std::path::Path::new(&self.state.cfg.read().await.data_dir)
             .join("stickers")
@@ -375,6 +437,9 @@ mod tests {
             master_enabled: true,
             trial_mode: false,
             memory_extract_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
         sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(
@@ -397,6 +462,7 @@ mod tests {
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
+            Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
         ));
         (state, modules)
     }
@@ -518,6 +584,9 @@ mod tests {
             master_enabled: true,
             trial_mode: true, // 试运行开
             memory_extract_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -538,6 +607,7 @@ mod tests {
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
+            Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
         ));
 
         let (tx, rx) = broadcast::channel(8);
@@ -612,6 +682,9 @@ mod tests {
             master_enabled: true,
             trial_mode: false, // 试运行关：真实走发送
             memory_extract_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -632,6 +705,7 @@ mod tests {
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
+            Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
         ));
         // 预置清洗规则：咕 → 呱（写文件即真相）
         state.policies.write_cleaning(r#"{"leak_guard":true,"replacements":[{"from":"咕","to":"呱","regex":false}]}"#).unwrap();
@@ -711,6 +785,9 @@ mod tests {
             master_enabled: true,
             trial_mode: false,
             memory_extract_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -729,6 +806,7 @@ mod tests {
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
+            Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
         ));
 
         let (tx, rx) = broadcast::channel(8);
@@ -809,6 +887,9 @@ mod tests {
             master_enabled: true,
             trial_mode: false,
             memory_extract_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -829,6 +910,7 @@ mod tests {
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
+            Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
         ));
 
         let (tx, rx) = broadcast::channel(8);
@@ -1048,6 +1130,9 @@ mod tests {
             master_enabled: true,
             trial_mode: false,
             memory_extract_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
             sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
@@ -1065,6 +1150,7 @@ mod tests {
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
+            Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
         ));
         // 预置表情：真实 PNG 字节写入 stickers/ + 入库
         const TINY_PNG: &[u8] = &[
@@ -1195,8 +1281,15 @@ mod tests {
 
     /// 完整 AppState（自定义 cfg 覆盖），与 test_state 同构但 llm_base/send_base 可指向 mock。
     /// app_secret 固定为长随机测试值（泄漏防护/清洗断言用）。
+    /// files 端点 mock 合并进 send_base server（语音/表情上传断言用），返回 files_seen 记录。
     #[allow(clippy::too_many_arguments)]
-    async fn test_state_full(dir: std::path::PathBuf, llm_base: String, send_base: String, trial: bool) -> (Arc<AppState>, Arc<ModuleRegistry>) {
+    async fn test_state_full(
+        dir: std::path::PathBuf,
+        llm_base: String,
+        send_base: String,
+        trial: bool,
+        voice: Option<Arc<dyn crate::chat::tts::VoiceSynth>>,
+    ) -> (Arc<AppState>, Arc<ModuleRegistry>) {
         let store = Arc::new(crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap());
         let cfg = crate::config::Config {
             app_id: "a".into(),
@@ -1212,12 +1305,19 @@ mod tests {
             master_enabled: true,
             trial_mode: trial,
             memory_extract_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
         tokens.preset_token_for_test("t").await;
         let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
         modules.register_builtin(BuiltinModule::PrefixCommand).await;
+        let voice_svc: Arc<crate::chat::tts::TtsService> = match voice {
+            Some(s) => Arc::new(crate::chat::tts::TtsService::new(s)),
+            None => Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
+        };
         let state = Arc::new(AppState::new(
             cfg,
             StatsHandle::new(),
@@ -1230,6 +1330,7 @@ mod tests {
             Arc::clone(&modules),
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
+            voice_svc,
         ));
         (state, modules)
     }
@@ -1253,7 +1354,7 @@ mod tests {
             "好嘞",
         )
         .await;
-        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false).await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
         let (tx, rx) = broadcast::channel(8);
         let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
         let h = tokio::spawn(async move { hub.run(rx).await });
@@ -1290,7 +1391,7 @@ mod tests {
             "好",
         )
         .await;
-        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false).await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
         assert_eq!(state.cfg.read().await.app_secret, secret, "预置 app_secret 应为测试值");
         let (tx, rx) = broadcast::channel(8);
         let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
@@ -1324,7 +1425,7 @@ mod tests {
             "好",
         )
         .await;
-        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, true).await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, true, None).await;
         let (tx, rx) = broadcast::channel(8);
         let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
         let h = tokio::spawn(async move { hub.run(rx).await });
@@ -1342,8 +1443,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hub_remember_command() {
-        // /remember：收到"已记住"、count==1、LLM 0 请求；重复 → "这条我已经记过了"、count 仍 1
+    async fn hub_remember_command() {        // /remember：收到"已记住"、count==1、LLM 0 请求；重复 → "这条我已经记过了"、count 仍 1
         crate::logging::init();
         let dir = std::env::temp_dir().join(format!("yuwo-remember-e2e-{}", std::process::id()));
         let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
@@ -1351,7 +1451,7 @@ mod tests {
             "不应出现",
         )
         .await;
-        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false).await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
         let (tx, rx) = broadcast::channel(8);
         let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
         let h = tokio::spawn(async move { hub.run(rx).await });
@@ -1371,6 +1471,286 @@ mod tests {
         assert_eq!(sends.len(), 2, "第二次应再回复 1 条");
         assert_eq!(sends[1]["content"], "这条我已经记过了");
         assert_eq!(state.store.memory_count(), 1, "重复不新增");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 语音 e2e 公共装配：files+messages 合并 mock server；返回 (send_base, files_seen, sent)。
+    async fn spawn_files_and_send_mocks() -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use axum::routing::post;
+        let files_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let files_seen2 = Arc::clone(&files_seen);
+        let files_app = Router::new().route(
+            "/v2/users/{openid}/files",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&files_seen2);
+                async move {
+                    seen.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "file_info": "VFI1", "file_uuid": "u1", "ttl": 3600 }))
+                }
+            }),
+        );
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sent2 = Arc::clone(&sent);
+        let send_app = Router::new().route(
+            "/v2/users/{openid}/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sent = Arc::clone(&sent2);
+                async move {
+                    sent.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "id": "x" }))
+                }
+            }),
+        );
+        let combined = Router::new().merge(files_app).merge(send_app);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, combined).await.unwrap() });
+        (format!("http://{addr}"), files_seen, sent)
+    }
+
+    /// 测试合成器：返回固定 mp3 字节，记录调用。
+    struct VoiceFakeSynth {
+        calls: std::sync::Mutex<Vec<(String, String, String)>>,
+        fail: bool,
+    }
+
+    impl VoiceFakeSynth {
+        fn new(fail: bool) -> Self {
+            Self { calls: std::sync::Mutex::new(Vec::new()), fail }
+        }
+    }
+
+    impl crate::chat::tts::VoiceSynth for VoiceFakeSynth {
+        fn synthesize<'a>(
+            &'a self,
+            text: &'a str,
+            voice: &'a str,
+            rate: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'a>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push((text.to_string(), voice.to_string(), rate.to_string()));
+                if self.fail {
+                    Err("合成失败（测试注入）".to_string())
+                } else {
+                    Ok(b"fake-voice-mp3".to_vec())
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn hub_voice_e2e() {
+        // /voice 你好 → files 上传 file_type=3/voice.mp3/base64 可解码 → messages msg_type=7/file_info 透传
+        crate::logging::init();
+        let (send_base, files_seen, sent) = spawn_files_and_send_mocks().await;
+        let dir = std::env::temp_dir().join(format!("yuwo-voice-e2e-{}", std::process::id()));
+        let (state, modules) =
+            test_state_full(dir.clone(), "http://127.0.0.1:1".into(), send_base, false, Some(Arc::new(VoiceFakeSynth::new(false)))).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "/voice 你好呀鱼窝"));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        // files 断言：file_type=3、file_name=voice.mp3、base64 可解码回固定字节
+        let files = files_seen.lock().unwrap();
+        assert_eq!(files.len(), 1, "应上传一次语音");
+        assert_eq!(files[0]["file_type"], 3, "file_type 应为 3（语音）");
+        assert_eq!(files[0]["file_name"], "voice.mp3");
+        assert_eq!(files[0]["srv_send_msg"], false);
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(files[0]["file_data"].as_str().unwrap())
+            .expect("file_data 应为合法 base64");
+        assert_eq!(decoded, b"fake-voice-mp3");
+        // messages 断言：msg_type=7、file_info 透传、msg_id/msg_seq
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1, "应发送 1 条语音条");
+        assert_eq!(sends[0]["msg_type"], 7);
+        assert_eq!(sends[0]["media"]["file_info"], "VFI1");
+        assert_eq!(sends[0]["msg_id"], "m1");
+        assert_eq!(sends[0]["msg_seq"], 1);
+        assert_eq!(state.stats.get().messages_sent, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_voice_too_long_no_tts() {
+        // /voice + 301 字 → 文本提示，不走 TTS（synth 0 调用）
+        crate::logging::init();
+        let (send_base, files_seen, sent) = spawn_files_and_send_mocks().await;
+        let dir = std::env::temp_dir().join(format!("yuwo-voice-long-{}", std::process::id()));
+        let (state, modules) =
+            test_state_full(dir.clone(), "http://127.0.0.1:1".into(), send_base, false, Some(Arc::new(VoiceFakeSynth::new(false)))).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let long = "字".repeat(301);
+        let _ = tx.send(c2c_event("m1", &format!("/voice {long}")));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(files_seen.lock().unwrap().len(), 0, "超长不应走 TTS/上传");
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["content"], "太长了，短一点我再念");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_voice_disabled_hint() {
+        // voice_enabled=false → "语音功能未开启"，不合成不上传
+        crate::logging::init();
+        let (send_base, files_seen, sent) = spawn_files_and_send_mocks().await;
+        let dir = std::env::temp_dir().join(format!("yuwo-voice-off-{}", std::process::id()));
+        let (state, modules) =
+            test_state_full(dir.clone(), "http://127.0.0.1:1".into(), send_base, false, Some(Arc::new(VoiceFakeSynth::new(false)))).await;
+        state.cfg.write().await.voice_enabled = false;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "/voice 你好"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(files_seen.lock().unwrap().len(), 0, "未开启不应上传");
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["content"], "语音功能未开启，可在面板开启");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_voice_synth_fail_fallback_text() {
+        // 合成失败 → 降级文字 "语音合成失败，稍后再试"，无 files/messages 富媒体
+        crate::logging::init();
+        let (send_base, files_seen, sent) = spawn_files_and_send_mocks().await;
+        let dir = std::env::temp_dir().join(format!("yuwo-voice-fail-{}", std::process::id()));
+        let (state, modules) =
+            test_state_full(dir.clone(), "http://127.0.0.1:1".into(), send_base, false, Some(Arc::new(VoiceFakeSynth::new(true)))).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "/voice 你好"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(files_seen.lock().unwrap().len(), 0, "合成失败不应上传");
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["content"], "语音合成失败，稍后再试");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_voice_trial_blocked() {
+        // trial on → /voice 被拦截：0 请求（无 files 无 messages），chatlog trial 行 [voice]
+        crate::logging::init();
+        let (send_base, files_seen, sent) = spawn_files_and_send_mocks().await;
+        let dir = std::env::temp_dir().join(format!("yuwo-voice-trial-{}", std::process::id()));
+        let (state, modules) =
+            test_state_full(dir.clone(), "http://127.0.0.1:1".into(), send_base, true, Some(Arc::new(VoiceFakeSynth::new(false)))).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "/voice 你好"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(files_seen.lock().unwrap().len(), 0, "试运行不应上传");
+        assert_eq!(sent.lock().unwrap().len(), 0, "试运行不应发送");
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(log.contains("[voice]") && log.contains("\"trial\":true"), "chatlog 应有 trial [voice] 行: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_asr_voice_input_e2e() {
+        // 语音消息（content 空 + asr_refer_text）→ 按转写文本进管线：chatlog user 行、LLM 调用、回复
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-asr-e2e-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "听到啦，你说：你好呀",
+        )
+        .await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // c2c 语音事件：content 空 + attachments 带 asr_refer_text
+        let _ = tx.send(DispatchEvent::C2cMessage(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "m1",
+                "author": { "user_openid": "O" },
+                "content": "",
+                "attachments": [ { "content_type": "voice", "voice_wav_url": "http://x/v.wav", "asr_refer_text": "你好呀" } ]
+            }))
+            .unwrap(),
+        )));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        // chatlog user 行含转写文本
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(log.contains("你好呀"), "chatlog user 行应含转写文本: {log}");
+        // LLM 被调用（主 exchange 的 messages 含转写文本）
+        let seen = llm_seen.lock().unwrap();
+        assert!(!seen.is_empty(), "LLM 应被调用");
+        assert!(
+            serde_json::to_string(&*seen).unwrap().contains("你好呀"),
+            "LLM 输入应含转写文本"
+        );
+        // 回复正常发送
+        let sends = sent.lock().unwrap();
+        assert!(sends.len() >= 1);
+        assert_eq!(sends[0]["content"], "听到啦，你说：你好呀");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_asr_master_off_no_reply() {
+        // 总开关关 + 语音消息 → 不回复、不 chatlog（转写文本也不进）
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-asr-off-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
+        state.master.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(DispatchEvent::C2cMessage(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "m1",
+                "author": { "user_openid": "O" },
+                "content": "",
+                "attachments": [ { "content_type": "voice", "asr_refer_text": "你好呀" } ]
+            }))
+            .unwrap(),
+        )));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(llm_seen.lock().unwrap().len(), 0, "总开关关不应走 LLM");
+        assert_eq!(sent.lock().unwrap().len(), 0, "总开关关不应回复");
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(!log.contains("你好呀"), "总开关关不应落 chatlog: {log}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

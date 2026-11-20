@@ -34,6 +34,12 @@ pub struct Config {
     pub sticker_collect_enabled: bool,
     /// 记忆自动提取开关（默认 true）
     pub memory_extract_enabled: bool,
+    /// /voice 命令开关（默认 true；仅命令触发，无主动打扰）
+    pub voice_enabled: bool,
+    /// Edge TTS 音色名（默认 zh-CN-XiaoxiaoNeural）
+    pub voice_voice: String,
+    /// Edge TTS 语速（默认 "+0%"；如 "+20%" 加快、"-30%" 减慢）
+    pub voice_rate: String,
 }
 
 impl Config {
@@ -57,6 +63,9 @@ impl Config {
             trial_mode: true,
             memory_extract_enabled: true,
             sticker_collect_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
         }
     }
 
@@ -106,6 +115,25 @@ impl Config {
                 .map(|v| v == "true")
                 .unwrap_or(true),
         };
+        let voice_enabled = match repo.get("voice_enabled").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("YUWO_VOICE_ENABLED")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(true),
+        };
+        // 语音配置：repo > env > 默认；空串视为未设置（回退默认值）
+        let voice_voice = {
+            let repo_v = repo.get("voice_voice").filter(|s| !s.is_empty());
+            let env_v = std::env::var("YUWO_VOICE_VOICE").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+            repo_v.or(env_v).unwrap_or_else(|| "zh-CN-XiaoxiaoNeural".into())
+        };
+        let voice_rate = {
+            let repo_v = repo.get("voice_rate").filter(|s| !s.is_empty());
+            let env_v = std::env::var("YUWO_VOICE_RATE").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+            repo_v.or(env_v).unwrap_or_else(|| "+0%".into())
+        };
         Config {
             app_id: pick("app_id", &env.app_id, ""),
             app_secret: pick("app_secret", &env.app_secret, ""),
@@ -121,6 +149,9 @@ impl Config {
             trial_mode: parse_bool("trial_mode", true),
             sticker_collect_enabled,
             memory_extract_enabled,
+            voice_enabled,
+            voice_voice,
+            voice_rate,
         }
     }
 
@@ -151,6 +182,9 @@ impl fmt::Debug for Config {
             .field("trial_mode", &self.trial_mode)
             .field("sticker_collect_enabled", &self.sticker_collect_enabled)
             .field("memory_extract_enabled", &self.memory_extract_enabled)
+            .field("voice_enabled", &self.voice_enabled)
+            .field("voice_voice", &self.voice_voice)
+            .field("voice_rate", &self.voice_rate)
             .finish()
     }
 }
@@ -159,7 +193,7 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {} }}",
+            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {} }}",
             self.app_id,
             self.app_secret.len(),
             self.listen_addr,
@@ -173,7 +207,10 @@ impl fmt::Display for Config {
             self.master_enabled,
             self.trial_mode,
             self.sticker_collect_enabled,
-            self.memory_extract_enabled
+            self.memory_extract_enabled,
+            self.voice_enabled,
+            self.voice_voice,
+            self.voice_rate
         )
     }
 }
@@ -199,6 +236,9 @@ mod tests {
             trial_mode: true,
             memory_extract_enabled: true,
             sticker_collect_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
         };
         let s = format!("{cfg:?}");
         assert!(!s.contains("super-secret-value"), "debug 不应含明文 secret: {s}");
@@ -226,6 +266,9 @@ mod tests {
             trial_mode: true,
             memory_extract_enabled: true,
             sticker_collect_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
         };
         assert!(!mk("", "k").has_credentials());
         assert!(mk("s", "k").has_credentials());
@@ -254,6 +297,9 @@ mod tests {
             trial_mode: true,
             memory_extract_enabled: true,
             sticker_collect_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
         };
         // repo 为空：全部回退 env
         let c = Config::effective(&repo, &env);
