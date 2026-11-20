@@ -19,6 +19,11 @@ fn main() {
 
     logging::init();
 
+    // 依赖树同时启用 rustls 的 aws-lc-rs 与 ring 两个 CryptoProvider
+    //（reqwest 0.13 默认 aws-lc-rs；edge-tts-rust 的 reqwest 0.12/tokio-tungstenite 0.28 走 ring），
+    // 不显式安装时 rustls 无法自动选择，WS/TLS 连接会 panic。这里固定用 aws-lc-rs。
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let cfg = config::Config::from_env();
     tracing::info!("yuwo-server 启动: {cfg:?}");
 
