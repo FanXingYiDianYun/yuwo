@@ -31,6 +31,9 @@ export interface ConfigView {
   trial_mode: boolean
   sticker_collect_enabled: boolean
   memory_extract_enabled: boolean
+  voice_enabled: boolean
+  voice_voice: string
+  voice_rate: string
 }
 
 export interface ConfigPatch {
@@ -46,6 +49,9 @@ export interface ConfigPatch {
   trial_mode?: boolean
   sticker_collect_enabled?: boolean
   memory_extract_enabled?: boolean
+  voice_enabled?: boolean
+  voice_voice?: string
+  voice_rate?: string
 }
 
 export interface AccessLogEntry {
@@ -262,4 +268,12 @@ export interface ChatlogQueryResult {
 export function getChatlog(date: string, limit?: number): Promise<ChatlogQueryResult> {
   const q = limit ? `&limit=${limit}` : ''
   return request<ChatlogQueryResult>(`/chatlog?date=${encodeURIComponent(date)}${q}`)
+}
+
+export function testVoice(text: string): Promise<{ ok: boolean; bytes?: number; error?: string }> {
+  return request<{ ok: boolean; bytes?: number; error?: string }>('/voice/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+  })
 }

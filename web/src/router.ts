@@ -11,6 +11,7 @@ import ModulesView from './views/ModulesView.vue'
 import StickersView from './views/StickersView.vue'
 import MemoryView from './views/MemoryView.vue'
 import MoodView from './views/MoodView.vue'
+import VoiceView from './views/VoiceView.vue'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -23,7 +24,7 @@ export const router = createRouter({
     { path: '/persona/mood', component: MoodView },
     { path: '/persona/memory', component: MemoryView },
     // 表达
-    { path: '/expression/voice', component: PlaceholderView },
+    { path: '/expression/voice', component: VoiceView },
     { path: '/expression/stickers', component: StickersView },
     { path: '/expression/image', component: PlaceholderView },
     // 平台
