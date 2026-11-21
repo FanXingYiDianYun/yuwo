@@ -310,3 +310,24 @@ export function sendProactive(chatId: string, content: string): Promise<{ ok: bo
 export function getProactiveLog(limit = 50, offset = 0): Promise<{ total: number; items: ProactiveEntry[] }> {
   return request<{ total: number; items: ProactiveEntry[] }>(`/proactive/log?limit=${limit}&offset=${offset}`)
 }
+
+export interface PersonItem {
+  id: number
+  user_openid: string
+  content: string
+  weight: number
+  created_at: number
+  last_hit_at: number
+  hit_count: number
+}
+
+export function getPersons(user?: string, q?: string, limit = 50, offset = 0): Promise<{ total: number; items: PersonItem[] }> {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+  if (user) params.set('user', user)
+  if (q) params.set('q', q)
+  return request<{ total: number; items: PersonItem[] }>(`/persons?${params}`)
+}
+
+export function deletePerson(id: number): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(`/person/${id}`, { method: 'DELETE' })
+}

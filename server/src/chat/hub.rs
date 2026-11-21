@@ -225,7 +225,7 @@ impl Hub {
         };
         let _permit = self.llm_permits.acquire().await;
 
-        // 7) 组装 messages：system = 心情行 → 记忆块 → 人格 → 行为边界（边界最后=最高遵从显著性）
+        // 7) 组装 messages：system = 心情行 → 会话记忆块 → 人物记忆块 → 人格 → 行为边界（边界最后=最高遵从显著性）
         let persona = self.state.policies.read_persona();
         let boundary = self.state.policies.read_boundary();
         let (mv, me) = self.state.get_mood().await;
@@ -238,8 +238,9 @@ impl Hub {
             }
             memory_block.push_str(&injects.join("\n\n"));
         }
+        let person_block = self.state.memory.inject_person_context(&sender_openid).await;
         let recent = session.recent(12).await;
-        let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: build_system(&persona, &boundary, &mood_text, &memory_block) }];
+        let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: build_system(&persona, &boundary, &mood_text, &memory_block, &person_block) }];
         for m in recent {
             messages.push(ChatTurn {
                 role: match m.role {
@@ -289,6 +290,7 @@ impl Hub {
                 let memory = Arc::clone(&self.state.memory);
                 let permits = Arc::clone(&self.llm_permits);
                 let chat_id = chat.to_string();
+                let user_openid = sender_openid.clone();
                 let user_text = text;
                 let assistant_text = reply_full;
                 let cleaning = self.state.policies.read_cleaning();
@@ -297,7 +299,7 @@ impl Hub {
                 let now = crate::chat::memory::now_secs();
                 tokio::spawn(async move {
                     memory
-                        .extract_and_update(&llm, permits, &chat_id, &user_text, &assistant_text, &cleaning, &secrets, now)
+                        .extract_and_update(&llm, permits, &chat_id, &user_openid, &user_text, &assistant_text, &cleaning, &secrets, now)
                         .await;
                 });
             }
@@ -1471,6 +1473,133 @@ mod tests {
         assert_eq!(sends.len(), 2, "第二次应再回复 1 条");
         assert_eq!(sends[1]["content"], "这条我已经记过了");
         assert_eq!(state.store.memory_count(), 1, "重复不新增");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_person_extraction_e2e() {
+        // L 轮：提取返回 person 数组 → 按 user_openid 入库；LLM 调用次数不变（仍一次提取调用）
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-person-extract-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, _sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({
+                "memories":[],
+                "person":["主人自称大肥鱼","主人最喜欢吃虾"],
+                "mood":{"valence":0.3,"energy":0.6}
+            }),
+            "知道啦",
+        )
+        .await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "我叫大肥鱼，最喜欢吃虾"));
+        let mut ok = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if state.store.person_count() == 2 {
+                ok = true;
+                break;
+            }
+        }
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert!(ok, "person 应入库 2 条");
+        let (total, items) = state.store.person_search(Some("O"), None, 10, 0);
+        assert_eq!(total, 2);
+        assert!(items.iter().any(|x| x.content.contains("大肥鱼")));
+        assert!(items.iter().any(|x| x.content.contains("虾")));
+        // 提取调用次数不变：主 exchange 1 次 + 提取 1 次 = 2 次（person 合并进同一次提取）
+        let calls = llm_seen.lock().unwrap().len();
+        assert_eq!(calls, 2, "LLM 应恰好 2 次调用（1 主 exchange + 1 提取），实际 {calls}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_person_extraction_tolerant() {
+        // person 缺失 → 跳过；非字符串元素 → 跳过；含 secret → 清洗；超长 → 截断
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-person-tol-{}", std::process::id()));
+        let secret = "appsec-Qq7Xk9Lm2Vb8Nz4Rt6Yw1Pd3Fg5Hj0Aa";
+        let long = "长".repeat(250);
+        let (llm_base, send_base, _llm_seen, _sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({
+                "memories":[],
+                "person":[format!("密钥{secret}"), long],
+                "mood":{"valence":0.0,"energy":0.5}
+            }),
+            "好",
+        )
+        .await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
+        assert_eq!(state.cfg.read().await.app_secret, secret);
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "说点个人信息"));
+        let mut ok = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if state.store.person_count() >= 1 {
+                ok = true;
+                break;
+            }
+        }
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert!(ok, "清洗/截断后的 person 应入库");
+        let (_, items) = state.store.person_search(Some("O"), None, 10, 0);
+        // 非字符串（123/null）会被 take(2) 前的位置跳过逻辑覆盖；secret → [已脱敏]；250 字 → 截断 200
+        for it in &items {
+            assert!(!it.content.contains(secret), "不得含明文 secret: {}", it.content);
+            assert!(it.content.chars().count() <= 200, "应截断 ≤200");
+        }
+        assert!(items.iter().any(|x| x.content.contains("[已脱敏]")), "secret 应脱敏");
+        assert!(items.iter().any(|x| x.content.starts_with("长长长")), "超长应截断保留");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_person_injection_e2e() {
+        // 注入顺序：person 块在 system 中出现且含"关于当前用户的记忆"标记；位置在人格之前
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-person-inject-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, _sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "好的",
+        )
+        .await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
+        // 预置该用户人物记忆
+        state.store.person_insert("主人自称大肥鱼", "O", 1.0, crate::chat::memory::now_secs());
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "你还记得我吗"));
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let seen = llm_seen.lock().unwrap();
+        let main_call = seen
+            .iter()
+            .find(|b| {
+                b["messages"].as_array().unwrap().first().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("鱼窝")
+            })
+            .expect("应有主 exchange 调用");
+        let sys = main_call["messages"][0]["content"].as_str().unwrap();
+        assert!(sys.contains("关于当前用户的记忆"), "system 应含人物记忆块: {sys}");
+        assert!(sys.contains("大肥鱼"), "应含人物事实: {sys}");
+        // 顺序：person 标记在 人格（鱼窝）之前
+        let person_i = sys.find("关于当前用户的记忆").unwrap();
+        let persona_i = sys.find("鱼窝").unwrap();
+        assert!(person_i < persona_i, "人物记忆应在人格之前");
         std::fs::remove_dir_all(&dir).ok();
     }
 

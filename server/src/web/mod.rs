@@ -158,6 +158,8 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/proactive", post(send_proactive_msg))
         .route("/api/proactive/quota", get(proactive_quota))
         .route("/api/proactive/log", get(proactive_log))
+        .route("/api/persons", get(list_persons))
+        .route("/api/person/{id}", axum::routing::delete(delete_person))
         .with_state(state);
 
     let static_router = if web_dist.exists() {
@@ -480,6 +482,27 @@ async fn proactive_log(
     let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     let (total, items) = state.store.proactive_list(limit, offset);
     Json(serde_json::json!({ "total": total, "items": items }))
+}
+
+/// GET /api/persons?user=&q=&limit=&offset=：人物记忆列表（user 精确过滤；q LIKE 转义）。
+async fn list_persons(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).min(200);
+    let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let user = q.get("user").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let query = q.get("q").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let (total, items) = state.store.person_search(user, query, limit, offset);
+    Json(serde_json::json!({ "total": total, "items": items }))
+}
+
+/// DELETE /api/person/{id}：删除一条人物记忆。
+async fn delete_person(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": state.store.person_delete(id) }))
 }
 
 async fn llm_test(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
@@ -1390,5 +1413,39 @@ mod tests {
         assert_eq!(body["total"], 7);
         assert_eq!(body["items"].as_array().unwrap().len(), 3);
         assert_eq!(body["items"][0]["content"], "m6", "新在前");
+    }
+
+    #[tokio::test]
+    async fn persons_endpoints_filter_delete() {
+        // persons GET：user 精确过滤 + q 搜索 + 分页；DELETE 生效
+        let state = test_state().await;
+        state.store.person_insert("喜欢虾", "U1", 1.0, 1);
+        state.store.person_insert("自称大肥鱼", "U1", 1.0, 2);
+        state.store.person_insert("别人家的", "U2", 1.0, 3);
+        let base = serve(state).await;
+        let client = reqwest::Client::new();
+        // user 过滤
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/persons?user=U1"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(body["total"], 2);
+        assert!(body["items"].as_array().unwrap().iter().all(|x| x["user_openid"] == "U1"));
+        // q 搜索
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/persons?q=%E5%A4%A7%E8%82%A5%E9%B1%BC"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["items"][0]["content"], "自称大肥鱼");
+        // 分页
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/persons?limit=2&offset=0"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(body["total"], 3);
+        assert_eq!(body["items"].as_array().unwrap().len(), 2);
+        // 删除
+        let id = body["items"][0]["id"].as_i64().unwrap();
+        let r: serde_json::Value = client.delete(format!("{base}/api/person/{id}"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/persons"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(body["total"], 2);
     }
 }

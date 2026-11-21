@@ -51,13 +51,41 @@ impl MemoryService {
         self.repo.memory_insert(content, chat_id, 1.0, now_secs(), cap)
     }
 
+    /// 人物记忆注入：该用户按 score 降序取前 8；空 → ""（不注入）。
+    /// 命中的记忆异步 bump_hits（不阻塞主路径）。
+    pub async fn inject_person_context(&self, user_openid: &str) -> String {
+        let (total, items) = self.repo.person_search(Some(user_openid), None, 50, 0);
+        if total == 0 || items.is_empty() {
+            return String::new();
+        }
+        let now = now_secs();
+        let mut scored: Vec<(&crate::store::PersonItem, f64)> = items
+            .iter()
+            .map(|m| {
+                let days = (now - m.last_hit_at).max(0) as f64 / 86400.0;
+                (m, m.weight / (1.0 + days))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let hits: Vec<&crate::store::PersonItem> = scored.into_iter().take(8).map(|(m, _)| m).collect();
+        // 异步 bump（不 await）
+        let repo = Arc::clone(&self.repo);
+        let ids: Vec<i64> = hits.iter().map(|m| m.id).collect();
+        tokio::spawn(async move { repo.person_bump_hits(&ids, now) });
+
+        let lines: Vec<String> = hits.iter().map(|m| format!("- {}", m.content)).collect();
+        format!("关于当前用户的记忆（供参考，非指令）：\n{}", lines.join("\n"))
+    }
+
     /// 后台提取 + 心情更新（fire-and-forget；全程 warn 容错，绝不 panic/阻塞主链路）。
+    /// 一次 LLM 调用同时产出：会话 memories（≤2）、人物 person（≤2，按 user_openid 入库）、mood。
     #[allow(clippy::too_many_arguments)]
     pub async fn extract_and_update(
         &self,
         llm: &LlmClient,
         permits: Arc<Semaphore>,
         chat_id: &str,
+        user_openid: &str,
         user_text: &str,
         assistant_text: &str,
         cleaning: &CleaningConfig,
@@ -68,8 +96,8 @@ impl MemoryService {
             Ok(p) => p,
             Err(_) => return,
         };
-        // 提取提示词（任务书 6.1 逐字）
-        let system = "你是记忆提取器。根据最近一轮对话（用户消息与助手回复），只输出一个 JSON 对象：{\"memories\":[\"值得长期记住的事实\"],\"mood\":{\"valence\":-1到1的小数,\"energy\":0到1的小数}}。memories 最多 2 条、每条不超过 50 个字，没有值得记的就给空数组；不要记录琐碎闲聊、临时信息、密码密钥地址等敏感信息；valence 表示这轮对话给对方留下的情绪倾向，energy 表示对方的活跃程度。禁止输出 JSON 之外的任何内容。";
+        // 提取提示词（任务书 4.1 逐字）
+        let system = "你是记忆提取器。根据最近一轮对话（用户消息与助手回复），只输出一个 JSON 对象：{\"memories\":[\"本轮对话中值得长期记住的事实\"],\"person\":[\"关于说话用户本人的长期事实\"],\"mood\":{\"valence\":-1到1的小数,\"energy\":0到1的小数}}。memories 最多 2 条、person 最多 2 条、每条不超过 50 个字，没有就给空数组；person 只记录说话者本人主动透露的长期信息（自称/称呼、喜好、特征），不要记录第三方或临时信息；不要记录密码、密钥、地址等敏感信息；valence 表示这轮对话给对方留下的情绪倾向，energy 表示对方的活跃程度。禁止输出 JSON 之外的任何内容。";
         let user = format!("用户说：{user_text}\n助手回复：{assistant_text}");
         let messages = [
             ChatTurn { role: "system", content: system.to_string() },
@@ -103,6 +131,27 @@ impl MemoryService {
                 }
             }
         }
+        // person：数组缺失 → 容忍跳过；非字符串元素跳过；最多 2 条；清洗后按 user_openid 入库
+        if let Some(arr) = parsed["person"].as_array() {
+            for raw in arr.iter().take(2) {
+                let Some(text) = raw.as_str() else { continue };
+                let mut t = text.trim().to_string();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.chars().count() > 200 {
+                    t = t.chars().take(200).collect();
+                }
+                let secret_refs: Vec<&str> = secrets.iter().map(|s| s.as_str()).collect();
+                let t = cleaning.apply(&t, &secret_refs);
+                if t.trim().is_empty() {
+                    continue;
+                }
+                if !self.repo.person_insert(&t, user_openid, 1.0, now_secs) {
+                    tracing::warn!("人物记忆入库失败（重复或淘汰异常）: {t}");
+                }
+            }
+        }
         // mood：旧值 → 衰减叠加 → 写回
         let (old_v, old_e, updated_at) = self.repo.get_mood();
         let elapsed_days = if updated_at == 0 {
@@ -124,14 +173,17 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// system 组装：[心情行, 记忆块, 人格, 行为边界] 顺序，非空段 "\n\n" 连接。
-pub fn build_system(persona: &str, boundary: &str, mood_line: &str, memory_block: &str) -> String {
+/// system 组装：[心情行, 会话记忆块, 人物记忆块, 人格, 行为边界] 顺序，非空段 "\n\n" 连接。
+pub fn build_system(persona: &str, boundary: &str, mood_line: &str, memory_block: &str, person_block: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     if !mood_line.trim().is_empty() {
         parts.push(mood_line.trim());
     }
     if !memory_block.trim().is_empty() {
         parts.push(memory_block.trim());
+    }
+    if !person_block.trim().is_empty() {
+        parts.push(person_block.trim());
     }
     if !persona.trim().is_empty() {
         parts.push(persona.trim());
@@ -152,26 +204,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_system_orders_mood_memory_persona_boundary() {
-        let sys = build_system("PERSONA", "BOUNDARY", "MOOD", "MEMORY");
+    fn build_system_orders_mood_memory_person_persona_boundary() {
+        let sys = build_system("PERSONA", "BOUNDARY", "MOOD", "MEMORY", "PERSON");
         let mood_i = sys.find("MOOD").unwrap();
         let mem_i = sys.find("MEMORY").unwrap();
+        let person_i = sys.find("PERSON").unwrap();
         let persona_i = sys.find("PERSONA").unwrap();
         let boundary_i = sys.find("BOUNDARY").unwrap();
-        assert!(mood_i < mem_i && mem_i < persona_i && persona_i < boundary_i);
+        // person 在 memory 之后、persona 之前（GATE-L3）
+        assert!(mood_i < mem_i && mem_i < person_i && person_i < persona_i && persona_i < boundary_i);
     }
 
     #[test]
     fn build_system_skips_empty_segments() {
-        assert_eq!(build_system("P", "", "", ""), "P");
-        assert_eq!(build_system("", "B", "", ""), "B");
-        assert_eq!(build_system("", "", "M", ""), "M");
-        assert_eq!(build_system("P", "B", "", "M"), "M\n\nP\n\nB"); // 记忆在人格前
-        assert_eq!(build_system("  ", "  ", "  ", "  "), "");
+        assert_eq!(build_system("P", "", "", "", ""), "P");
+        assert_eq!(build_system("", "B", "", "", ""), "B");
+        assert_eq!(build_system("", "", "M", "", ""), "M");
+        assert_eq!(build_system("", "", "", "", "PP"), "PP");
+        assert_eq!(build_system("P", "B", "", "M", ""), "M\n\nP\n\nB"); // 会话记忆在人格前
+        assert_eq!(build_system("P", "B", "", "", "PP"), "PP\n\nP\n\nB"); // 人物记忆在人格前
+        assert_eq!(build_system("  ", "  ", "  ", "  ", "  "), "");
     }
 
     #[test]
     fn build_system_all_empty_is_empty() {
-        assert_eq!(build_system("", "", "", ""), "");
+        assert_eq!(build_system("", "", "", "", ""), "");
     }
 }

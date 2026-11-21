@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Brain } from 'lucide-vue-next'
-import { addMemory, deleteMemory, getConfig, getMemories, putConfig, type MemoryItem } from '../api'
+import { Brain, User } from 'lucide-vue-next'
+import { addMemory, deleteMemory, deletePerson, getConfig, getMemories, getPersons, putConfig, type MemoryItem, type PersonItem } from '../api'
 import { toast } from '../components/toast'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -15,6 +15,13 @@ const search = ref('')
 const newContent = ref('')
 const extractOn = ref(true)
 const extractLoaded = ref(false)
+
+// 人物记忆（卡3）
+const personItems = ref<PersonItem[]>([])
+const personTotal = ref(0)
+const personOffset = ref(0)
+const personLoading = ref(true)
+const personUser = ref('')
 
 const newValid = computed(() => {
   const n = [...newContent.value.trim()].length
@@ -86,9 +93,36 @@ async function toggleExtract(v: boolean) {
   }
 }
 
+async function loadPersons(reset = false) {
+  personLoading.value = true
+  try {
+    const u = personUser.value.trim() || undefined
+    const r = await getPersons(u, undefined, limit, reset ? 0 : personOffset.value)
+    personTotal.value = r.total
+    personItems.value = reset ? r.items : [...personItems.value, ...r.items]
+    personOffset.value = reset ? r.items.length : personOffset.value + r.items.length
+  } catch { /* toast 已提示 */ } finally {
+    personLoading.value = false
+  }
+}
+
+function searchPersons() {
+  loadPersons(true)
+}
+
+async function removePerson(p: PersonItem) {
+  try {
+    await deletePerson(p.id)
+    personItems.value = personItems.value.filter((x) => x.id !== p.id)
+    personTotal.value = Math.max(0, personTotal.value - 1)
+    toast('已删除')
+  } catch { /* toast 已提示 */ }
+}
+
 onMounted(() => {
   load(true)
   loadExtractFlag()
+  loadPersons(true)
 })
 </script>
 
@@ -141,7 +175,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" style="margin-bottom: 12px">
       <div class="card-title-row">
         <div class="card-title">自动提取</div>
         <span class="switch-wrap">
@@ -155,6 +189,50 @@ onMounted(() => {
       </div>
       <div class="hint">
         每轮对话后自动提取值得长期记住的事实（最多 2 条），并在同一次调用中更新心情。关闭后仅支持手动添加与 /remember 命令。提取内容入库前会经过安全页的泄漏防护。
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">人物记忆</div>
+      <div class="hint" style="margin-bottom: 12px">
+        人物记忆跟随用户（跨会话生效）：对话中用户本人透露的称呼、喜好、特征会自动记录，并注入该用户后续对话。入库前经过安全页的泄漏防护。每用户上限 50 条。
+      </div>
+
+      <div class="card-title-row">
+        <input
+          v-model="personUser"
+          class="input search"
+          placeholder="按用户 openid 筛选（可空）"
+          @keydown.enter="searchPersons"
+        />
+        <button class="btn btn-secondary" :disabled="personLoading" @click="searchPersons">搜索</button>
+      </div>
+
+      <table v-if="personItems.length" class="table">
+        <thead>
+          <tr><th class="th">用户</th><th class="th">内容</th><th class="th">记录时间</th><th class="th"></th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="p in personItems" :key="p.id">
+            <td class="td mono">{{ p.user_openid }}</td>
+            <td class="td">{{ p.content }}</td>
+            <td class="td">{{ fmtTime(p.last_hit_at) }}</td>
+            <td class="td">
+              <button class="btn btn-danger-outline small" @click="removePerson(p)">删除</button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+
+      <EmptyState
+        v-else-if="!personLoading"
+        :icon="User"
+        title="还没有人物记忆"
+        description="对话中用户本人透露的信息会自动出现在这里"
+      />
+
+      <div v-if="personItems.length < personTotal" style="margin-top: 12px; text-align: center">
+        <button class="btn btn-secondary" :disabled="personLoading" @click="loadPersons()">加载更多</button>
       </div>
     </div>
   </div>

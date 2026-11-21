@@ -75,6 +75,23 @@ fn migrate(conn: &Connection) -> Result<(), anyhow::Error> {
              COMMIT;",
         )?;
     }
+    if version < 5 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS person_memories (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 user_openid TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 weight REAL NOT NULL DEFAULT 1.0,
+                 created_at INTEGER NOT NULL,
+                 last_hit_at INTEGER NOT NULL,
+                 hit_count INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_person_user ON person_memories(user_openid);
+             PRAGMA user_version = 5;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -218,6 +235,21 @@ pub const MEMORY_CAP: usize = 3000;
 
 /// 主动消息月度配额（官方硬限制：每会话每自然月 4 条）。
 pub const PROACTIVE_MONTH_LIMIT: i64 = 4;
+
+/// 人物记忆每用户容量上限。
+pub const PERSON_PER_USER_CAP: usize = 50;
+
+/// 人物记忆条目（按 user_openid 作用域，跨会话跟随用户）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PersonItem {
+    pub id: i64,
+    pub user_openid: String,
+    pub content: String,
+    pub weight: f64,
+    pub created_at: i64,
+    pub last_hit_at: i64,
+    pub hit_count: i64,
+}
 
 /// 主动消息发送记录。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -473,6 +505,159 @@ impl ConfigRepo {
             .unwrap_or_default();
         (total, items)
     }
+
+    /// 人物记忆：插入（同 user 同 content 精确去重）；超 cap 在该 user 范围内按分淘汰，严禁跨用户删。
+    pub fn person_insert(&self, content: &str, user_openid: &str, weight: f64, now: i64) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        let exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM person_memories WHERE user_openid = ?1 AND content = ?2",
+                [user_openid, content],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(true);
+        if exists {
+            return false;
+        }
+        if conn
+            .execute(
+                "INSERT INTO person_memories(user_openid, content, weight, created_at, last_hit_at) VALUES(?1, ?2, ?3, ?4, ?4)",
+                [user_openid, content, &weight.to_string(), &now.to_string()],
+            )
+            .is_err()
+        {
+            return false;
+        }
+        // per-user 淘汰：仅在该 user 范围内
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM person_memories WHERE user_openid = ?1",
+                [user_openid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let mut overflow = count as usize - if count as usize > PERSON_PER_USER_CAP { PERSON_PER_USER_CAP } else { count as usize };
+        while overflow > 0 {
+            let batch = (overflow * 2).max(2) as i64;
+            // 取该 user last_hit 最旧前 batch 条，Rust 算分删最低
+            let candidates: Vec<(i64, f64, i64)> = {
+                let mut stmt = match conn.prepare(
+                    "SELECT id, weight, last_hit_at FROM person_memories WHERE user_openid = ?1 ORDER BY last_hit_at ASC, id ASC LIMIT ?2",
+                ) {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                stmt.query_map([user_openid, &batch.to_string()], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?))
+                })
+                .map(|rows| rows.flatten().collect::<Vec<_>>())
+                .unwrap_or_default()
+            };
+            if candidates.is_empty() {
+                break;
+            }
+            let mut scored: Vec<(i64, f64)> = candidates
+                .iter()
+                .map(|(id, w, last)| {
+                    let days = (now - last).max(0) as f64 / 86400.0;
+                    (*id, w / (1.0 + days))
+                })
+                .collect();
+            scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            let del = overflow.min(scored.len());
+            for (id, _) in scored.iter().take(del) {
+                let _ = conn.execute("DELETE FROM person_memories WHERE id = ?1", [id.to_string()]);
+            }
+            overflow -= del;
+        }
+        true
+    }
+
+    /// 人物记忆：搜索/分页（user 精确过滤可选；q LIKE 转义；新在前）。
+    pub fn person_search(
+        &self,
+        user_openid: Option<&str>,
+        q: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> (i64, Vec<PersonItem>) {
+        let Ok(conn) = self.conn.lock() else { return (0, vec![]) };
+        let mut where_clauses: Vec<String> = Vec::new();
+        let mut params: Vec<String> = Vec::new();
+        if let Some(u) = user_openid {
+            where_clauses.push("user_openid = ?".into());
+            params.push(u.to_string());
+        }
+        if let Some(q) = q.filter(|s| !s.is_empty()) {
+            where_clauses.push("content LIKE ? ESCAPE '\\'".into());
+            params.push(format!("%{}%", escape_like(q)));
+        }
+        let where_sql = if where_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", where_clauses.join(" AND "))
+        };
+        let total: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM person_memories {where_sql}"),
+                rusqlite::params_from_iter(params.iter()),
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let mut stmt = match conn.prepare(&format!(
+            "SELECT id, user_openid, content, weight, created_at, last_hit_at, hit_count FROM person_memories {where_sql}
+             ORDER BY last_hit_at DESC LIMIT ? OFFSET ?"
+        )) {
+            Ok(s) => s,
+            Err(_) => return (total, vec![]),
+        };
+        let mut all_params = params.clone();
+        all_params.push(limit.to_string());
+        all_params.push(offset.to_string());
+        let items = stmt
+            .query_map(rusqlite::params_from_iter(all_params.iter()), |r| {
+                Ok(PersonItem {
+                    id: r.get(0)?,
+                    user_openid: r.get(1)?,
+                    content: r.get(2)?,
+                    weight: r.get(3)?,
+                    created_at: r.get(4)?,
+                    last_hit_at: r.get(5)?,
+                    hit_count: r.get(6)?,
+                })
+            })
+            .map(|rows| rows.flatten().collect::<Vec<_>>())
+            .unwrap_or_default();
+        (total, items)
+    }
+
+    /// 人物记忆：删除。
+    pub fn person_delete(&self, id: i64) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute("DELETE FROM person_memories WHERE id = ?1", [id.to_string()])
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    /// 人物记忆：总数（测试与面板统计用）。
+    #[allow(dead_code)]
+    pub fn person_count(&self) -> i64 {
+        let Ok(conn) = self.conn.lock() else { return 0 };
+        conn.query_row("SELECT COUNT(*) FROM person_memories", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    /// 人物记忆：命中数与 last_hit 更新。
+    pub fn person_bump_hits(&self, ids: &[i64], now: i64) {
+        let Ok(conn) = self.conn.lock() else { return };
+        for id in ids {
+            let _ = conn.execute(
+                "UPDATE person_memories SET hit_count = hit_count + 1, last_hit_at = ?1 WHERE id = ?2",
+                [now.to_string(), id.to_string()],
+            );
+        }
+    }
 }
 
 /// kv 写入（占位表的最小用法）。
@@ -536,7 +721,7 @@ mod tests {
         // 幂等迁移
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -573,7 +758,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -667,7 +852,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
         // memories 表可写
         assert!(repo.memory_insert("x", "c2c:U", 1.0, 1, 3000));
         std::fs::remove_dir_all(&dir).ok();
@@ -757,10 +942,109 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4, "v3 旧库应升级到 v4");
+        assert_eq!(v, 5, "v3 旧库应升级到 v5");
         // proactive_log 可写可查
         repo.proactive_insert("c2c:U1", "hello", "sent", 123);
         assert_eq!(repo.proactive_count("c2c:U1", 0, 1000), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_v4_to_v5_upgrades_old_db() {
+        // 手工构造 v4 旧库，open 后应升到 v5 且 person_memories 可写
+        let dir = std::env::temp_dir().join(format!("yuwo-mig45-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("yuwo.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE stickers(content_hash TEXT PRIMARY KEY, ext TEXT NOT NULL, bytes INTEGER NOT NULL, chat_id TEXT NOT NULL, sender TEXT NOT NULL, first_seen INTEGER NOT NULL, use_count INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE memories(id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL, chat_id TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1.0, created_at INTEGER NOT NULL, last_hit_at INTEGER NOT NULL, hit_count INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE proactive_log(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL, sent_at INTEGER NOT NULL);
+                 PRAGMA user_version = 4;",
+            ).unwrap();
+        }
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let conn = open(dir.to_str().unwrap()).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 5, "v4 旧库应升级到 v5");
+        // person_memories 可写
+        assert!(repo.person_insert("自称测试", "U1", 1.0, 123));
+        assert_eq!(repo.person_count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn person_insert_dedup_and_per_user_cap() {
+        // 去重 + per-user cap 淘汰 + 跨用户隔离
+        let dir = std::env::temp_dir().join(format!("yuwo-person-cap-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        // U1 插 55 条触发淘汰（cap=50）
+        for i in 0..55 {
+            assert!(repo.person_insert(&format!("事实-{i}"), "U1", 1.0, 1000 + i as i64), "第 {i} 条应插入");
+        }
+        // 重复内容 → false
+        assert!(!repo.person_insert("事实-54", "U1", 1.0, 9999));
+        // U1 应只剩 50 条
+        let (u1_total, _) = repo.person_search(Some("U1"), None, 100, 0);
+        assert_eq!(u1_total, 50, "U1 应淘汰至 50 条");
+        // 淘汰的是低分（last_hit 最旧）者：55 条插 1000..1054，淘汰 5 条最旧（事实-0..4）→ 剩余编号 >= 5
+        let (_, u1_items) = repo.person_search(Some("U1"), None, 100, 0);
+        for it in &u1_items {
+            let n: i64 = it.content.strip_prefix("事实-").and_then(|s| s.parse().ok()).unwrap_or(-1);
+            assert!(n >= 5, "应淘汰最旧者（事实-0..4），残留: {}", it.content);
+        }
+        assert!(!u1_items.iter().any(|x| x.content == "事实-0"), "事实-0 应被淘汰");
+        assert!(u1_items.iter().any(|x| x.content == "事实-54"), "最新的 事实-54 应保留");
+        // U2 插 3 条 → U1 的淘汰绝不波及 U2
+        repo.person_insert("U2-甲", "U2", 1.0, 100);
+        repo.person_insert("U2-乙", "U2", 1.0, 101);
+        repo.person_insert("U2-丙", "U2", 1.0, 102);
+        let (u2_total, u2_items) = repo.person_search(Some("U2"), None, 100, 0);
+        assert_eq!(u2_total, 3, "U2 应有 3 条（U1 淘汰不波及）");
+        assert!(u2_items.iter().any(|x| x.content == "U2-甲"));
+        assert!(u2_items.iter().any(|x| x.content == "U2-乙"));
+        assert!(u2_items.iter().any(|x| x.content == "U2-丙"));
+        // 全局总数 = 50 + 3
+        assert_eq!(repo.person_count(), 53);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn person_search_filter_and_paging() {
+        let dir = std::env::temp_dir().join(format!("yuwo-person-search-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        repo.person_insert("喜欢虾", "U1", 1.0, 1);
+        repo.person_insert("自称大肥鱼", "U1", 1.0, 2);
+        repo.person_insert("群里的", "U2", 1.0, 3);
+        // user 过滤
+        let (total, items) = repo.person_search(Some("U1"), None, 10, 0);
+        assert_eq!(total, 2);
+        assert!(items.iter().all(|x| x.user_openid == "U1"));
+        // q 过滤（LIKE 转义）
+        let (total, items) = repo.person_search(None, Some("大肥鱼"), 10, 0);
+        assert_eq!(total, 1);
+        assert_eq!(items[0].content, "自称大肥鱼");
+        let (total, _) = repo.person_search(None, Some("大%鱼"), 10, 0);
+        assert_eq!(total, 0, "通配符应被转义");
+        // 分页（last_hit DESC：U2 的"群里的"最新在前）
+        let (total, page1) = repo.person_search(None, None, 2, 0);
+        assert_eq!(total, 3);
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].content, "群里的");
+        let (_, page2) = repo.person_search(None, None, 2, 2);
+        assert_eq!(page2.len(), 1);
+        // bump_hits 更新
+        repo.person_bump_hits(&[page2[0].id], 999);
+        let (_, after) = repo.person_search(None, None, 10, 0);
+        assert!(after.iter().any(|x| x.id == page2[0].id && x.last_hit_at == 999));
+        // 删除
+        assert!(repo.person_delete(page2[0].id));
+        assert!(!repo.person_delete(page2[0].id));
+        assert_eq!(repo.person_count(), 2);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
