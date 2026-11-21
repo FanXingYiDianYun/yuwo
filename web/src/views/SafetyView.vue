@@ -78,8 +78,8 @@ async function toggleLeakGuard(v: boolean) {
 const MAPPING = [
   { orig: '安全边界声明（R5）', here: '行为边界（本页）', status: '可编辑' },
   { orig: '出站清洗/防泄漏（R2/R3）', here: '出站清洗规则 + 泄漏防护（本页，最小集）', status: '可编辑（完整引擎后续版本）' },
-  { orig: '危险命令规则（R11）', here: '随模块系统落地', status: '后续版本' },
-  { orig: '动作白名单（R15）', here: '随模块系统落地', status: '后续版本' },
+  { orig: '危险命令规则（R11）', here: '结构性等价：命令面 = 内置命令白名单（代码穷举）+ 插件无发送权限', status: '已落地（结构性）' },
+  { orig: '动作白名单（R15）', here: '结构性等价：同上，插件协议不传递发送凭据', status: '已落地（结构性）' },
 ]
 
 onMounted(load)
@@ -135,7 +135,7 @@ onMounted(load)
           </tr>
         </tbody>
       </table>
-      <div class="hint" style="margin-top: 10px">注入顺序：人格卡 → 行为边界。出站顺序：LLM 回复 → 泄漏防护 → 清洗规则 → 拆条 → 发送。本页之外不存在任何隐藏的行为约束。</div>
+      <div class="hint" style="margin-top: 10px">注入顺序：心情 → 会话记忆 → 人物记忆 → 人格卡 → 行为边界。出站顺序：LLM 回复 → 泄漏防护 → 清洗规则 → 拆条 → 发送。本页之外不存在任何隐藏的行为约束；命令面白名单见模块页与 docs/policies.md。</div>
     </div>
   </div>
 </template>

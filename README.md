@@ -82,6 +82,7 @@ data/modules/echo/
 - [x] 语音条 TTS（/voice 命令，Edge TTS 合成 mp3 语音条；语音消息按官方转写进入对话）
 - [x] Markdown 消息
 - [x] 长期记忆（自动提取/手动管理//remember）
+- [x] 人物记忆（跨会话跟随用户）
 - [x] 心情系统
 - [x] 模块框架 v1（内置命令模块 + 子进程插件）
 - [x] 语音条 TTS（/voice，Edge TTS 合成）
