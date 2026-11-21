@@ -91,7 +91,8 @@ async fn async_main(env_cfg: config::Config) {
     modules.scan_plugins().await;
 
     let bili = Arc::new(bilibili::BiliClient::new());
-    let state = Arc::new(state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules), Arc::clone(&stickers), Arc::clone(&memory), voice, bili));
+    let imagegen = Arc::new(chat::imagegen::ImageGenService::new(Arc::new(chat::imagegen::OpenAiImagesGen::new())));
+    let state = Arc::new(state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules), Arc::clone(&stickers), Arc::clone(&memory), voice, bili, imagegen));
 
     // hub 主循环
     let hub = chat::hub::Hub::new(Arc::clone(&state), Arc::clone(&modules));

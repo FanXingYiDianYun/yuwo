@@ -101,8 +101,17 @@ impl BuiltinModule {
         let arg = parts.next().unwrap_or("").trim();
         match cmd.as_str() {
             "/help" => Some(CommandAction::Text(
-                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来".into(),
+                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来\n/draw 提示词 画一张图".into(),
             )),
+            "/draw" => {
+                if arg.is_empty() {
+                    Some(CommandAction::Text("用法：/draw 描述你想画的画面".into()))
+                } else if arg.chars().count() > 200 {
+                    Some(CommandAction::Text("描述有点长，精简一点我再画".into()))
+                } else {
+                    Some(CommandAction::GenerateImage(arg.to_string()))
+                }
+            }
             "/voice" => {
                 if arg.is_empty() {
                     Some(CommandAction::Text("用法：/voice 内容".into()))
@@ -576,7 +585,7 @@ mod tests {
         assert_eq!(
             m.handle_command(&ctx("/help"), 0).await,
             Some(CommandAction::Text(
-                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来".into(),
+                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来\n/draw 提示词 画一张图".into(),
             ))
         );
         assert_eq!(m.handle_command(&ctx("/ping"), 0).await, Some(CommandAction::Text("pong".into())));

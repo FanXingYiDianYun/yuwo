@@ -13,4 +13,6 @@ pub enum CommandAction {
     SendMarkdown(String),
     /// 语音合成并发送语音条（/voice；Edge TTS 合成 mp3）
     Speak(String),
+    /// 生图并发送（/draw；OpenAI 兼容 images 端点）
+    GenerateImage(String),
 }

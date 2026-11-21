@@ -47,6 +47,10 @@ pub struct ConfigView {
     pub voice_enabled: bool,
     pub voice_voice: String,
     pub voice_rate: String,
+    pub image_gen_enabled: bool,
+    pub image_gen_base_url: String,
+    pub image_gen_model: String,
+    pub image_gen_size: String,
 }
 
 /// PUT /api/config 请求体（各字段均可选）。
@@ -82,6 +86,14 @@ pub struct ConfigPatch {
     pub voice_voice: Option<String>,
     #[serde(default)]
     pub voice_rate: Option<String>,
+    #[serde(default)]
+    pub image_gen_enabled: Option<bool>,
+    #[serde(default)]
+    pub image_gen_base_url: Option<String>,
+    #[serde(default)]
+    pub image_gen_model: Option<String>,
+    #[serde(default)]
+    pub image_gen_size: Option<String>,
 }
 
 /// 静态目录锚定（F-G4）：
@@ -159,6 +171,7 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/proactive/quota", get(proactive_quota))
         .route("/api/proactive/log", get(proactive_log))
         .route("/api/persons", get(list_persons))
+        .route("/api/image/test", post(image_test))
         .route("/api/person/{id}", axum::routing::delete(delete_person))
         .with_state(state);
 
@@ -249,6 +262,10 @@ fn config_view(cfg: &crate::config::Config) -> ConfigView {
         voice_enabled: cfg.voice_enabled,
         voice_voice: cfg.voice_voice.clone(),
         voice_rate: cfg.voice_rate.clone(),
+        image_gen_enabled: cfg.image_gen_enabled,
+        image_gen_base_url: cfg.image_gen_base_url.clone(),
+        image_gen_model: cfg.image_gen_model.clone(),
+        image_gen_size: cfg.image_gen_size.clone(),
     }
 }
 
@@ -321,9 +338,23 @@ async fn put_config(
         let t = v.trim();
         next.voice_rate = if t.is_empty() { "+0%".into() } else { t.to_string() };
     }
+    if let Some(v) = patch.image_gen_enabled {
+        next.image_gen_enabled = v;
+    }
+    // 生图字符串：base_url/model 空串 = 回退默认（base_url 空即"跟随模型端点"）；size 空串回退 1024x1024
+    if let Some(v) = &patch.image_gen_base_url {
+        next.image_gen_base_url = v.trim().to_string();
+    }
+    if let Some(v) = &patch.image_gen_model {
+        next.image_gen_model = v.trim().to_string();
+    }
+    if let Some(v) = &patch.image_gen_size {
+        let t = v.trim();
+        next.image_gen_size = if t.is_empty() { "1024x1024".into() } else { t.to_string() };
+    }
 
     // 写 repo（secret 写入本地 SQLite，与 .env 同级风险，可接受）
-    let repo_pairs: [(&str, String); 15] = [
+    let repo_pairs: [(&str, String); 19] = [
         ("app_id", next.app_id.clone()),
         ("app_secret", next.app_secret.clone()),
         ("llm_base_url", next.llm_base_url.clone()),
@@ -339,6 +370,10 @@ async fn put_config(
         ("voice_enabled", next.voice_enabled.to_string()),
         ("voice_voice", next.voice_voice.clone()),
         ("voice_rate", next.voice_rate.clone()),
+        ("image_gen_enabled", next.image_gen_enabled.to_string()),
+        ("image_gen_base_url", next.image_gen_base_url.clone()),
+        ("image_gen_model", next.image_gen_model.clone()),
+        ("image_gen_size", next.image_gen_size.clone()),
     ];
     for (k, v) in &repo_pairs {
         if let Err(e) = state.store.set(k, v) {
@@ -503,6 +538,33 @@ async fn delete_person(
     axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": state.store.person_delete(id) }))
+}
+
+/// POST /api/image/test {"prompt"}：用当前配置生成（不发送 QQ）。prompt 1..=100 字。
+async fn image_test(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let prompt = body["prompt"].as_str().unwrap_or("").trim();
+    let n = prompt.chars().count();
+    if n == 0 {
+        return Json(serde_json::json!({ "ok": false, "error": "prompt 不能为空" }));
+    }
+    if n > 100 {
+        return Json(serde_json::json!({ "ok": false, "error": "prompt 最长 100 字" }));
+    }
+    let cfg = state.cfg.read().await.clone();
+    let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
+    let prompt_cleaned = state.policies.read_cleaning().apply(prompt, &secrets);
+    let base_url = if cfg.image_gen_base_url.trim().is_empty() {
+        cfg.llm_base_url.clone()
+    } else {
+        cfg.image_gen_base_url.clone()
+    };
+    match state.imagegen.generate(&base_url, &cfg.llm_api_key, &cfg.image_gen_model, &prompt_cleaned, &cfg.image_gen_size).await {
+        Ok(bytes) => Json(serde_json::json!({ "ok": true, "bytes": bytes.len() })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
 }
 
 async fn llm_test(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
@@ -871,6 +933,10 @@ mod tests {
             voice_enabled: true,
             voice_voice: "zh-CN-XiaoxiaoNeural".into(),
             voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
         sticker_collect_enabled: true,
         };
         let modules = crate::modules::ModuleRegistry::new(
@@ -900,6 +966,7 @@ mod tests {
             std::sync::Arc::new(crate::chat::memory::MemoryService::new(std::sync::Arc::clone(&store))),
             std::sync::Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
             std::sync::Arc::new(crate::bilibili::BiliClient::new()),
+            std::sync::Arc::new(crate::chat::imagegen::ImageGenService::new(std::sync::Arc::new(crate::chat::imagegen::OpenAiImagesGen::new()))),
         ))
     }
 

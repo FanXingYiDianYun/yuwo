@@ -367,7 +367,7 @@ mod tests {
         let s = format_video(&card);
         assert!(s.starts_with("【B站视频】测试视频\nUP：测试UP\n"), "{s}");
         assert!(s.contains("时长 01:01｜播放 12345｜弹幕 678｜评论 90"), "{s}");
-        assert!(!s.contains('\n').then_some(()).map(|_| false).unwrap_or(false) || s.lines().count() == 3, "desc 空不应有第 4 行: {s}");
+        assert_eq!(s.lines().count(), 3, "desc 空不应有第 4 行: {s}");
         // desc 非空 → 追加前 80 字
         let mut long_desc = String::new();
         for i in 0..100 {

@@ -60,6 +60,8 @@ pub struct AppState {
     pub voice: Arc<crate::chat::tts::TtsService>,
     /// B站只读客户端
     pub bili: Arc<crate::bilibili::BiliClient>,
+    /// 生图服务
+    pub imagegen: Arc<crate::chat::imagegen::ImageGenService>,
 }
 
 impl AppState {
@@ -78,6 +80,7 @@ impl AppState {
         memory: Arc<MemoryService>,
         voice: Arc<crate::chat::tts::TtsService>,
         bili: Arc<crate::bilibili::BiliClient>,
+        imagegen: Arc<crate::chat::imagegen::ImageGenService>,
     ) -> Self {
         let access = AccessPolicy {
             owner_openid: if cfg.owner_openid.is_empty() { None } else { Some(cfg.owner_openid.clone()) },
@@ -109,6 +112,7 @@ impl AppState {
             memory,
             voice,
             bili,
+            imagegen,
         }
     }
 

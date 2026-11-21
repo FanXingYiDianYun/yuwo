@@ -1,6 +1,7 @@
 pub mod access;
 pub mod chatlog;
 pub mod hub;
+pub mod imagegen;
 pub mod llm;
 pub mod memory;
 pub mod mood;

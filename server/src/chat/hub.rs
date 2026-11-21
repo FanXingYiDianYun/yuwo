@@ -264,6 +264,7 @@ impl Hub {
             CommandAction::SendSticker => "[sticker]".into(),
             CommandAction::SendMarkdown(_) => "[markdown]".into(),
             CommandAction::Speak(_) => "[voice]".into(),
+            CommandAction::GenerateImage(_) => "[draw]".into(),
         };
         self.execute_action_log(chat, action).await;
         log_line
@@ -322,6 +323,66 @@ impl Hub {
             }
             CommandAction::Speak(arg) => {
                 self.handle_speak(chat, arg).await;
+            }
+            CommandAction::GenerateImage(arg) => {
+                self.handle_draw(chat, arg).await;
+            }
+        }
+    }
+
+    /// /draw：提示词清洗 → 生图 → upload_media(file_type=1) → msg_type=7 发送。
+    /// 未开启/生成失败/上传失败 → 文字提示降级；窗口耗尽仅 warn（同 voice）。
+    /// 安全边界：清洗对象是提示词（出站到第三方绘图端点前防密钥泄漏）；生成图片是二进制，不过文本清洗。
+    async fn handle_draw(&self, chat: &ChatId, arg: &str) {
+        if !self.state.cfg.read().await.image_gen_enabled {
+            let _ = self
+                .send_reply(chat, &["生图功能未开启，可在面板开启".to_string()])
+                .await;
+            return;
+        }
+        let cfg = self.state.cfg.read().await.clone();
+        let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
+        let prompt_cleaned = self.state.policies.read_cleaning().apply(arg, &secrets);
+        // base_url：显式配置优先，空 = 跟随模型端点
+        let base_url = if cfg.image_gen_base_url.trim().is_empty() {
+            cfg.llm_base_url.clone()
+        } else {
+            cfg.image_gen_base_url.clone()
+        };
+        let bytes = match self
+            .state
+            .imagegen
+            .generate(&base_url, &cfg.llm_api_key, &cfg.image_gen_model, &prompt_cleaned, &cfg.image_gen_size)
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("生图失败: {e}");
+                let _ = self
+                    .send_reply(chat, &["画图失败，端点可能不支持生图或暂时不可用，稍后再试".to_string()])
+                    .await;
+                return;
+            }
+        };
+        let file_info = match crate::api::media::upload_media(&self.state.rest, chat, 1, &bytes, "draw.png").await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!("生图上传失败: {e}");
+                let _ = self.send_reply(chat, &["图片发送失败，稍后再试".to_string()]).await;
+                return;
+            }
+        };
+        let Some((msg_id, seq)) = self.state.windows.acquire(chat).await else {
+            tracing::warn!("被动回复窗口耗尽/过期，图片未发");
+            return;
+        };
+        match crate::api::media::send_media(&self.state.rest, chat, &file_info, &msg_id, seq).await {
+            Ok(_) => {
+                self.state.stats.set(|s| s.messages_sent += 1);
+            }
+            Err(e) => {
+                tracing::warn!("图片发送失败: {e}");
+                let _ = self.send_reply(chat, &["图片发送失败，稍后再试".to_string()]).await;
             }
         }
     }
@@ -437,6 +498,7 @@ mod tests {
     use crate::modules::BuiltinModule;
     use axum::{Json, Router};
     use axum::extract::Query;
+    use base64::Engine as _;
     use crate::api::RestClient;
     use crate::chat::chatlog::ChatlogWriter;
     use crate::chat::reply_window::WindowStore;
@@ -464,6 +526,10 @@ mod tests {
             voice_enabled: true,
             voice_voice: "zh-CN-XiaoxiaoNeural".into(),
             voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
         sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(
@@ -488,6 +554,7 @@ mod tests {
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
             Arc::new(crate::bilibili::BiliClient::new()),
+            Arc::new(crate::chat::imagegen::ImageGenService::new(std::sync::Arc::new(crate::chat::imagegen::OpenAiImagesGen::new()))),
         ));
         (state, modules)
     }
@@ -612,6 +679,10 @@ mod tests {
             voice_enabled: true,
             voice_voice: "zh-CN-XiaoxiaoNeural".into(),
             voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -634,6 +705,7 @@ mod tests {
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
             Arc::new(crate::bilibili::BiliClient::new()),
+            Arc::new(crate::chat::imagegen::ImageGenService::new(std::sync::Arc::new(crate::chat::imagegen::OpenAiImagesGen::new()))),
         ));
 
         let (tx, rx) = broadcast::channel(8);
@@ -711,6 +783,10 @@ mod tests {
             voice_enabled: true,
             voice_voice: "zh-CN-XiaoxiaoNeural".into(),
             voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -733,6 +809,7 @@ mod tests {
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
             Arc::new(crate::bilibili::BiliClient::new()),
+            Arc::new(crate::chat::imagegen::ImageGenService::new(std::sync::Arc::new(crate::chat::imagegen::OpenAiImagesGen::new()))),
         ));
         // 预置清洗规则：咕 → 呱（写文件即真相）
         state.policies.write_cleaning(r#"{"leak_guard":true,"replacements":[{"from":"咕","to":"呱","regex":false}]}"#).unwrap();
@@ -815,6 +892,10 @@ mod tests {
             voice_enabled: true,
             voice_voice: "zh-CN-XiaoxiaoNeural".into(),
             voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -835,6 +916,7 @@ mod tests {
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
             Arc::new(crate::bilibili::BiliClient::new()),
+            Arc::new(crate::chat::imagegen::ImageGenService::new(std::sync::Arc::new(crate::chat::imagegen::OpenAiImagesGen::new()))),
         ));
 
         let (tx, rx) = broadcast::channel(8);
@@ -918,6 +1000,10 @@ mod tests {
             voice_enabled: true,
             voice_voice: "zh-CN-XiaoxiaoNeural".into(),
             voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -940,6 +1026,7 @@ mod tests {
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
             Arc::new(crate::bilibili::BiliClient::new()),
+            Arc::new(crate::chat::imagegen::ImageGenService::new(std::sync::Arc::new(crate::chat::imagegen::OpenAiImagesGen::new()))),
         ));
 
         let (tx, rx) = broadcast::channel(8);
@@ -1162,6 +1249,10 @@ mod tests {
             voice_enabled: true,
             voice_voice: "zh-CN-XiaoxiaoNeural".into(),
             voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
             sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
@@ -1181,6 +1272,7 @@ mod tests {
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
             Arc::new(crate::bilibili::BiliClient::new()),
+            Arc::new(crate::chat::imagegen::ImageGenService::new(std::sync::Arc::new(crate::chat::imagegen::OpenAiImagesGen::new()))),
         ));
         // 预置表情：真实 PNG 字节写入 stickers/ + 入库
         const TINY_PNG: &[u8] = &[
@@ -1338,6 +1430,10 @@ mod tests {
             voice_enabled: true,
             voice_voice: "zh-CN-XiaoxiaoNeural".into(),
             voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1362,6 +1458,7 @@ mod tests {
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             voice_svc,
             Arc::new(crate::bilibili::BiliClient::new()),
+            Arc::new(crate::chat::imagegen::ImageGenService::new(std::sync::Arc::new(crate::chat::imagegen::OpenAiImagesGen::new()))),
         ));
         (state, modules)
     }
@@ -1974,7 +2071,6 @@ mod tests {
         let headers = seen_headers.lock().unwrap();
         assert_eq!(headers.len(), 1, "view 应被调用 1 次");
         assert!(headers[0].contains("cookie=None"), "不得携带 Cookie: {}", headers[0]);
-        assert!(headers[0].contains("cookie=None"), "不得携带 Cookie: {}", headers[0]);
         assert!(headers[0].contains("bvid=BV1GJ411x7h7"));
         let sends = sent.lock().unwrap();
         assert_eq!(sends.len(), 1, "应回复 1 条卡片");
@@ -2233,6 +2329,316 @@ mod tests {
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
         let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
         assert!(log.contains("[bilibili]") && log.contains("\"trial\":true"), "chatlog 应有 trial [bilibili] 行: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// /draw e2e 公共装配：注册 PrefixCommand；imagegen 指向 mock base；
+    /// images mock 可编程返回（b64/url）。返回 (state, modules, images_seen, sent, llm_seen)。
+    #[allow(clippy::too_many_arguments)]
+    async fn make_draw_state(
+        dir: std::path::PathBuf,
+        llm_base: String,
+        send_base: String,
+        images_mode: &str,
+        sent: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        llm_seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) -> (
+        Arc<AppState>,
+        Arc<ModuleRegistry>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,  // images_seen
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,  // sent
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,  // llm_seen
+    ) {
+        use axum::routing::post;
+        let images_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let images_seen2 = Arc::clone(&images_seen);
+        let mode = images_mode.to_string();
+        let images_app = Router::new().route(
+            "/v1/images/generations",
+            post(move |headers: axum::http::HeaderMap, Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&images_seen2);
+                let mode = mode.clone();
+                async move {
+                    seen.lock().unwrap().push(serde_json::json!({
+                        "auth": headers.get("authorization").map(|v| v.to_str().unwrap_or("")).unwrap_or(""),
+                        "body": body,
+                    }));
+                    match mode.as_str() {
+                        "b64" => Json(serde_json::json!({
+                            "data": [ { "b64_json": base64::engine::general_purpose::STANDARD.encode(b"fake-draw-png") } ]
+                        })),
+                        "url" => Json(serde_json::json!({ "data": [ { "url": "http://localhost:1/draw.png" } ] })),
+                        _ => Json(serde_json::json!({ "error": { "message": "no image support" } })),
+                    }
+                }
+            }),
+        );
+        let images_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let images_addr = images_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(images_listener, images_app).await.unwrap() });
+        // url 下载目标（url 模式用；实际不会到达——url 指向不可达地址时 generate 走下载失败路径）
+        let (state, modules) = test_state_full(dir, llm_base, send_base, false, None).await;
+        modules.register_builtin(BuiltinModule::PrefixCommand).await;
+        // 覆盖 imagegen 与 base_url：cfg.image_gen_base_url 指向 mock；imagegen 客户端无 base 概念（URL 由 cfg 决定）——
+        // generate 的 base_url 参数来自 cfg，因此只需设置 cfg 即可；imagegen 服务保持真实 OpenAiImagesGen。
+        state.cfg.write().await.image_gen_base_url = format!("http://{images_addr}");
+        // llm/send mock 由 spawn_llm_and_send_mocks 在调用方创建后经 cfg 不可变——这里直接把外部传入的
+        // llm_base/send_base 已含 mock；返回空的占位（调用方自行持有 sent/llm_seen）。
+        (state, modules, images_seen, sent, llm_seen)
+    }
+
+    #[tokio::test]
+    async fn hub_draw_e2e_b64() {
+        // /draw → prompt 清洗（secret → [已脱敏]）→ images b64 → msg_type=7/file_info 透传 → stats+1、chatlog [draw]、LLM 0 请求
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-draw-b64-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let (state, modules, images_seen, sent, _llm_seen) =
+            make_draw_state(dir.clone(), llm_base, send_base, "b64", sent.clone(), llm_seen.clone()).await;
+        // app_secret 已是测试值；发送的 prompt 含 secret 字面量 → 出站应脱敏
+        let secret = state.cfg.read().await.app_secret.clone();
+        use base64::Engine as _;
+        use axum::routing::post;
+        // 富媒体 files mock（upload_media 走 send_base 的 /v2/users/{openid}/files）
+        // spawn_llm_and_send_mocks 的 send mock 只有 messages 路由 → 需补 files 路由：
+        // 直接用 test_state_full 的 send_base 不可加路由，改为独立 files mock 并把 rest 指过去——
+        // 简化：upload_media 走 state.rest（send_base mock）→ 404 → 降级"图片发送失败"。
+        // 为验证成功路径，这里单独起 files+messages 合并 mock 再重建 state。
+        let files_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let files_seen2 = Arc::clone(&files_seen);
+        let sent2 = Arc::clone(&sent);
+        let files_app = Router::new()
+            .route(
+                "/v2/users/{openid}/files",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let seen = Arc::clone(&files_seen2);
+                    async move {
+                        seen.lock().unwrap().push(body);
+                        Json(serde_json::json!({ "file_info": "DFI1" }))
+                    }
+                }),
+            )
+            .route(
+                "/v2/users/{openid}/messages",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let sent = Arc::clone(&sent2);
+                    async move {
+                        sent.lock().unwrap().push(body);
+                        Json(serde_json::json!({ "id": "x" }))
+                    }
+                }),
+            );
+        let files_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let files_addr = files_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(files_listener, files_app).await.unwrap() });
+        // 重建 state：rest 指向 files mock
+        let store = Arc::new(crate::store::ConfigRepo::open(dir.join("store2").to_str().unwrap()).unwrap());
+        let cfg = state.cfg.read().await.clone();
+        let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
+        tokens.preset_token_for_test("t").await;
+        let state2 = Arc::new(AppState::new(
+            cfg,
+            state.stats.clone(),
+            Arc::clone(&state.sessions),
+            Arc::clone(&state.windows),
+            Arc::clone(&state.chatlog),
+            Arc::new(RestClient::with_base(&format!("http://{files_addr}"), tokens)),
+            Arc::clone(&store),
+            Arc::clone(&state.policies),
+            Arc::clone(&modules),
+            Arc::clone(&state.stickers),
+            Arc::clone(&state.memory),
+            Arc::clone(&state.voice),
+            Arc::clone(&state.bili),
+            Arc::clone(&state.imagegen),
+        ));
+        let state = state2;
+
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", &format!("/draw 画一只猫 {secret}")));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+
+        // images 请求断言：prompt 含 [已脱敏] 不含明文 secret；model 省略；size/response_format 正确
+        let imgs = images_seen.lock().unwrap();
+        assert_eq!(imgs.len(), 1, "images 应被调用 1 次");
+        let prompt = imgs[0]["body"]["prompt"].as_str().unwrap();
+        assert!(prompt.contains("[已脱敏]"), "出站 prompt 应脱敏: {prompt}");
+        assert!(!prompt.contains(&secret), "出站 prompt 不得含明文 secret: {prompt}");
+        assert!(imgs[0]["body"].get("model").is_none(), "model 空串应省略");
+        assert_eq!(imgs[0]["body"]["size"], "1024x1024");
+        assert_eq!(imgs[0]["body"]["response_format"], "b64_json");
+        // files 上传断言：file_type=1、base64 可解码为 fake-draw-png
+        let files = files_seen.lock().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["file_type"], 1);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(files[0]["file_data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded, b"fake-draw-png");
+        // messages 断言：msg_type=7、file_info 透传、msg_seq=1
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["msg_type"], 7);
+        assert_eq!(sends[0]["media"]["file_info"], "DFI1");
+        assert_eq!(sends[0]["msg_seq"], 1);
+        assert_eq!(state.stats.get().messages_sent, 1);
+        // LLM 0 请求
+        assert_eq!(llm_seen.lock().unwrap().len(), 0);
+        // chatlog 含 [draw]
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(log.contains("[draw]"), "chatlog 应含 [draw] 行: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_draw_url_fallback() {
+        // images 返回 url → 下载（本测试 url 指向不可达 → 失败降级；成功下载路径由 imagegen 单测覆盖）
+        // 这里验证：url 形态时若下载失败 → "画图失败" 降级文案（不 panic、不发送图片）
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-draw-url-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let (state, modules, _images_seen, _sent, _llm_seen) =
+            make_draw_state(dir.clone(), llm_base, send_base, "url", sent.clone(), llm_seen.clone()).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "/draw 一只猫"));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        // url 指向 http://localhost:1（不可达）→ 下载失败 → 降级"画图失败"
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["content"], "画图失败，端点可能不支持生图或暂时不可用，稍后再试");
+        assert_eq!(llm_seen.lock().unwrap().len(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_draw_disabled_hint() {
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-draw-off-{}", std::process::id()));
+        let (llm_base, send_base, _llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let (state, modules, images_seen, _sent, _llm_seen) =
+            make_draw_state(dir.clone(), llm_base, send_base, "b64", sent.clone(), _llm_seen).await;
+        state.cfg.write().await.image_gen_enabled = false;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "/draw 测试"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        assert_eq!(images_seen.lock().unwrap().len(), 0, "未开启不应请求生图");
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["content"], "生图功能未开启，可在面板开启");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_draw_no_arg_and_too_long() {
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-draw-args-{}", std::process::id()));
+        let (llm_base, send_base, _llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let (state, modules, images_seen, _sent, _llm_seen) =
+            make_draw_state(dir.clone(), llm_base, send_base, "b64", sent.clone(), _llm_seen).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "/draw"));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let long = "画".repeat(201);
+        let _ = tx.send(c2c_event("m2", &format!("/draw {long}")));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        assert_eq!(images_seen.lock().unwrap().len(), 0, "空参/超长不应请求生图");
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[0]["content"], "用法：/draw 描述你想画的画面");
+        assert_eq!(sends[1]["content"], "描述有点长，精简一点我再画");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_draw_gen_fail_fallback() {
+        // images 端点返回错误（无 data）→ "画图失败" 降级
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-draw-fail-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let (state, modules, _images_seen, _sent, _llm_seen) =
+            make_draw_state(dir.clone(), llm_base, send_base, "fail", sent.clone(), llm_seen.clone()).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "/draw 测试"));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["content"], "画图失败，端点可能不支持生图或暂时不可用，稍后再试");
+        assert_eq!(llm_seen.lock().unwrap().len(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_draw_trial_blocked() {
+        // trial → 0 请求 0 发送 + chatlog trial 行 [draw]
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-draw-trial-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let (state, modules, images_seen, _sent, _llm_seen) =
+            make_draw_state(dir.clone(), llm_base, send_base, "b64", sent.clone(), llm_seen.clone()).await;
+        state.trial.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "/draw 测试"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        assert_eq!(images_seen.lock().unwrap().len(), 0, "试运行不应请求生图");
+        assert_eq!(sent.lock().unwrap().len(), 0, "试运行不应发送");
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(log.contains("[draw]") && log.contains("\"trial\":true"), "chatlog 应有 trial [draw] 行: {log}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

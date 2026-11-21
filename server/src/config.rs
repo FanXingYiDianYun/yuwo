@@ -40,6 +40,14 @@ pub struct Config {
     pub voice_voice: String,
     /// Edge TTS 语速（默认 "+0%"；如 "+20%" 加快、"-30%" 减慢）
     pub voice_rate: String,
+    /// /draw 开关（默认 true）
+    pub image_gen_enabled: bool,
+    /// 生图端点基址（空 = 运行时跟随 llm_base_url）
+    pub image_gen_base_url: String,
+    /// 生图模型名（空 = 请求省略 model）
+    pub image_gen_model: String,
+    /// 生图尺寸（默认 1024x1024）
+    pub image_gen_size: String,
 }
 
 impl Config {
@@ -66,6 +74,10 @@ impl Config {
             voice_enabled: true,
             voice_voice: "zh-CN-XiaoxiaoNeural".into(),
             voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
         }
     }
 
@@ -134,6 +146,29 @@ impl Config {
             let env_v = std::env::var("YUWO_VOICE_RATE").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
             repo_v.or(env_v).unwrap_or_else(|| "+0%".into())
         };
+        let image_gen_enabled = match repo.get("image_gen_enabled").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("YUWO_IMAGE_GEN_ENABLED")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(true),
+        };
+        let image_gen_base_url = repo
+            .get("image_gen_base_url")
+            .or_else(|| std::env::var("YUWO_IMAGE_GEN_BASE_URL").ok())
+            .unwrap_or_default();
+        let image_gen_model = repo
+            .get("image_gen_model")
+            .or_else(|| std::env::var("YUWO_IMAGE_GEN_MODEL").ok())
+            .unwrap_or_default();
+        let image_gen_size = {
+            let v = repo
+                .get("image_gen_size")
+                .or_else(|| std::env::var("YUWO_IMAGE_GEN_SIZE").ok())
+                .unwrap_or_default();
+            if v.trim().is_empty() { "1024x1024".into() } else { v }
+        };
         Config {
             app_id: pick("app_id", &env.app_id, ""),
             app_secret: pick("app_secret", &env.app_secret, ""),
@@ -152,6 +187,10 @@ impl Config {
             voice_enabled,
             voice_voice,
             voice_rate,
+            image_gen_enabled,
+            image_gen_base_url,
+            image_gen_model,
+            image_gen_size,
         }
     }
 
@@ -185,6 +224,10 @@ impl fmt::Debug for Config {
             .field("voice_enabled", &self.voice_enabled)
             .field("voice_voice", &self.voice_voice)
             .field("voice_rate", &self.voice_rate)
+            .field("image_gen_enabled", &self.image_gen_enabled)
+            .field("image_gen_base_url", &self.image_gen_base_url)
+            .field("image_gen_model", &self.image_gen_model)
+            .field("image_gen_size", &self.image_gen_size)
             .finish()
     }
 }
@@ -193,7 +236,7 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {} }}",
+            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {} }}",
             self.app_id,
             self.app_secret.len(),
             self.listen_addr,
@@ -210,7 +253,11 @@ impl fmt::Display for Config {
             self.memory_extract_enabled,
             self.voice_enabled,
             self.voice_voice,
-            self.voice_rate
+            self.voice_rate,
+            self.image_gen_enabled,
+            self.image_gen_base_url,
+            self.image_gen_model,
+            self.image_gen_size
         )
     }
 }
@@ -239,6 +286,10 @@ mod tests {
             voice_enabled: true,
             voice_voice: "zh-CN-XiaoxiaoNeural".into(),
             voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
         };
         let s = format!("{cfg:?}");
         assert!(!s.contains("super-secret-value"), "debug 不应含明文 secret: {s}");
@@ -269,6 +320,10 @@ mod tests {
             voice_enabled: true,
             voice_voice: "zh-CN-XiaoxiaoNeural".into(),
             voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
         };
         assert!(!mk("", "k").has_credentials());
         assert!(mk("s", "k").has_credentials());
@@ -300,6 +355,10 @@ mod tests {
             voice_enabled: true,
             voice_voice: "zh-CN-XiaoxiaoNeural".into(),
             voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
         };
         // repo 为空：全部回退 env
         let c = Config::effective(&repo, &env);
