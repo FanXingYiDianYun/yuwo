@@ -128,6 +128,7 @@ impl BiliClient {
         }
         let real_room = v["data"]["room_id"].as_i64().unwrap_or(0);
         let status = v["data"]["live_status"].as_i64().unwrap_or(0);
+        let init_uid = v["data"]["uid"].as_i64().unwrap_or(0);
         if real_room == 0 {
             return Err(BiliError::NotFound);
         }
@@ -137,8 +138,20 @@ impl BiliClient {
         );
         let resp = self.http.get(&info_url).send().await.map_err(|e| BiliError::Network(e.to_string()))?;
         let v: serde_json::Value = resp.json().await.map_err(|e| BiliError::Network(e.to_string()))?;
-        let title = v["data"]["roominfo"]["title"].as_str().unwrap_or("").to_string();
-        let uname = v["data"]["anchorinfo"]["base_info"]["uname"].as_str().unwrap_or("").to_string();
+        // getInfoByRoom 可能整体风控（-352，无 Cookie 场景实测）：标题/主播名全部容错；
+        // 主播名从 room_init 的 uid + live_user/v1/Master/info 兜底。
+        let mut title = v["data"]["roominfo"]["title"].as_str().unwrap_or("").to_string();
+        let mut uname = v["data"]["anchorinfo"]["base_info"]["uname"].as_str().unwrap_or("").to_string();
+        if uname.is_empty() && init_uid != 0 {
+            let master_url = format!("{}/live_user/v1/Master/info?uid={init_uid}", self.api_base);
+            if let Ok(resp) = self.http.get(&master_url).send().await
+                && let Ok(mv) = resp.json::<serde_json::Value>().await {
+                    uname = mv["data"]["info"]["uname"].as_str().unwrap_or("").to_string();
+                }
+        }
+        if title.is_empty() {
+            title = format!("房间 {real_room}");
+        }
         Ok(LiveCard { status, title, uname })
     }
 }
