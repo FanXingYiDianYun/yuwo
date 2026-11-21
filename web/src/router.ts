@@ -13,6 +13,7 @@ import MemoryView from './views/MemoryView.vue'
 import MoodView from './views/MoodView.vue'
 import VoiceView from './views/VoiceView.vue'
 import ProactiveView from './views/ProactiveView.vue'
+import BilibiliView from './views/BilibiliView.vue'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -29,7 +30,7 @@ export const router = createRouter({
     { path: '/expression/stickers', component: StickersView },
     { path: '/expression/image', component: PlaceholderView },
     // 平台
-    { path: '/platform/bilibili', component: PlaceholderView },
+    { path: '/platform/bilibili', component: BilibiliView },
     // 系统
     { path: '/system/connection', component: ConnectionView },
     { path: '/system/model', component: ModelView },

@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Bilibili link preview（B站链接自动解析：视频信息与直播状态卡片、内置模块可开关）
+
 ## [0.2.0-beta.1] - 2026-11-21
 
 ### Added
