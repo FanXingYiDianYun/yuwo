@@ -28,22 +28,24 @@ pub struct BiliClient {
     http: reqwest::Client,
     /// API 基址（测试可指向本地 mock；生产 https://api.bilibili.com）
     api_base: String,
+    /// 直播 API 基址（生产 https://api.live.bilibili.com，与视频 API 不同域）
+    live_base: String,
     /// b23 短链基址（测试可指向本地 mock；生产 https://b23.tv）
     b23_base: String,
 }
 
 impl BiliClient {
     pub fn new() -> Self {
-        Self::with_parts("https://api.bilibili.com", "https://b23.tv")
+        Self::with_parts("https://api.bilibili.com", "https://api.live.bilibili.com", "https://b23.tv")
     }
 
-    /// 测试专用：自定义 api/b23 基址（指向本地 mock）。
+    /// 测试专用：自定义 api/b23 基址（指向本地 mock；live 同 api）。
     #[allow(dead_code)]
     pub fn with_base(api_base: &str) -> Self {
-        Self::with_parts(api_base, api_base)
+        Self::with_parts(api_base, api_base, api_base)
     }
 
-    pub fn with_parts(api_base: &str, b23_base: &str) -> Self {
+    pub fn with_parts(api_base: &str, live_base: &str, b23_base: &str) -> Self {
         // 实测（2026-11-21，本机出口）：view 端点对 Chrome 样 UA + 无 Cookie 返回 412 风控页，
         // 对空/非浏览器 UA 放行 200——与常见文档"需浏览器样 UA"相反。此处不设 UA（reqwest 默认），
         // 仅保留 Referer；严禁 Cookie/伪装登录。
@@ -57,7 +59,7 @@ impl BiliClient {
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("bili client");
-        Self { http, api_base: api_base.trim_end_matches('/').into(), b23_base: b23_base.trim_end_matches('/').into() }
+        Self { http, api_base: api_base.trim_end_matches('/').into(), live_base: live_base.trim_end_matches('/').into(), b23_base: b23_base.trim_end_matches('/').into() }
     }
 
     /// b23.tv 短链解析：跟随 302 重定向，返回最终 URL 字符串。
@@ -112,7 +114,7 @@ impl BiliClient {
 
     /// 直播状态（room_init 解析真实 room_id 与 live_status；getInfoByRoom 取标题/主播名）。
     pub async fn fetch_live(&self, room_id: &str) -> Result<LiveCard, BiliError> {
-        let init_url = format!("{}/room/v1/Room/room_init?id={room_id}", self.api_base);
+        let init_url = format!("{}/room/v1/Room/room_init?id={room_id}", self.live_base);
         let resp = self
             .http
             .get(&init_url)
@@ -133,7 +135,7 @@ impl BiliClient {
         }
         let info_url = format!(
             "{}/xlive/web-room/v1/index/getInfoByRoom?room_id={real_room}",
-            self.api_base
+            self.live_base
         );
         let resp = self.http.get(&info_url).send().await.map_err(|e| BiliError::Network(e.to_string()))?;
         let v: serde_json::Value = resp.json().await.map_err(|e| BiliError::Network(e.to_string()))?;
@@ -142,7 +144,7 @@ impl BiliClient {
         let mut title = v["data"]["roominfo"]["title"].as_str().unwrap_or("").to_string();
         let mut uname = v["data"]["anchorinfo"]["base_info"]["uname"].as_str().unwrap_or("").to_string();
         if uname.is_empty() && init_uid != 0 {
-            let master_url = format!("{}/live_user/v1/Master/info?uid={init_uid}", self.api_base);
+            let master_url = format!("{}/live_user/v1/Master/info?uid={init_uid}", self.live_base);
             if let Ok(resp) = self.http.get(&master_url).send().await
                 && let Ok(mv) = resp.json::<serde_json::Value>().await {
                     uname = mv["data"]["info"]["uname"].as_str().unwrap_or("").to_string();

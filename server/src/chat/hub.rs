@@ -2074,6 +2074,7 @@ mod tests {
         // 为验证成功链路，改用双基址构造函数 with_parts（pub(crate) 测试可见）。
         let bili = Arc::new(crate::bilibili::BiliClient::with_parts(
             &format!("http://{view_addr}"),
+            &format!("http://{view_addr}"),
             &format!("http://{b23_addr}"),
         ));
         let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
