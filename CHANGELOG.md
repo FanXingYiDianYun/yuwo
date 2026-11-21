@@ -1,13 +1,18 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0-beta.1] - 2026-11-21
 
 ### Added
 
+- Person memory（人物记忆：按用户跨会话记忆、随提取自动记录、面板管理、注入当前用户后续对话）
 - Long-term memory（长期记忆：每轮对话自动提取（最多 2 条，入库前过泄漏防护）、按会话存储、容量 3000 淘汰、/remember 手动添加、面板搜索/删除）
 - Mood system（心情系统：全局单一状态，随对话更新并按半衰期向基线回归；注入 system 提示词）
 - Voice messaging（语音：/voice 命令 Edge TTS 合成语音条、语音消息按官方转写进入对话）
 - Proactive messaging（主动消息：面板"主动说一句"、月度配额管理器（每会话 4 条/自然月）、发送记录审计）
+
+### Changed
+
+- Safety policy mapping updated（安全映射表更新：R11/R15 结构性等价落地说明）
 
 ## [0.1.0-alpha.1] - 2026-11-20
 
