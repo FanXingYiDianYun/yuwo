@@ -56,6 +56,7 @@ pub struct ModuleManifest {
 pub enum BuiltinModule {
     PrefixCommand,
     StickerMeme,
+    BilibiliLink,
 }
 
 impl BuiltinModule {
@@ -74,6 +75,14 @@ impl BuiltinModule {
                 name: "表情包".into(),
                 version: "0.1.0".into(),
                 description: "/meme 随机发一张表情库图片，/meme list 查看数量".into(),
+                kind: ModuleKind::Builtin,
+                enabled_by_default: true,
+            },
+            BuiltinModule::BilibiliLink => ModuleManifest {
+                id: "builtin.bilibili".into(),
+                name: "B站链接解析".into(),
+                version: "0.1.0".into(),
+                description: "识别消息中的 B站视频/直播链接，自动回复信息卡片（仅公开只读访问）".into(),
                 kind: ModuleKind::Builtin,
                 enabled_by_default: true,
             },
@@ -138,6 +147,49 @@ impl BuiltinModule {
     /// 上下文注入：本轮内置模块返回 None（扩展点预留）。
     pub async fn pre_llm(&self, _ctx: &MsgCtx) -> Option<String> {
         None
+    }
+
+    /// 链接自动解析（仅 BilibiliLink 实现）：消息含 B站链接 → 生成信息卡文本动作。
+    /// 无链接/模块未实现 → None。风控/不存在 → 对应降级文案（单次失败即止，不重试）。
+    pub async fn handle_auto(&self, client: &crate::bilibili::BiliClient, ctx: &MsgCtx) -> Option<CommandAction> {
+        match self {
+            BuiltinModule::BilibiliLink => {
+                let text = &ctx.text;
+                // b23 短链：先 resolve 再二次 parse
+                if let Some(code) = crate::bilibili::extract_b23(text) {
+                    match client.resolve_b23(&code).await {
+                        Ok(final_url) => {
+                            if let Some(target) = crate::bilibili::parse_targets(&final_url) {
+                                return Some(self.auto_action(client, target).await);
+                            }
+                        }
+                        Err(_) => {
+                            return Some(CommandAction::Text("B站查询失败，稍后再试".into()));
+                        }
+                    }
+                }
+                let target = crate::bilibili::parse_targets(text)?;
+                Some(self.auto_action(client, target).await)
+            }
+            _ => None,
+        }
+    }
+
+    async fn auto_action(&self, client: &crate::bilibili::BiliClient, target: crate::bilibili::BiliTarget) -> CommandAction {
+        match target {
+            crate::bilibili::BiliTarget::Video { id, is_aid } => match client.fetch_video(&id, is_aid).await {
+                Ok(card) => CommandAction::Text(crate::bilibili::format_video(&card)),
+                Err(crate::bilibili::BiliError::NotFound) => CommandAction::Text("视频不存在或已删除".into()),
+                Err(crate::bilibili::BiliError::RiskControl) => CommandAction::Text("B站接口暂时不可用，稍后再试".into()),
+                Err(crate::bilibili::BiliError::Network(_)) => CommandAction::Text("B站查询失败，稍后再试".into()),
+            },
+            crate::bilibili::BiliTarget::Live { room_id } => match client.fetch_live(&room_id).await {
+                Ok(card) => CommandAction::Text(crate::bilibili::format_live(&card)),
+                Err(crate::bilibili::BiliError::NotFound) => CommandAction::Text("直播间不存在".into()),
+                Err(crate::bilibili::BiliError::RiskControl) => CommandAction::Text("B站接口暂时不可用，稍后再试".into()),
+                Err(crate::bilibili::BiliError::Network(_)) => CommandAction::Text("B站查询失败，稍后再试".into()),
+            },
+        }
     }
 }
 
@@ -336,6 +388,25 @@ impl ModuleRegistry {
         self.store.sticker_count()
     }
 
+    /// 链接自动解析：遍历 enabled 内置模块的 handle_auto（插件不参与——插件协议零改动，
+    /// 自动回复触发面为内置专属，结构性等价的延续）。第一个命中生效。
+    pub async fn handle_auto(&self, client: &crate::bilibili::BiliClient, ctx: &MsgCtx) -> Option<CommandAction> {
+        let entries: Vec<(ModuleManifest, ModuleKind)> = {
+            let manifests = self.manifests.read().await;
+            manifests.values().map(|m| (m.clone(), m.kind)).collect()
+        };
+        for (manifest, kind) in entries {
+            if kind != ModuleKind::Builtin || !self.is_enabled(&manifest.id).await {
+                continue;
+            }
+            if let Ok(builtin) = BuiltinModule::try_from_id(&manifest.id)
+                && let Some(action) = builtin.handle_auto(client, ctx).await {
+                    return Some(action);
+                }
+        }
+        None
+    }
+
     /// 旁路通知：内置 pre 钩子预留 + 插件 on_message（错误仅 warn，绝不 fail 消息流）。
     pub async fn notify_message(&self, ctx: &MsgCtx) {
         let entries: Vec<(ModuleManifest, ModuleKind)> = {
@@ -482,6 +553,7 @@ impl BuiltinModule {
         match id {
             "builtin.prefix_command" => Ok(BuiltinModule::PrefixCommand),
             "builtin.sticker_meme" => Ok(BuiltinModule::StickerMeme),
+            "builtin.bilibili" => Ok(BuiltinModule::BilibiliLink),
             other => Err(format!("未知内置模块 {other}")),
         }
     }

@@ -899,6 +899,7 @@ mod tests {
             std::sync::Arc::new(crate::stickers::Collector::new(std::sync::Arc::clone(&store), dir.to_str().unwrap())),
             std::sync::Arc::new(crate::chat::memory::MemoryService::new(std::sync::Arc::clone(&store))),
             std::sync::Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
+            std::sync::Arc::new(crate::bilibili::BiliClient::new()),
         ))
     }
 

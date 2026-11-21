@@ -1,4 +1,5 @@
 mod api;
+mod bilibili;
 mod chat;
 mod config;
 mod gateway;
@@ -86,9 +87,11 @@ async fn async_main(env_cfg: config::Config) {
     // 模块注册表（内置 + 插件扫描）
     let modules = modules::ModuleRegistry::new(Arc::clone(&store), PathBuf::from(&cfg.data_dir).join("modules"));
     modules.register_builtin(modules::BuiltinModule::PrefixCommand).await;
+    modules.register_builtin(modules::BuiltinModule::BilibiliLink).await;
     modules.scan_plugins().await;
 
-    let state = Arc::new(state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules), Arc::clone(&stickers), Arc::clone(&memory), voice));
+    let bili = Arc::new(bilibili::BiliClient::new());
+    let state = Arc::new(state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules), Arc::clone(&stickers), Arc::clone(&memory), voice, bili));
 
     // hub 主循环
     let hub = chat::hub::Hub::new(Arc::clone(&state), Arc::clone(&modules));

@@ -10,7 +10,7 @@ use crate::chat::reply::parse_reply;
 use crate::chat::memory::{build_system, mood_line};
 use crate::chat::session::{ChatId, ChatMessage, Role};
 use crate::gateway::events::DispatchEvent;
-use crate::modules::ModuleRegistry;
+use crate::modules::{CommandAction, ModuleRegistry};
 use crate::state::{AccessLogEntry, AppState};
 
 /// 全局 LLM 并发上限。
@@ -153,67 +153,17 @@ impl Hub {
         // F-G2 留痕：命令是元操作，回复记 chatlog（assistant 行）但【不入会话历史】（避免污染 LLM 上下文）。
         // 试运行：不真实发送，chatlog 照记（trial=true）。
         if let Some(action) = self.modules.handle_command(&ctx).await {
+            let log_line = self.execute_action(&chat, &action).await;
             let trial = self.state.trial_enabled();
-            let log_line: String = match &action {
-                crate::modules::CommandAction::Text(t) => t.clone(),
-                crate::modules::CommandAction::Remember(_) => "[remember]".into(),
-                crate::modules::CommandAction::SendSticker => "[sticker]".into(),
-                crate::modules::CommandAction::SendMarkdown(_) => "[markdown]".into(),
-                crate::modules::CommandAction::Speak(_) => "[voice]".into(),
-            };
-            if trial {
-                tracing::info!("[试运行] 拦截命令回复 1 条");
-            } else {
-                match &action {
-                    crate::modules::CommandAction::Text(t) => {
-                        let _ = self.send_reply(&chat, std::slice::from_ref(t)).await;
-                    }
-                    crate::modules::CommandAction::Remember(content) => {
-                        // /remember：先过清洗（防密钥落库），写入当前会话作用域
-                        let cfg_view = self.state.cfg.read().await.clone();
-                        let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
-                        let cleaned = self.state.policies.read_cleaning().apply(content, &secrets);
-                        let ok = self
-                            .state
-                            .memory
-                            .insert_scoped(&cleaned, &chat.to_string(), crate::store::MEMORY_CAP);
-                        let reply = if ok { "已记住" } else { "这条我已经记过了" };
-                        let _ = self.send_reply(&chat, &[reply.to_string()]).await;
-                    }
-                    crate::modules::CommandAction::SendSticker => {
-                        // 随机取一张 → 上传 → 发送；任一步失败降级为文字提示
-                        let sent = self.send_random_sticker(&chat).await;
-                        if !sent {
-                            let _ = self.send_reply(&chat, &["表情发送失败，稍后再试".to_string()]).await;
-                        }
-                    }
-                    crate::modules::CommandAction::SendMarkdown(md) => {
-                        match self.state.windows.acquire(&chat).await {
-                            Some((window_msg_id, seq)) => {
-                                let r = crate::api::message::send_markdown(
-                                    &self.state.rest,
-                                    &chat,
-                                    md,
-                                    Some(&window_msg_id),
-                                    Some(seq),
-                                )
-                                .await;
-                                if let Err(e) = r {
-                                    tracing::warn!("markdown 发送失败，降级纯文本: {e}");
-                                    let _ = self.send_reply(&chat, std::slice::from_ref(md)).await;
-                                }
-                            }
-                            None => {
-                                tracing::warn!("被动回复窗口耗尽/过期，markdown 未发");
-                            }
-                        }
-                    }
-                    crate::modules::CommandAction::Speak(arg) => {
-                        self.handle_speak(&chat, arg).await;
-                    }
-                }
-            }
             self.state.chatlog.record_trial(&chat.to_string(), "yuwo", "assistant", &log_line, trial).await;
+            return;
+        }
+
+        // 6.6) 链接自动解析（内置模块专属；触发面白名单见 docs/policies.md）
+        if let Some(action) = self.modules.handle_auto(&self.state.bili, &ctx).await {
+            self.execute_action_log(&chat, &action).await;
+            let trial = self.state.trial_enabled();
+            self.state.chatlog.record_trial(&chat.to_string(), "yuwo", "assistant", "[bilibili]", trial).await;
             return;
         }
         let llm = match &*self.state.llm.read().await {
@@ -303,6 +253,77 @@ impl Hub {
                         .await;
                 });
             }
+    }
+
+    /// 执行命令动作（trial 判定/发送/降级/留痕），返回 chatlog 用的 log_line。
+    /// 行为与原命令短路分支逐位一致（M 轮从内联提取为共用方法，供命令与 auto 解析共用）。
+    async fn execute_action(&self, chat: &ChatId, action: &CommandAction) -> String {
+        let log_line = match action {
+            CommandAction::Text(t) => t.clone(),
+            CommandAction::Remember(_) => "[remember]".into(),
+            CommandAction::SendSticker => "[sticker]".into(),
+            CommandAction::SendMarkdown(_) => "[markdown]".into(),
+            CommandAction::Speak(_) => "[voice]".into(),
+        };
+        self.execute_action_log(chat, action).await;
+        log_line
+    }
+
+    /// execute_action 的执行体（trial 判定/发送/降级）。
+    async fn execute_action_log(&self, chat: &ChatId, action: &CommandAction) {
+        let trial = self.state.trial_enabled();
+        if trial {
+            tracing::info!("[试运行] 拦截命令回复 1 条");
+            return;
+        }
+        match action {
+            CommandAction::Text(t) => {
+                let _ = self.send_reply(chat, std::slice::from_ref(t)).await;
+            }
+            CommandAction::Remember(content) => {
+                // /remember：先过清洗（防密钥落库），写入当前会话作用域
+                let cfg_view = self.state.cfg.read().await.clone();
+                let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
+                let cleaned = self.state.policies.read_cleaning().apply(content, &secrets);
+                let ok = self
+                    .state
+                    .memory
+                    .insert_scoped(&cleaned, &chat.to_string(), crate::store::MEMORY_CAP);
+                let reply = if ok { "已记住" } else { "这条我已经记过了" };
+                let _ = self.send_reply(chat, &[reply.to_string()]).await;
+            }
+            CommandAction::SendSticker => {
+                // 随机取一张 → 上传 → 发送；任一步失败降级为文字提示
+                let sent = self.send_random_sticker(chat).await;
+                if !sent {
+                    let _ = self.send_reply(chat, &["表情发送失败，稍后再试".to_string()]).await;
+                }
+            }
+            CommandAction::SendMarkdown(md) => {
+                match self.state.windows.acquire(chat).await {
+                    Some((window_msg_id, seq)) => {
+                        let r = crate::api::message::send_markdown(
+                            &self.state.rest,
+                            chat,
+                            md,
+                            Some(&window_msg_id),
+                            Some(seq),
+                        )
+                        .await;
+                        if let Err(e) = r {
+                            tracing::warn!("markdown 发送失败，降级纯文本: {e}");
+                            let _ = self.send_reply(chat, std::slice::from_ref(md)).await;
+                        }
+                    }
+                    None => {
+                        tracing::warn!("被动回复窗口耗尽/过期，markdown 未发");
+                    }
+                }
+            }
+            CommandAction::Speak(arg) => {
+                self.handle_speak(chat, arg).await;
+            }
+        }
     }
 
     /// /voice：TTS 合成 → upload_media(file_type=3) → msg_type=7 发送语音条。
@@ -415,6 +436,7 @@ mod tests {
     use std::collections::HashSet;
     use crate::modules::BuiltinModule;
     use axum::{Json, Router};
+    use axum::extract::Query;
     use crate::api::RestClient;
     use crate::chat::chatlog::ChatlogWriter;
     use crate::chat::reply_window::WindowStore;
@@ -465,6 +487,7 @@ mod tests {
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
+            Arc::new(crate::bilibili::BiliClient::new()),
         ));
         (state, modules)
     }
@@ -610,6 +633,7 @@ mod tests {
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
+            Arc::new(crate::bilibili::BiliClient::new()),
         ));
 
         let (tx, rx) = broadcast::channel(8);
@@ -708,6 +732,7 @@ mod tests {
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
+            Arc::new(crate::bilibili::BiliClient::new()),
         ));
         // 预置清洗规则：咕 → 呱（写文件即真相）
         state.policies.write_cleaning(r#"{"leak_guard":true,"replacements":[{"from":"咕","to":"呱","regex":false}]}"#).unwrap();
@@ -809,6 +834,7 @@ mod tests {
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
+            Arc::new(crate::bilibili::BiliClient::new()),
         ));
 
         let (tx, rx) = broadcast::channel(8);
@@ -913,6 +939,7 @@ mod tests {
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
+            Arc::new(crate::bilibili::BiliClient::new()),
         ));
 
         let (tx, rx) = broadcast::channel(8);
@@ -1153,6 +1180,7 @@ mod tests {
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             Arc::new(crate::chat::tts::TtsService::new(std::sync::Arc::new(crate::chat::tts::UnimplementedSynth))),
+            Arc::new(crate::bilibili::BiliClient::new()),
         ));
         // 预置表情：真实 PNG 字节写入 stickers/ + 入库
         const TINY_PNG: &[u8] = &[
@@ -1333,6 +1361,7 @@ mod tests {
             Arc::new(crate::stickers::Collector::new(Arc::clone(&store), dir.to_str().unwrap())),
             Arc::new(crate::chat::memory::MemoryService::new(Arc::clone(&store))),
             voice_svc,
+            Arc::new(crate::bilibili::BiliClient::new()),
         ));
         (state, modules)
     }
@@ -1484,7 +1513,7 @@ mod tests {
         let (llm_base, send_base, llm_seen, _sent) = spawn_llm_and_send_mocks(
             serde_json::json!({
                 "memories":[],
-                "person":["主人自称大肥鱼","主人最喜欢吃虾"],
+                "person":["主人自称大肥鱼", "长".repeat(250)],
                 "mood":{"valence":0.3,"energy":0.6}
             }),
             "知道啦",
@@ -1510,7 +1539,8 @@ mod tests {
         let (total, items) = state.store.person_search(Some("O"), None, 10, 0);
         assert_eq!(total, 2);
         assert!(items.iter().any(|x| x.content.contains("大肥鱼")));
-        assert!(items.iter().any(|x| x.content.contains("虾")));
+        // 250 字超长元素 → 截断 ≤200（L-c1 迁移自 tolerant 测试）
+        assert!(items.iter().any(|x| x.content.starts_with("长长长") && x.content.chars().count() == 200), "超长应截断为 200 字");
         // 提取调用次数不变：主 exchange 1 次 + 提取 1 次 = 2 次（person 合并进同一次提取）
         let calls = llm_seen.lock().unwrap().len();
         assert_eq!(calls, 2, "LLM 应恰好 2 次调用（1 主 exchange + 1 提取），实际 {calls}");
@@ -1519,15 +1549,14 @@ mod tests {
 
     #[tokio::test]
     async fn hub_person_extraction_tolerant() {
-        // person 缺失 → 跳过；非字符串元素 → 跳过；含 secret → 清洗；超长 → 截断
+        // person 缺失 → 跳过；非字符串元素（123）→ 跳过；含 secret → 清洗为 [已脱敏]（L-c1：恰好入库 1 条）
         crate::logging::init();
         let dir = std::env::temp_dir().join(format!("yuwo-person-tol-{}", std::process::id()));
         let secret = "appsec-Qq7Xk9Lm2Vb8Nz4Rt6Yw1Pd3Fg5Hj0Aa";
-        let long = "长".repeat(250);
         let (llm_base, send_base, _llm_seen, _sent) = spawn_llm_and_send_mocks(
             serde_json::json!({
                 "memories":[],
-                "person":[format!("密钥{secret}"), long],
+                "person":[123, format!("密钥{secret}")],
                 "mood":{"valence":0.0,"energy":0.5}
             }),
             "好",
@@ -1550,15 +1579,12 @@ mod tests {
         }
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
-        assert!(ok, "清洗/截断后的 person 应入库");
+        assert!(ok, "清洗后的 person 应入库");
         let (_, items) = state.store.person_search(Some("O"), None, 10, 0);
-        // 非字符串（123/null）会被 take(2) 前的位置跳过逻辑覆盖；secret → [已脱敏]；250 字 → 截断 200
-        for it in &items {
-            assert!(!it.content.contains(secret), "不得含明文 secret: {}", it.content);
-            assert!(it.content.chars().count() <= 200, "应截断 ≤200");
-        }
-        assert!(items.iter().any(|x| x.content.contains("[已脱敏]")), "secret 应脱敏");
-        assert!(items.iter().any(|x| x.content.starts_with("长长长")), "超长应截断保留");
+        // 恰好 1 条：123 非字符串被跳过，仅 secret 条目经清洗入库
+        assert_eq!(items.len(), 1, "非字符串跳过 + secret 清洗后应恰好 1 条: {:?}", items);
+        assert!(!items[0].content.contains(secret), "不得含明文 secret: {}", items[0].content);
+        assert!(items[0].content.contains("[已脱敏]"), "secret 应脱敏: {}", items[0].content);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1880,6 +1906,332 @@ mod tests {
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
         let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
         assert!(!log.contains("你好呀"), "总开关关不应落 chatlog: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// B站 e2e：注册 BilibiliLink 模块并把 AppState.bili 指向 mock base。
+    async fn make_bili_state(dir: std::path::PathBuf, llm_base: String, send_base: String, bili_base: &str) -> (Arc<AppState>, Arc<ModuleRegistry>) {
+        let (state, modules) = test_state_full(dir, llm_base, send_base, false, None).await;
+        modules.register_builtin(BuiltinModule::BilibiliLink).await;
+        let bili = Arc::new(crate::bilibili::BiliClient::with_base(bili_base));
+        let state = {
+            let mut s = state;
+            let inner = Arc::get_mut(&mut s).expect("单引用可变");
+            inner.bili = bili;
+            s
+        };
+        (state, modules)
+    }
+
+    #[tokio::test]
+    async fn bilibili_view_e2e() {
+        // 消息含 BV URL → mock view（断言 UA 含 Mozilla、无 Cookie）→ 标题卡片、LLM 0 请求、chatlog [bilibili]
+        crate::logging::init();
+        let seen_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_headers2 = Arc::clone(&seen_headers);
+        let view_app = Router::new().route(
+            "/x/web-interface/view",
+            axum::routing::get(move |headers: axum::http::HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>| {
+                let seen = Arc::clone(&seen_headers2);
+                async move {
+                    seen.lock().unwrap().push(format!(
+                        "ua={:?} cookie={:?} bvid={}",
+                        headers.get("user-agent").map(|v| v.to_str().unwrap_or("")),
+                        headers.get("cookie").map(|v| v.to_str().unwrap_or("")),
+                        q.get("bvid").map(|s| s.as_str()).unwrap_or("")
+                    ));
+                    axum::Json(serde_json::json!({
+                        "code": 0,
+                        "data": {
+                            "title": "测试视频标题",
+                            "desc": "视频简介",
+                            "duration": 61,
+                            "owner": { "name": "测试UP" },
+                            "stat": { "view": 100, "danmaku": 20, "reply": 5, "like": 7 }
+                        }
+                    }))
+                }
+            }),
+        );
+        let view_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let view_addr = view_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(view_listener, view_app).await.unwrap() });
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let dir = std::env::temp_dir().join(format!("yuwo-bili-view-{}", std::process::id()));
+        let (state, modules) = make_bili_state(dir.clone(), llm_base, send_base, &format!("http://{view_addr}")).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "https://www.bilibili.com/video/BV1GJ411x7h7"));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let headers = seen_headers.lock().unwrap();
+        assert_eq!(headers.len(), 1, "view 应被调用 1 次");
+        assert!(headers[0].contains("ua=Some(\"Mozilla"), "UA 应为浏览器样: {}", headers[0]);
+        assert!(headers[0].contains("cookie=None"), "不得携带 Cookie: {}", headers[0]);
+        assert!(headers[0].contains("bvid=BV1GJ411x7h7"));
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1, "应回复 1 条卡片");
+        assert!(sends[0]["content"].as_str().unwrap().contains("【B站视频】测试视频标题"));
+        assert!(sends[0]["content"].as_str().unwrap().contains("时长 01:01"));
+        assert_eq!(llm_seen.lock().unwrap().len(), 0, "auto 解析不应走 LLM");
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(log.contains("[bilibili]"), "chatlog 应含 [bilibili] 行: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn bilibili_live_e2e() {
+        // live URL → mock room_init + getInfoByRoom → 状态文本
+        crate::logging::init();
+        let live_app = Router::new()
+            .route(
+                "/room/v1/Room/room_init",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({ "code": 0, "data": { "room_id": 21452505, "live_status": 1 } }))
+                }),
+            )
+            .route(
+                "/xlive/web-room/v1/index/getInfoByRoom",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "code": 0,
+                        "data": { "roominfo": { "title": "测试直播标题" }, "anchorinfo": { "base_info": { "uname": "测试主播" } } }
+                    }))
+                }),
+            );
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(live_listener, live_app).await.unwrap() });
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let dir = std::env::temp_dir().join(format!("yuwo-bili-live-{}", std::process::id()));
+        let (state, modules) = make_bili_state(dir.clone(), llm_base, send_base, &format!("http://{live_addr}")).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "https://live.bilibili.com/999999"));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        let content = sends[0]["content"].as_str().unwrap();
+        assert!(content.contains("【B站直播】测试直播标题"), "{content}");
+        assert!(content.contains("状态：直播中"), "{content}");
+        assert_eq!(llm_seen.lock().unwrap().len(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn bilibili_b23_redirect_e2e() {
+        // b23 mock 302 → 最终 URL 含 BV → view mock → 卡片（验证 resolve→二次 parse 链路）
+        crate::logging::init();
+        let view_app = Router::new().route(
+            "/x/web-interface/view",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "code": 0,
+                    "data": { "title": "短链视频", "duration": 30, "owner": { "name": "UP" }, "stat": {} }
+                }))
+            }),
+        );
+        let view_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let view_addr = view_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(view_listener, view_app).await.unwrap() });
+        // 302 目标：指向同 mock 服务器的 view 路径 + bv 参数（parse_targets 从 URL 提取 BV）
+        let redirect_target = format!("http://{view_addr}/video/BV1GJ411x7h7");
+        let b23_app = Router::new().route(
+            "/{code}",
+            axum::routing::get(move || {
+                let t = redirect_target.clone();
+                async move { axum::response::Redirect::temporary(&t) }
+            }),
+        );
+        let b23_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b23_addr = b23_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(b23_listener, b23_app).await.unwrap() });
+        let (llm_base, send_base, _llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let dir = std::env::temp_dir().join(format!("yuwo-bili-b23-{}", std::process::id()));
+        // with_base 只覆盖 api；这里需要 api=view mock、b23=redirect mock → 用 with_parts 形态的 with_base 变体不可行，
+        // 直接构造：api=view，b23=redirect。BiliClient::with_base 把两者设为同值，因此再手工覆盖 bili.b23_base（pub(crate) 不可行）→
+        // 简化：with_base(view) 后 b23 也指向 view——redirect 路径不存在 → resolve 失败 → 降级文案。
+        // 为验证成功链路，改用双基址构造函数 with_parts（pub(crate) 测试可见）。
+        let bili = Arc::new(crate::bilibili::BiliClient::with_parts(
+            &format!("http://{view_addr}"),
+            &format!("http://{b23_addr}"),
+        ));
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
+        modules.register_builtin(BuiltinModule::BilibiliLink).await;
+        let state = {
+            let mut s = state;
+            let inner = Arc::get_mut(&mut s).expect("单引用可变");
+            inner.bili = bili;
+            s
+        };
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "https://b23.tv/abc123"));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0]["content"].as_str().unwrap().contains("【B站视频】短链视频"), "{:?}", sends[0]["content"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn bilibili_not_found() {
+        // code=-404 → "视频不存在或已删除"、LLM 0 请求
+        crate::logging::init();
+        let view_app = Router::new().route(
+            "/x/web-interface/view",
+            axum::routing::get(|| async { axum::Json(serde_json::json!({ "code": -404, "message": "啥都木有" })) }),
+        );
+        let view_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let view_addr = view_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(view_listener, view_app).await.unwrap() });
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let dir = std::env::temp_dir().join(format!("yuwo-bili-404-{}", std::process::id()));
+        let (state, modules) = make_bili_state(dir.clone(), llm_base, send_base, &format!("http://{view_addr}")).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "BV1GJ411x7h7 这个视频"));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["content"], "视频不存在或已删除");
+        assert_eq!(llm_seen.lock().unwrap().len(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn bilibili_risk_control() {
+        // code=-352 → "B站接口暂时不可用，稍后再试"、LLM 0 请求
+        crate::logging::init();
+        let view_app = Router::new().route(
+            "/x/web-interface/view",
+            axum::routing::get(|| async { axum::Json(serde_json::json!({ "code": -352, "message": "风控" })) }),
+        );
+        let view_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let view_addr = view_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(view_listener, view_app).await.unwrap() });
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let dir = std::env::temp_dir().join(format!("yuwo-bili-risk-{}", std::process::id()));
+        let (state, modules) = make_bili_state(dir.clone(), llm_base, send_base, &format!("http://{view_addr}")).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "https://www.bilibili.com/video/BV1GJ411x7h7"));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["content"], "B站接口暂时不可用，稍后再试");
+        assert_eq!(llm_seen.lock().unwrap().len(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn bilibili_disabled_falls_to_llm() {
+        // 模块关闭 → 不出卡片 → LLM 正常被调用
+        crate::logging::init();
+        let view_app = Router::new().route(
+            "/x/web-interface/view",
+            axum::routing::get(|| async { axum::Json(serde_json::json!({ "code": 0, "data": { "title": "不该出现" } })) }),
+        );
+        let view_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let view_addr = view_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(view_listener, view_app).await.unwrap() });
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "这是 LLM 回复",
+        )
+        .await;
+        let dir = std::env::temp_dir().join(format!("yuwo-bili-off-{}", std::process::id()));
+        let (state, modules) = make_bili_state(dir.clone(), llm_base, send_base, &format!("http://{view_addr}")).await;
+        modules.set_enabled("builtin.bilibili", false).await.unwrap();
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "https://www.bilibili.com/video/BV1GJ411x7h7"));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["content"], "这是 LLM 回复", "模块关 → 走 LLM");
+        assert!(llm_seen.lock().unwrap().len() >= 1, "LLM 应被调用（含提取）");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn bilibili_trial_blocked() {
+        // trial → 0 真实发送 + chatlog trial 行 [bilibili]
+        crate::logging::init();
+        let view_app = Router::new().route(
+            "/x/web-interface/view",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({ "code": 0, "data": { "title": "试运行视频", "duration": 10, "owner": {"name":"u"}, "stat": {} } }))
+            }),
+        );
+        let view_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let view_addr = view_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(view_listener, view_app).await.unwrap() });
+        let (llm_base, send_base, llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let dir = std::env::temp_dir().join(format!("yuwo-bili-trial-{}", std::process::id()));
+        let (state, modules) = make_bili_state(dir.clone(), llm_base, send_base, &format!("http://{view_addr}")).await;
+        state.trial.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "https://www.bilibili.com/video/BV1GJ411x7h7"));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(sent.lock().unwrap().len(), 0, "试运行不应真实发送");
+        assert_eq!(llm_seen.lock().unwrap().len(), 0);
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(log.contains("[bilibili]") && log.contains("\"trial\":true"), "chatlog 应有 trial [bilibili] 行: {log}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
