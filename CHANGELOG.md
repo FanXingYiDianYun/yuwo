@@ -5,6 +5,7 @@
 ### Added
 
 - Bilibili link preview（B站链接自动解析：视频信息与直播状态卡片、内置模块可开关）
+- Image generation（生图：/draw 命令、OpenAI 兼容 images 端点（可独立配置或跟随模型端点）、提示词出站泄漏防护、面板测试按钮）
 
 ## [0.2.0-beta.1] - 2026-11-21
 

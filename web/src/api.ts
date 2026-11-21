@@ -34,6 +34,10 @@ export interface ConfigView {
   voice_enabled: boolean
   voice_voice: string
   voice_rate: string
+  image_gen_enabled: boolean
+  image_gen_base_url: string
+  image_gen_model: string
+  image_gen_size: string
 }
 
 export interface ConfigPatch {
@@ -52,6 +56,10 @@ export interface ConfigPatch {
   voice_enabled?: boolean
   voice_voice?: string
   voice_rate?: string
+  image_gen_enabled?: boolean
+  image_gen_base_url?: string
+  image_gen_model?: string
+  image_gen_size?: string
 }
 
 export interface AccessLogEntry {
@@ -330,4 +338,12 @@ export function getPersons(user?: string, q?: string, limit = 50, offset = 0): P
 
 export function deletePerson(id: number): Promise<{ ok: boolean }> {
   return request<{ ok: boolean }>(`/person/${id}`, { method: 'DELETE' })
+}
+
+export function testImage(prompt: string): Promise<{ ok: boolean; bytes?: number; error?: string }> {
+  return request<{ ok: boolean; bytes?: number; error?: string }>('/image/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt }),
+  })
 }
