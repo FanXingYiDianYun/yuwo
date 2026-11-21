@@ -77,31 +77,66 @@ impl ImageGen for OpenAiImagesGen {
                 .await
                 .map_err(|e| format!("生图响应解析失败: {e}"))?;
             if !status.is_success() {
-                let msg = v["error"]["message"].as_str().unwrap_or("");
-                let brief: String = if msg.is_empty() { v.to_string() } else { msg.to_string() };
+                let msg = v["error"]["message"].as_str().unwrap_or("").to_string();
+                // 实测（2026-11-21，mosi 端点）：部分兼容端点仅支持 response_format=url。
+                // 收到该 400 时用 response_format=url 重试一次，url 形态走下方下载兜底。
+                if msg.contains("response_format must be url") {
+                    body["response_format"] = serde_json::Value::String("url".into());
+                    let resp2 = self
+                        .http
+                        .post(&url)
+                        .json(&body)
+                        .send()
+                        .await
+                        .map_err(|e| format!("生图请求失败: {e}"))?;
+                    let status2 = resp2.status();
+                    let v2: serde_json::Value = resp2
+                        .json()
+                        .await
+                        .map_err(|e| format!("生图响应解析失败: {e}"))?;
+                    if !status2.is_success() {
+                        let m2 = v2["error"]["message"].as_str().unwrap_or("");
+                        let brief: String = if m2.is_empty() { v2.to_string() } else { m2.to_string() };
+                        let brief: String = brief.chars().take(200).collect();
+                        return Err(format!("生图端点返回 HTTP {status2}: {brief}"));
+                    }
+                    return Self::extract_image(&self.http, &v2).await;
+                }
+                let brief: String = if msg.is_empty() { v.to_string() } else { msg };
                 let brief: String = brief.chars().take(200).collect();
                 return Err(format!("生图端点返回 HTTP {status}: {brief}"));
             }
+            Self::extract_image(&self.http, &v).await
+        })
+    }
+}
+
+impl OpenAiImagesGen {
+    /// 从响应提取图片：b64_json 优先；url 兜底（GET 下载 10s、≤10MB）。
+    fn extract_image<'a>(
+        http: &'a reqwest::Client,
+        v: &'a serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'a>> {
+        Box::pin(async move {
             let item = v["data"]
                 .as_array()
                 .and_then(|a| a.first())
                 .ok_or_else(|| "响应无图片数据".to_string())?;
-            // b64_json 优先
             if let Some(b64) = item["b64_json"].as_str() {
                 return base64::engine::general_purpose::STANDARD
                     .decode(b64)
                     .map_err(|e| format!("b64_json 解码失败: {e}"));
             }
-            // url 兜底：GET 下载（10s、≤10MB）
             if let Some(url) = item["url"].as_str() {
-                let resp = self
-                    .http
+                let bytes = http
                     .get(url)
                     .timeout(std::time::Duration::from_secs(10))
                     .send()
                     .await
+                    .map_err(|e| format!("图片下载失败: {e}"))?
+                    .bytes()
+                    .await
                     .map_err(|e| format!("图片下载失败: {e}"))?;
-                let bytes = resp.bytes().await.map_err(|e| format!("图片下载失败: {e}"))?;
                 if bytes.len() > MAX_DOWNLOAD_BYTES {
                     return Err("下载的图片超过 10MB 上限".to_string());
                 }
