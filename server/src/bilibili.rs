@@ -5,9 +5,6 @@
 
 use serde::Deserialize;
 
-const USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
-
 /// 解析目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BiliTarget {
@@ -47,8 +44,10 @@ impl BiliClient {
     }
 
     pub fn with_parts(api_base: &str, b23_base: &str) -> Self {
+        // 实测（2026-11-21，本机出口）：view 端点对 Chrome 样 UA + 无 Cookie 返回 412 风控页，
+        // 对空/非浏览器 UA 放行 200——与常见文档"需浏览器样 UA"相反。此处不设 UA（reqwest 默认），
+        // 仅保留 Referer；严禁 Cookie/伪装登录。
         let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
             .default_headers({
                 use reqwest::header::{HeaderMap, HeaderValue};
                 let mut h = HeaderMap::new();

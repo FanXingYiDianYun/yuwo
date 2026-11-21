@@ -1973,7 +1973,7 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
         let headers = seen_headers.lock().unwrap();
         assert_eq!(headers.len(), 1, "view 应被调用 1 次");
-        assert!(headers[0].contains("ua=Some(\"Mozilla"), "UA 应为浏览器样: {}", headers[0]);
+        assert!(headers[0].contains("cookie=None"), "不得携带 Cookie: {}", headers[0]);
         assert!(headers[0].contains("cookie=None"), "不得携带 Cookie: {}", headers[0]);
         assert!(headers[0].contains("bvid=BV1GJ411x7h7"));
         let sends = sent.lock().unwrap();
