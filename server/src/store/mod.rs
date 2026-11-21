@@ -61,6 +61,20 @@ fn migrate(conn: &Connection) -> Result<(), anyhow::Error> {
              COMMIT;",
         )?;
     }
+    if version < 4 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS proactive_log (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 chat_id TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 sent_at INTEGER NOT NULL
+             );
+             PRAGMA user_version = 4;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -201,6 +215,19 @@ impl ConfigRepo {
 
 /// 记忆容量上限（生产；测试可传小 cap）。
 pub const MEMORY_CAP: usize = 3000;
+
+/// 主动消息月度配额（官方硬限制：每会话每自然月 4 条）。
+pub const PROACTIVE_MONTH_LIMIT: i64 = 4;
+
+/// 主动消息发送记录。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProactiveEntry {
+    pub id: i64,
+    pub chat_id: String,
+    pub content: String,
+    pub status: String,
+    pub sent_at: i64,
+}
 
 /// 记忆条目。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -396,6 +423,56 @@ impl ConfigRepo {
         let _ = self.set("mood.energy", &energy.to_string());
         let _ = self.set("mood.updated_at", &now.to_string());
     }
+
+    /// 主动消息：插入一条发送记录（status: sent | failed | rejected_quota | trial）。
+    pub fn proactive_insert(&self, chat_id: &str, content: &str, status: &str, now: i64) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "INSERT INTO proactive_log(chat_id, content, status, sent_at) VALUES(?1, ?2, ?3, ?4)",
+            [chat_id, content, status, &now.to_string()],
+        );
+    }
+
+    /// 主动消息：某会话 [from_ts, to_ts) 内的已用额度。
+    /// 口径：sent 与 rejected_quota 计入（官方拒绝也消耗额度，保守封禁）；failed / trial 不计。
+    pub fn proactive_count(&self, chat_id: &str, from_ts: i64, to_ts: i64) -> i64 {
+        let Ok(conn) = self.conn.lock() else { return 0 };
+        conn.query_row(
+            "SELECT COUNT(*) FROM proactive_log
+             WHERE chat_id = ?1 AND status IN ('sent','rejected_quota') AND sent_at >= ?2 AND sent_at < ?3",
+            [chat_id, &from_ts.to_string(), &to_ts.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
+    /// 主动消息：发送记录（新在前），返回 (total, 分页条目)。
+    pub fn proactive_list(&self, limit: usize, offset: usize) -> (i64, Vec<ProactiveEntry>) {
+        let Ok(conn) = self.conn.lock() else { return (0, vec![]) };
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM proactive_log", [], |r| r.get(0))
+            .unwrap_or(0);
+        let mut stmt = match conn.prepare(
+            "SELECT id, chat_id, content, status, sent_at FROM proactive_log
+             ORDER BY sent_at DESC, id DESC LIMIT ?1 OFFSET ?2",
+        ) {
+            Ok(s) => s,
+            Err(_) => return (total, vec![]),
+        };
+        let items = stmt
+            .query_map([limit.to_string(), offset.to_string()], |r| {
+                Ok(ProactiveEntry {
+                    id: r.get(0)?,
+                    chat_id: r.get(1)?,
+                    content: r.get(2)?,
+                    status: r.get(3)?,
+                    sent_at: r.get(4)?,
+                })
+            })
+            .map(|rows| rows.flatten().collect::<Vec<_>>())
+            .unwrap_or_default();
+        (total, items)
+    }
 }
 
 /// kv 写入（占位表的最小用法）。
@@ -459,7 +536,7 @@ mod tests {
         // 幂等迁移
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, 4);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -496,7 +573,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, 4);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -575,7 +652,7 @@ mod tests {
 
     #[test]
     fn migration_v2_to_v3_upgrades_old_db() {
-        // 手工构造 v2 旧库（只建 kv+stickers），open 后应升到 v3 且 memories 表存在
+        // 手工构造 v2 旧库（只建 kv+stickers），open 后应升到 v4 且 memories/proactive_log 表存在
         let dir = std::env::temp_dir().join(format!("yuwo-mig23-test-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
@@ -590,7 +667,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, 4);
         // memories 表可写
         assert!(repo.memory_insert("x", "c2c:U", 1.0, 1, 3000));
         std::fs::remove_dir_all(&dir).ok();
@@ -612,6 +689,78 @@ mod tests {
         // kv 原生读取应带 cfg. 前缀
         let conn = open(dir.to_str().unwrap()).unwrap();
         assert_eq!(kv_get(&conn, "cfg.owner_openid").unwrap().as_deref(), Some("DEF"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn proactive_count_status_semantics() {
+        // 计数口径：sent / rejected_quota 计入；failed / trial 不计
+        let dir = std::env::temp_dir().join(format!("yuwo-proactive-cnt-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let (from, to) = (1000i64, 2000i64);
+        repo.proactive_insert("c2c:U1", "m1", "sent", 1100);
+        repo.proactive_insert("c2c:U1", "m2", "rejected_quota", 1200);
+        repo.proactive_insert("c2c:U1", "m3", "failed", 1300);
+        repo.proactive_insert("c2c:U1", "m4", "trial", 1400);
+        assert_eq!(repo.proactive_count("c2c:U1", from, to), 2, "sent+rejected_quota 计 2，failed/trial 不计");
+        // 边界：[from, to) 左闭右开
+        repo.proactive_insert("c2c:U1", "m5", "sent", 1000); // == from → 计入
+        repo.proactive_insert("c2c:U1", "m6", "sent", 2000); // == to → 不计入
+        assert_eq!(repo.proactive_count("c2c:U1", from, to), 3);
+        // 会话隔离
+        repo.proactive_insert("group:G1", "g1", "sent", 1500);
+        assert_eq!(repo.proactive_count("group:G1", from, to), 1);
+        assert_eq!(repo.proactive_count("c2c:U2", from, to), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn proactive_list_paging_and_order() {
+        let dir = std::env::temp_dir().join(format!("yuwo-proactive-list-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        for i in 0..5 {
+            repo.proactive_insert("c2c:U1", &format!("msg-{i}"), "sent", 100 + i);
+        }
+        let (total, items) = repo.proactive_list(50, 0);
+        assert_eq!(total, 5);
+        assert_eq!(items.len(), 5);
+        // 新在前（sent_at DESC, id DESC）
+        assert_eq!(items[0].content, "msg-4");
+        assert_eq!(items[4].content, "msg-0");
+        assert_eq!(items[0].status, "sent");
+        // 分页
+        let (total, page2) = repo.proactive_list(2, 2);
+        assert_eq!(total, 5);
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0].content, "msg-2");
+        assert_eq!(page2[1].content, "msg-1");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_v3_to_v4_upgrades_old_db() {
+        // 手工构造 v3 旧库（kv+stickers+memories），open 后应升到 v4 且 proactive_log 可写
+        let dir = std::env::temp_dir().join(format!("yuwo-mig34-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("yuwo.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE stickers(content_hash TEXT PRIMARY KEY, ext TEXT NOT NULL, bytes INTEGER NOT NULL, chat_id TEXT NOT NULL, sender TEXT NOT NULL, first_seen INTEGER NOT NULL, use_count INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE memories(id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL, chat_id TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1.0, created_at INTEGER NOT NULL, last_hit_at INTEGER NOT NULL, hit_count INTEGER NOT NULL DEFAULT 0);
+                 PRAGMA user_version = 3;",
+            ).unwrap();
+        }
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let conn = open(dir.to_str().unwrap()).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 4, "v3 旧库应升级到 v4");
+        // proactive_log 可写可查
+        repo.proactive_insert("c2c:U1", "hello", "sent", 123);
+        assert_eq!(repo.proactive_count("c2c:U1", 0, 1000), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

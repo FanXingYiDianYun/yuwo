@@ -1,6 +1,7 @@
 pub mod keyboard;
 pub mod media;
 pub mod message;
+pub mod proactive;
 
 use crate::gateway::token::AccessTokenManager;
 use reqwest::Client;

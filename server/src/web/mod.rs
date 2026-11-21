@@ -155,6 +155,9 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/mood", get(get_mood).put(put_mood))
         .route("/api/mood/reset", post(reset_mood))
         .route("/api/voice/test", post(voice_test))
+        .route("/api/proactive", post(send_proactive_msg))
+        .route("/api/proactive/quota", get(proactive_quota))
+        .route("/api/proactive/log", get(proactive_log))
         .with_state(state);
 
     let static_router = if web_dist.exists() {
@@ -369,6 +372,114 @@ async fn voice_test(
         Ok(bytes) => Json(serde_json::json!({ "ok": true, "bytes": bytes.len() })),
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
     }
+}
+
+/// chat_id 合法性：^(c2c|group):[0-9A-Za-z]{16,64}$
+fn valid_chat_id(s: &str) -> bool {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"^(c2c|group):[0-9A-Za-z]{16,64}$").unwrap());
+    re.is_match(s)
+}
+
+/// GET /api/proactive/quota?chat_id=...：该会话本月已用/剩余额度。
+async fn proactive_quota(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, Json<serde_json::Value>)> {
+    let Some(chat_id) = q.get("chat_id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Err((axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "缺少 chat_id" }))));
+    };
+    if !valid_chat_id(&chat_id) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "chat_id 格式不合法" }))));
+    }
+    let now = crate::chat::memory::now_secs();
+    let (from, to, month) = crate::api::proactive::month_range(now);
+    let used = state.store.proactive_count(&chat_id, from, to);
+    let limit = crate::store::PROACTIVE_MONTH_LIMIT;
+    Ok(Json(serde_json::json!({
+        "chat_id": chat_id,
+        "month": month,
+        "used": used,
+        "limit": limit,
+        "remaining": (limit - used).max(0),
+        "exhausted": used >= limit,
+    })))
+}
+
+/// POST /api/proactive {"chat_id","content"}：主动说一句。
+/// content 不经清洗（owner 手写输入，非 LLM 输出；泄漏防护覆盖的是模型出站）。
+/// 发送与配额检查之间无锁：单 owner 场景竞态可接受，不做重试队列。
+async fn send_proactive_msg(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, Json<serde_json::Value>)> {
+    let chat_id = body["chat_id"].as_str().unwrap_or("").trim().to_string();
+    let content = body["content"].as_str().unwrap_or("").trim().to_string();
+    // 1) chat_id 格式
+    if !valid_chat_id(&chat_id) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "chat_id 格式不合法" }))));
+    }
+    // 2) content 1..=500 字
+    let n = content.chars().count();
+    if n == 0 || n > 500 {
+        return Err((axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "content 需 1~500 字符" }))));
+    }
+    // 3) 总开关（不落日志）
+    if !state.master_enabled() {
+        return Err((axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "总开关关闭，无法发送" }))));
+    }
+    let now = crate::chat::memory::now_secs();
+    // 4) 试运行：仅记录
+    if state.trial_enabled() {
+        state.store.proactive_insert(&chat_id, &content, "trial", now);
+        return Ok(Json(serde_json::json!({ "ok": true, "trial": true })));
+    }
+    // 5) 配额（rejected_quota 计入=保守封禁）
+    let (from, to, _month) = crate::api::proactive::month_range(now);
+    let used = state.store.proactive_count(&chat_id, from, to);
+    let limit = crate::store::PROACTIVE_MONTH_LIMIT;
+    if used >= limit {
+        return Err((axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "error": "本月额度已用完（每会话每月 4 条）",
+            "used": used,
+        }))));
+    }
+    // 6) 发送
+    let chat = if let Some(uid) = chat_id.strip_prefix("c2c:") {
+        crate::chat::session::ChatId::C2c(uid.to_string())
+    } else {
+        crate::chat::session::ChatId::Group(chat_id.strip_prefix("group:").unwrap_or("").to_string())
+    };
+    match crate::api::proactive::send_proactive(&state.rest, &chat, &content).await {
+        Ok(()) => {
+            state.store.proactive_insert(&chat_id, &content, "sent", now);
+            Ok(Json(serde_json::json!({ "ok": true, "remaining": (limit - used - 1).max(0) })))
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("40073001") {
+                // 官方频控拒绝：该会话当月额度视为耗尽（保守封禁）
+                state.store.proactive_insert(&chat_id, &content, "rejected_quota", now);
+                Ok(Json(serde_json::json!({ "ok": false, "error": "官方频控拒绝（40073001），该会话本月额度视为耗尽" })))
+            } else {
+                state.store.proactive_insert(&chat_id, &content, "failed", now);
+                let brief: String = msg.chars().take(200).collect();
+                Ok(Json(serde_json::json!({ "ok": false, "error": brief })))
+            }
+        }
+    }
+}
+
+/// GET /api/proactive/log?limit=&offset=：发送记录（新在前）。
+async fn proactive_log(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).min(200);
+    let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let (total, items) = state.store.proactive_list(limit, offset);
+    Json(serde_json::json!({ "total": total, "items": items }))
 }
 
 async fn llm_test(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
@@ -712,7 +823,12 @@ mod tests {
     use crate::gateway::GatewayPhase;
     use crate::state::AccessLogEntry;
 
-    fn test_state() -> std::sync::Arc<AppState> {
+    async fn test_state() -> std::sync::Arc<AppState> {
+        test_state_with_base(None).await
+    }
+
+    /// 可指定发送端基址（主动消息测试指向本地 mock）；None = 生产 API_BASE。
+    async fn test_state_with_base(send_base: Option<&str>) -> std::sync::Arc<AppState> {
         let dir = std::env::temp_dir().join(format!("yuwo-web-test-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()));
         let store = std::sync::Arc::new(crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap());
         let cfg = crate::config::Config {
@@ -744,9 +860,16 @@ mod tests {
             std::sync::Arc::new(crate::chat::session::SessionManager::new()),
             std::sync::Arc::new(crate::chat::reply_window::WindowStore::new()),
             std::sync::Arc::new(crate::chat::chatlog::ChatlogWriter::new(&dir)),
-            std::sync::Arc::new(crate::api::RestClient::new(std::sync::Arc::new(
-                crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()),
-            ))),
+            match send_base {
+                Some(b) => {
+                    let tokens = std::sync::Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
+                    tokens.preset_token_for_test("t").await;
+                    std::sync::Arc::new(crate::api::RestClient::with_base(b, tokens))
+                }
+                None => std::sync::Arc::new(crate::api::RestClient::new(std::sync::Arc::new(
+                    crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()),
+                ))),
+            },
             std::sync::Arc::clone(&store),
             std::sync::Arc::new(crate::policies::PolicyStore::new(&dir)),
             modules,
@@ -758,7 +881,7 @@ mod tests {
 
     #[tokio::test]
     async fn state_endpoint_returns_all_fields() {
-        let state = test_state();
+        let state = test_state().await;
         state.stats.set(|s| {
             s.phase = GatewayPhase::NotConfigured;
             s.events_received = 5;
@@ -783,7 +906,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_config_hides_secrets() {
-        let state = test_state();
+        let state = test_state().await;
         let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -804,7 +927,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_config_updates_and_hot_applies() {
-        let state = test_state();
+        let state = test_state().await;
         let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -848,7 +971,7 @@ mod tests {
 
     #[tokio::test]
     async fn access_log_endpoint() {
-        let state = test_state();
+        let state = test_state().await;
         // 直接 push 55 条验证 50 封顶
         for i in 0..55 {
             state.push_access_log(AccessLogEntry {
@@ -873,7 +996,7 @@ mod tests {
 
     #[tokio::test]
     async fn chatlog_dates_and_query() {
-        let state = test_state();
+        let state = test_state().await;
         let dir = PathBuf::from(&state.cfg.read().await.data_dir).join("chatlog");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("2026-11-19.jsonl"), "{\"t\":\"t1\",\"text\":\"a\"}\n{\"t\":\"t2\",\"text\":\"b\"}\n坏行\n").unwrap();
@@ -903,7 +1026,7 @@ mod tests {
 
     #[tokio::test]
     async fn persona_endpoints_roundtrip_and_limit() {
-        let state = test_state();
+        let state = test_state().await;
         let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -934,7 +1057,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleaning_endpoints_validate() {
-        let state = test_state();
+        let state = test_state().await;
         let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -976,7 +1099,7 @@ mod tests {
 
     #[tokio::test]
     async fn boundary_endpoints_roundtrip_and_limit() {
-        let state = test_state();
+        let state = test_state().await;
         let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1004,7 +1127,7 @@ mod tests {
 
     #[tokio::test]
     async fn stickers_endpoints_roundtrip_and_traversal_guard() {
-        let state = test_state();
+        let state = test_state().await;
         // 预置一张表情（走 repo + 落盘）
         let hash = "a".repeat(64);
         state.store.sticker_insert(&hash, "png", 10, "c2c:U1", "U1", 1);
@@ -1047,5 +1170,225 @@ mod tests {
         assert!(!is_valid_date("20261119"));
         assert!(!is_valid_date("../etc/passwd"));
         assert!(!is_valid_date(""));
+    }
+
+    /// 主动消息 mock 发送端：可编程返回（成功 / 400 code=40073001 / 500），记录收到的 body。
+    async fn spawn_proactive_mock(mode: &str) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use axum::routing::post;
+        let mode = mode.to_string();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen2 = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/v2/{kind}/{openid}/messages",
+            post(move |_path: axum::extract::Path<std::collections::HashMap<String, String>>,
+                       Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen2);
+                let mode = mode.clone();
+                async move {
+                    seen.lock().unwrap().push(body);
+                    match mode.as_str() {
+                        "quota" => (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({ "code": 40073001, "message": "frequency limit" })),
+                        ),
+                        "err500" => (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "code": 500, "message": "boom" })),
+                        ),
+                        _ => (axum::http::StatusCode::OK, Json(serde_json::json!({ "id": "x" }))),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// 启动 router 并返回 base 地址。
+    async fn serve(state: Arc<AppState>) -> String {
+        let app = router(state, PathBuf::from("/nonexistent-dist"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    const VALID_C2C: &str = "c2c:013386213FAF6A9A";
+
+    #[tokio::test]
+    async fn proactive_quota_counts_semantics() {
+        // quota GET：仅 sent/rejected_quota 计入
+        let state = test_state().await;
+        state.store.proactive_insert(VALID_C2C, "a", "sent", crate::chat::memory::now_secs());
+        state.store.proactive_insert(VALID_C2C, "b", "rejected_quota", crate::chat::memory::now_secs());
+        state.store.proactive_insert(VALID_C2C, "c", "failed", crate::chat::memory::now_secs());
+        state.store.proactive_insert(VALID_C2C, "d", "trial", crate::chat::memory::now_secs());
+        let base = serve(Arc::clone(&state)).await;
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/proactive/quota?chat_id={VALID_C2C}"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(body["used"], 2, "sent+rejected_quota 计 2");
+        assert_eq!(body["limit"], 4);
+        assert_eq!(body["remaining"], 2);
+        assert_eq!(body["exhausted"], false);
+        assert_eq!(body["month"].as_str().unwrap().len(), 7, "month 应为 YYYY-MM");
+        // chat_id 非法 → 400
+        let resp = reqwest::get(format!("{base}/api/proactive/quota?chat_id=bad")).await.unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn proactive_post_validation_paths() {
+        // 校验 400 三路径：chat_id 非法 / content 空 / content 超长 / master off
+        let state = test_state().await;
+        state.master.store(true, std::sync::atomic::Ordering::SeqCst);
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // chat_id 非法
+        let r = client.post(format!("{base}/api/proactive"))
+            .json(&serde_json::json!({"chat_id":"nope","content":"hi"})).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(r.text().await.unwrap().contains("chat_id 格式不合法"));
+        // content 空
+        let r = client.post(format!("{base}/api/proactive"))
+            .json(&serde_json::json!({"chat_id":VALID_C2C,"content":"  "})).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        // content 超长（501 字）
+        let long = "字".repeat(501);
+        let r = client.post(format!("{base}/api/proactive"))
+            .json(&serde_json::json!({"chat_id":VALID_C2C,"content":long})).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        // master off
+        state.master.store(false, std::sync::atomic::Ordering::SeqCst);
+        let r = client.post(format!("{base}/api/proactive"))
+            .json(&serde_json::json!({"chat_id":VALID_C2C,"content":"hi"})).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(r.text().await.unwrap().contains("总开关关闭"));
+        // master off 不落日志
+        assert_eq!(state.store.proactive_list(10, 0).0, 0);
+    }
+
+    #[tokio::test]
+    async fn proactive_post_trial_path() {
+        // trial on：0 发送请求 + log 有 trial 行 + 不计配额
+        let (send_base, seen) = spawn_proactive_mock("ok").await;
+        let state = test_state_with_base(Some(&send_base)).await;
+        state.master.store(true, std::sync::atomic::Ordering::SeqCst);
+        state.trial.store(true, std::sync::atomic::Ordering::SeqCst);
+        let base = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+        let r: serde_json::Value = client.post(format!("{base}/api/proactive"))
+            .json(&serde_json::json!({"chat_id":VALID_C2C,"content":"试试"})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["trial"], true);
+        assert_eq!(seen.lock().unwrap().len(), 0, "试运行不应真实发送");
+        let (total, items) = state.store.proactive_list(10, 0);
+        assert_eq!(total, 1);
+        assert_eq!(items[0].status, "trial");
+        // quota 不变（trial 不计入）
+        let q: serde_json::Value = reqwest::get(format!("{base}/api/proactive/quota?chat_id={VALID_C2C}"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(q["used"], 0);
+    }
+
+    #[tokio::test]
+    async fn proactive_post_success_path() {
+        // 成功：mock body 无 msg_id/msg_seq 键 + log sent + remaining 递减
+        let (send_base, seen) = spawn_proactive_mock("ok").await;
+        let state = test_state_with_base(Some(&send_base)).await;
+        state.master.store(true, std::sync::atomic::Ordering::SeqCst);
+        state.trial.store(false, std::sync::atomic::Ordering::SeqCst);
+        let base = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+        let r1: serde_json::Value = client.post(format!("{base}/api/proactive"))
+            .json(&serde_json::json!({"chat_id":VALID_C2C,"content":"第一条"})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["remaining"], 3);
+        let r2: serde_json::Value = client.post(format!("{base}/api/proactive"))
+            .json(&serde_json::json!({"chat_id":VALID_C2C,"content":"第二条"})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r2["remaining"], 2);
+        // mock body 断言：无 msg_id/msg_seq（序列化串中也不得出现）
+        let sends = seen.lock().unwrap();
+        assert_eq!(sends.len(), 2);
+        for b in sends.iter() {
+            assert!(b.get("msg_id").is_none(), "不得含 msg_id 键: {b}");
+            assert!(b.get("msg_seq").is_none(), "不得含 msg_seq 键: {b}");
+            let raw = serde_json::to_string(b).unwrap();
+            assert!(!raw.contains("msg_id") && !raw.contains("msg_seq"), "序列化串不得出现: {raw}");
+            assert_eq!(b["msg_type"], 0);
+        }
+        // log sent
+        let (total, items) = state.store.proactive_list(10, 0);
+        assert_eq!(total, 2);
+        assert_eq!(items[0].status, "sent");
+        assert_eq!(items[0].content, "第二条");
+    }
+
+    #[tokio::test]
+    async fn proactive_post_quota_rejected_path() {
+        // 40073001：insert rejected_quota（计入额度）→ 计满 4 后本地配额 400
+        let (send_base, _seen) = spawn_proactive_mock("quota").await;
+        let state = test_state_with_base(Some(&send_base)).await;
+        state.master.store(true, std::sync::atomic::Ordering::SeqCst);
+        state.trial.store(false, std::sync::atomic::Ordering::SeqCst);
+        let base = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+        let r: serde_json::Value = client.post(format!("{base}/api/proactive"))
+            .json(&serde_json::json!({"chat_id":VALID_C2C,"content":"超限测试"})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("40073001"));
+        let (total, items) = state.store.proactive_list(10, 0);
+        assert_eq!(total, 1);
+        assert_eq!(items[0].status, "rejected_quota");
+        // 再发 3 次（仍被官方拒）→ 4 条 rejected_quota 计满
+        for _ in 0..3 {
+            let _r: serde_json::Value = client.post(format!("{base}/api/proactive"))
+                .json(&serde_json::json!({"chat_id":VALID_C2C,"content":"再来"})).send().await.unwrap().json().await.unwrap();
+        }
+        let used = state.store.proactive_count(VALID_C2C, 0, i64::MAX);
+        assert_eq!(used, 4, "4 次 rejected_quota 应计满");
+        // 第 5 次：本地配额 400（不再触网）
+        let r = client.post(format!("{base}/api/proactive"))
+            .json(&serde_json::json!({"chat_id":VALID_C2C,"content":"第五条"})).send().await.unwrap();
+        assert_eq!(r.status(), 400, "配额满应本地 400");
+        let t = r.text().await.unwrap();
+        assert!(t.contains("本月额度已用完"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn proactive_post_generic_failure_path() {
+        // 普通 500 → failed（不计入配额）
+        let (send_base, _seen) = spawn_proactive_mock("err500").await;
+        let state = test_state_with_base(Some(&send_base)).await;
+        state.master.store(true, std::sync::atomic::Ordering::SeqCst);
+        state.trial.store(false, std::sync::atomic::Ordering::SeqCst);
+        let base = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+        let r: serde_json::Value = client.post(format!("{base}/api/proactive"))
+            .json(&serde_json::json!({"chat_id":VALID_C2C,"content":"会失败"})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], false);
+        assert!(!r["error"].as_str().unwrap().is_empty());
+        let (total, items) = state.store.proactive_list(10, 0);
+        assert_eq!(total, 1);
+        assert_eq!(items[0].status, "failed");
+        // quota 不计 failed
+        let q: serde_json::Value = reqwest::get(format!("{base}/api/proactive/quota?chat_id={VALID_C2C}"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(q["used"], 0);
+    }
+
+    #[tokio::test]
+    async fn proactive_log_endpoint_paging() {
+        let state = test_state().await;
+        for i in 0..7 {
+            state.store.proactive_insert(VALID_C2C, &format!("m{i}"), "sent", 100 + i);
+        }
+        let base = serve(state).await;
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/proactive/log?limit=3&offset=0"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(body["total"], 7);
+        assert_eq!(body["items"].as_array().unwrap().len(), 3);
+        assert_eq!(body["items"][0]["content"], "m6", "新在前");
     }
 }
