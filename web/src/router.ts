@@ -12,6 +12,7 @@ import StickersView from './views/StickersView.vue'
 import MemoryView from './views/MemoryView.vue'
 import MoodView from './views/MoodView.vue'
 import VoiceView from './views/VoiceView.vue'
+import ProactiveView from './views/ProactiveView.vue'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -20,7 +21,7 @@ export const router = createRouter({
     // 人设
     { path: '/persona/persona', component: PersonaView },
     { path: '/persona/chat', component: PlaceholderView },
-    { path: '/persona/proactive', component: PlaceholderView },
+    { path: '/persona/proactive', component: ProactiveView },
     { path: '/persona/mood', component: MoodView },
     { path: '/persona/memory', component: MemoryView },
     // 表达

@@ -277,3 +277,36 @@ export function testVoice(text: string): Promise<{ ok: boolean; bytes?: number; 
     body: JSON.stringify({ text }),
   })
 }
+
+export interface ProactiveQuota {
+  chat_id: string
+  month: string
+  used: number
+  limit: number
+  remaining: number
+  exhausted: boolean
+}
+
+export interface ProactiveEntry {
+  id: number
+  chat_id: string
+  content: string
+  status: string
+  sent_at: number
+}
+
+export function getProactiveQuota(chatId: string): Promise<ProactiveQuota> {
+  return request<ProactiveQuota>(`/proactive/quota?chat_id=${encodeURIComponent(chatId)}`)
+}
+
+export function sendProactive(chatId: string, content: string): Promise<{ ok: boolean; trial?: boolean; remaining?: number; error?: string }> {
+  return request<{ ok: boolean; trial?: boolean; remaining?: number; error?: string }>('/proactive', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: chatId, content }),
+  })
+}
+
+export function getProactiveLog(limit = 50, offset = 0): Promise<{ total: number; items: ProactiveEntry[] }> {
+  return request<{ total: number; items: ProactiveEntry[] }>(`/proactive/log?limit=${limit}&offset=${offset}`)
+}
