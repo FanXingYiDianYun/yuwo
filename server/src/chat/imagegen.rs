@@ -82,10 +82,11 @@ impl ImageGen for OpenAiImagesGen {
                 // 收到该 400 时用 response_format=url 重试一次，url 形态走下方下载兜底。
                 if msg.contains("response_format must be url") {
                     body["response_format"] = serde_json::Value::String("url".into());
-                    let resp2 = self
-                        .http
-                        .post(&url)
-                        .json(&body)
+                    let mut req2 = self.http.post(&url).json(&body);
+                    if !api_key.trim().is_empty() {
+                        req2 = req2.header("Authorization", format!("Bearer {}", api_key));
+                    }
+                    let resp2 = req2
                         .send()
                         .await
                         .map_err(|e| format!("生图请求失败: {e}"))?;

@@ -456,6 +456,17 @@ impl ConfigRepo {
         let _ = self.set("mood.updated_at", &now.to_string());
     }
 
+    /// 供应商列表（JSON 存 kv："providers.list"）。
+    pub fn providers_get(&self) -> Vec<serde_json::Value> {
+        let raw = self.get("providers.list").unwrap_or_default();
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    /// 供应商列表写入。
+    pub fn providers_set(&self, list: &[serde_json::Value]) {
+        let _ = self.set("providers.list", &serde_json::to_string(list).unwrap_or_default());
+    }
+
     /// 主动消息：插入一条发送记录（status: sent | failed | rejected_quota | trial）。
     pub fn proactive_insert(&self, chat_id: &str, content: &str, status: &str, now: i64) {
         let Ok(conn) = self.conn.lock() else { return };

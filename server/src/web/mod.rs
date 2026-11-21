@@ -172,6 +172,8 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/proactive/log", get(proactive_log))
         .route("/api/persons", get(list_persons))
         .route("/api/image/test", post(image_test))
+        .route("/api/providers", get(list_providers).post(save_providers))
+        .route("/api/providers/bindings", get(get_bindings).put(put_bindings))
         .route("/api/person/{id}", axum::routing::delete(delete_person))
         .with_state(state);
 
@@ -540,6 +542,123 @@ async fn delete_person(
     Json(serde_json::json!({ "ok": state.store.person_delete(id) }))
 }
 
+/// GET /api/providers：供应商列表（api_key 脱敏为 has_api_key）。
+async fn list_providers(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let list = state.store.providers_get();
+    let items: Vec<serde_json::Value> = list
+        .iter()
+        .map(|p| {
+            let mut o = p.clone();
+            let has_key = o["api_key"].as_str().map(|k| !k.is_empty()).unwrap_or(false);
+            o["has_api_key"] = serde_json::Value::Bool(has_key);
+            o.as_object_mut().map(|m| m.remove("api_key"));
+            o
+        })
+        .collect();
+    Json(serde_json::json!({ "items": items }))
+}
+
+/// POST /api/providers：整表保存（覆盖式）。内置 edge-tts（id=builtin-edge-tts）不可删除/改名。
+async fn save_providers(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let Some(items) = body["items"].as_array() else {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "缺少 items".into()));
+    };
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for it in items {
+        let id = it["id"].as_str().unwrap_or("").trim().to_string();
+        let name = it["name"].as_str().unwrap_or("").trim().to_string();
+        let base_url = it["base_url"].as_str().unwrap_or("").trim().to_string();
+        let api_key = it["api_key"].as_str().unwrap_or("").trim().to_string();
+        let context_window = it["context_window"].as_i64().unwrap_or(0);
+        let vision = it["vision"].as_bool().unwrap_or(false);
+        let supports_image_gen = it["supports_image_gen"].as_bool().unwrap_or(false);
+        if id.is_empty() || name.is_empty() {
+            return Err((axum::http::StatusCode::BAD_REQUEST, "id/name 不能为空".into()));
+        }
+        if id == "builtin-edge-tts" {
+            // 内置 TTS 供应商：不可改，原样保留
+            if let Some(orig) = state.store.providers_get().iter().find(|p| p["id"] == "builtin-edge-tts") {
+                out.push(orig.clone());
+            }
+            continue;
+        }
+        // api_key 留空 = 保留原值（编辑时不回显明文）
+        let api_key = if api_key.is_empty() {
+            state
+                .store
+                .providers_get()
+                .iter()
+                .find(|p| p["id"] == id)
+                .and_then(|p| p["api_key"].as_str())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            api_key
+        };
+        out.push(serde_json::json!({
+            "id": id, "name": name, "base_url": base_url, "api_key": api_key,
+            "context_window": context_window, "vision": vision,
+            "supports_image_gen": supports_image_gen,
+        }));
+    }
+    state.store.providers_set(&out);
+    Ok(Json(serde_json::json!({ "ok": true, "items": out.len() })))
+}
+
+/// GET /api/providers/bindings：三类模型当前绑定的供应商 id。
+async fn get_bindings(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "llm": state.store.get("providers.binding.llm").unwrap_or_default(),
+        "image": state.store.get("providers.binding.image").unwrap_or_default(),
+        "tts": "builtin-edge-tts",
+    }))
+}
+
+/// PUT /api/providers/bindings：绑定 llm/image 供应商（tts 固定内置）。
+async fn put_bindings(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let list = state.store.providers_get();
+    let has = |id: &str| list.iter().any(|p| p["id"].as_str() == Some(id)) || id == "builtin-edge-tts";
+    for key in ["llm", "image"] {
+        if let Some(id) = body[key].as_str() {
+            let id = id.trim();
+            if !id.is_empty() && !has(id) {
+                return Err((axum::http::StatusCode::BAD_REQUEST, format!("绑定的供应商不存在: {id}")));
+            }
+            state.store.set(&format!("providers.binding.{key}"), id);
+        }
+    }
+    // 绑定即时生效：llm/image 的 base/key/model 从绑定供应商解析进 cfg（apply_config 重算 llm 客户端）
+    let prev = state.cfg.read().await.clone();
+    let mut next = prev.clone();
+    let list = state.store.providers_get();
+    let find = |id: &str| list.iter().find(|p| p["id"].as_str() == Some(id)).cloned();
+    if let Some(id) = body["llm"].as_str().filter(|s| !s.trim().is_empty())
+        && let Some(p) = find(id.trim()) {
+            next.llm_base_url = p["base_url"].as_str().unwrap_or("").to_string();
+            next.llm_api_key = p["api_key"].as_str().unwrap_or("").to_string();
+            if let Some(m) = body["llm_model"].as_str() {
+                next.llm_model = m.trim().to_string();
+            }
+        }
+    if let Some(id) = body["image"].as_str().filter(|s| !s.trim().is_empty())
+        && let Some(p) = find(id.trim()) {
+            next.image_gen_base_url = p["base_url"].as_str().unwrap_or("").to_string();
+            next.image_gen_model = body["image_model"].as_str().unwrap_or("").trim().to_string();
+            // 生图 key 独立存（providers.api_key 复用进 image_gen 专用 kv，避免覆盖 llm key）
+            if let Some(k) = p["api_key"].as_str() {
+                state.store.set("image_gen_api_key", k);
+            }
+        }
+    state.apply_config(next, &prev).await;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 /// POST /api/image/test {"prompt"}：用当前配置生成（不发送 QQ）。prompt 1..=100 字。
 async fn image_test(
     State(state): State<std::sync::Arc<AppState>>,
@@ -556,12 +675,20 @@ async fn image_test(
     let cfg = state.cfg.read().await.clone();
     let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
     let prompt_cleaned = state.policies.read_cleaning().apply(prompt, &secrets);
-    let base_url = if cfg.image_gen_base_url.trim().is_empty() {
-        cfg.llm_base_url.clone()
-    } else {
-        cfg.image_gen_base_url.clone()
-    };
-    match state.imagegen.generate(&base_url, &cfg.llm_api_key, &cfg.image_gen_model, &prompt_cleaned, &cfg.image_gen_size).await {
+    let mut base_url = cfg.image_gen_base_url.clone();
+    let mut api_key = cfg.llm_api_key.clone();
+    if base_url.trim().is_empty() {
+        let binding = state.store.get("providers.binding.image");
+        if let Some(id) = binding.filter(|s| !s.is_empty())
+            && let Some(p) = state.store.providers_get().iter().find(|p| p["id"].as_str() == Some(&id)) {
+                base_url = p["base_url"].as_str().unwrap_or("").to_string();
+                api_key = p["api_key"].as_str().unwrap_or("").to_string();
+            }
+    }
+    if base_url.trim().is_empty() {
+        base_url = cfg.llm_base_url.clone();
+    }
+    match state.imagegen.generate(&base_url, &api_key, &cfg.image_gen_model, &prompt_cleaned, &cfg.image_gen_size).await {
         Ok(bytes) => Json(serde_json::json!({ "ok": true, "bytes": bytes.len() })),
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
     }

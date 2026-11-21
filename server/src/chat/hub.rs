@@ -343,16 +343,24 @@ impl Hub {
         let cfg = self.state.cfg.read().await.clone();
         let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
         let prompt_cleaned = self.state.policies.read_cleaning().apply(arg, &secrets);
-        // base_url：显式配置优先，空 = 跟随模型端点
-        let base_url = if cfg.image_gen_base_url.trim().is_empty() {
-            cfg.llm_base_url.clone()
-        } else {
-            cfg.image_gen_base_url.clone()
-        };
+        // base/key 解析：显式 image_gen_base_url 优先；否则绑定供应商；再否则跟随 llm
+        let mut base_url = cfg.image_gen_base_url.clone();
+        let mut api_key = cfg.llm_api_key.clone();
+        if base_url.trim().is_empty() {
+            let binding = self.state.store.get("providers.binding.image");
+            if let Some(id) = binding.filter(|s| !s.is_empty())
+                && let Some(p) = self.state.store.providers_get().iter().find(|p| p["id"].as_str() == Some(&id)) {
+                    base_url = p["base_url"].as_str().unwrap_or("").to_string();
+                    api_key = p["api_key"].as_str().unwrap_or("").to_string();
+                }
+        }
+        if base_url.trim().is_empty() {
+            base_url = cfg.llm_base_url.clone();
+        }
         let bytes = match self
             .state
             .imagegen
-            .generate(&base_url, &cfg.llm_api_key, &cfg.image_gen_model, &prompt_cleaned, &cfg.image_gen_size)
+            .generate(&base_url, &api_key, &cfg.image_gen_model, &prompt_cleaned, &cfg.image_gen_size)
             .await
         {
             Ok(b) => b,
