@@ -5,6 +5,112 @@
 
 use base64::Engine as _;
 
+use crate::config::Config;
+
+/// 生图端点解析结果（base/key/model 三元组）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageEndpoint {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+/// 生图端点裁决（纯函数，单一来源；严禁在调用方再内联解析）。
+/// 优先级：
+/// 1) binding 非空且在 providers 中命中 → base/key 取供应商行；model = cfg.image_gen_model 非空用之，
+///    否则该供应商 models 数组第一个非空项，否则空串；
+/// 2) binding 缺失/未命中且 cfg.image_gen_base_url 非空 → (该 base, cfg.llm_api_key, cfg.image_gen_model)
+///    （N 轮语义：key 复用 llm_api_key 的手动覆盖）；
+/// 3) 全空 → (cfg.llm_base_url, cfg.llm_api_key, cfg.image_gen_model)。
+pub fn resolve_image_endpoint(
+    cfg: &Config,
+    providers: &[serde_json::Value],
+    binding: Option<&str>,
+) -> ImageEndpoint {
+    if let Some(id) = binding.map(|s| s.trim()).filter(|s| !s.is_empty())
+        && let Some(p) = providers.iter().find(|p| p["id"].as_str() == Some(id))
+    {
+        let base_url = p["base_url"].as_str().unwrap_or("").to_string();
+        let api_key = p["api_key"].as_str().unwrap_or("").to_string();
+        let model = if cfg.image_gen_model.trim().is_empty() {
+            p["models"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|m| m.as_str())
+                        .find(|m| !m.trim().is_empty())
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .unwrap_or_default()
+        } else {
+            cfg.image_gen_model.clone()
+        };
+        return ImageEndpoint { base_url, api_key, model };
+    }
+    if !cfg.image_gen_base_url.trim().is_empty() {
+        return ImageEndpoint {
+            base_url: cfg.image_gen_base_url.clone(),
+            api_key: cfg.llm_api_key.clone(),
+            model: cfg.image_gen_model.clone(),
+        };
+    }
+    ImageEndpoint {
+        base_url: cfg.llm_base_url.clone(),
+        api_key: cfg.llm_api_key.clone(),
+        model: cfg.image_gen_model.clone(),
+    }
+}
+
+/// LLM 绑定共享应用（main.rs 启动与 put_bindings 热更共用，单一来源）。
+/// 读 providers.binding.llm / llm_model kv → 供应商存在 → 覆写 cfg 的 base/key/model；
+/// 绑定空/供应商不存在 → 不动 + warn。
+pub fn apply_llm_binding(cfg: &mut Config, store: &crate::store::ConfigRepo) {
+    let binding = store.get("providers.binding.llm").unwrap_or_default();
+    if binding.trim().is_empty() {
+        return;
+    }
+    let providers = store.providers_get();
+    let Some(p) = providers.iter().find(|p| p["id"].as_str() == Some(binding.as_str())) else {
+        tracing::warn!("LLM 绑定的供应商不存在: {binding}（保持现有配置）");
+        return;
+    };
+    cfg.llm_base_url = p["base_url"].as_str().unwrap_or("").to_string();
+    cfg.llm_api_key = p["api_key"].as_str().unwrap_or("").to_string();
+    let model_kv = store.get("providers.binding.llm_model").unwrap_or_default();
+    if !model_kv.trim().is_empty() {
+        cfg.llm_model = model_kv;
+    } else if let Some(m) = p["models"]
+        .as_array()
+        .and_then(|a| a.iter().filter_map(|x| x.as_str()).find(|x| !x.trim().is_empty()))
+    {
+        cfg.llm_model = m.to_string();
+    }
+}
+
+/// 启动时 seed 内置供应商（providers 为空时写入 builtin-edge-tts；幂等）。
+pub fn seed_builtin_provider(store: &crate::store::ConfigRepo) {
+    let providers = store.providers_get();
+    if providers.iter().any(|p| p["id"].as_str() == Some("builtin-edge-tts")) {
+        return;
+    }
+    let mut next = providers;
+    next.insert(
+        0,
+        serde_json::json!({
+            "id": "builtin-edge-tts",
+            "name": "Edge TTS（内置）",
+            "base_url": "",
+            "api_key": "",
+            "context_window": 0,
+            "vision": false,
+            "supports_image_gen": false,
+            "models": []
+        }),
+    );
+    store.providers_set(&next);
+}
+
 /// 生图引擎抽象（与 VoiceSynth 同型：手动装箱 future 支持 dyn 分发）。
 pub trait ImageGen: Send + Sync {
     fn generate<'a>(
@@ -294,5 +400,148 @@ mod tests {
             .await
             .expect_err("无 data 应 Err");
         assert!(err.contains("无图片数据"), "{err}");
+    }
+
+    // ---- resolve_image_endpoint 矩阵（O-F1）----
+
+    fn cfg_of(base: &str, key: &str, model: &str, img_base: &str) -> Config {
+        Config {
+            app_id: "a".into(),
+            app_secret: "s".into(),
+            listen_addr: String::new(),
+            data_dir: String::new(),
+            llm_base_url: base.into(),
+            llm_api_key: key.into(),
+            llm_model: "llm-m".into(),
+            owner_openid: String::new(),
+            allow_groups: String::new(),
+            allow_private: String::new(),
+            master_enabled: false,
+            trial_mode: true,
+            sticker_collect_enabled: true,
+            memory_extract_enabled: true,
+            voice_enabled: true,
+            voice_voice: String::new(),
+            voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: img_base.into(),
+            image_gen_model: model.into(),
+            image_gen_size: "1024x1024".into(),
+        }
+    }
+
+    fn provider_row(id: &str, base: &str, key: &str, models: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": id, "base_url": base, "api_key": key,
+            "context_window": 0, "vision": false, "supports_image_gen": true,
+            "models": models,
+        })
+    }
+
+    #[test]
+    fn resolve_binding_hit_uses_provider_key() {
+        // 绑定命中：base/key 取供应商行；cfg.image_gen_model 非空 → 用 cfg 的
+        let cfg = cfg_of("http://llm", "KEY_LLM", "img-model-cfg", "");
+        let providers = vec![provider_row("img1", "http://img1", "KEY_IMG", &["m-a", "m-b"])];
+        let ep = resolve_image_endpoint(&cfg, &providers, Some("img1"));
+        assert_eq!(ep.base_url, "http://img1");
+        assert_eq!(ep.api_key, "KEY_IMG");
+        assert_eq!(ep.model, "img-model-cfg");
+    }
+
+    #[test]
+    fn resolve_binding_hit_model_from_provider_models() {
+        // cfg.image_gen_model 为空 → 取供应商 models 第一个非空项
+        let cfg = cfg_of("http://llm", "KEY_LLM", "", "");
+        let providers = vec![provider_row("img1", "http://img1", "KEY_IMG", &["", "m-first"])];
+        let ep = resolve_image_endpoint(&cfg, &providers, Some("img1"));
+        assert_eq!(ep.model, "m-first");
+    }
+
+    #[test]
+    fn resolve_binding_missing_id_falls_back_to_explicit() {
+        // 绑定指向不存在的 id → 回落分支 2（显式 base + llm key）
+        let cfg = cfg_of("http://llm", "KEY_LLM", "m", "http://explicit");
+        let providers = vec![provider_row("other", "http://other", "K", &[])];
+        let ep = resolve_image_endpoint(&cfg, &providers, Some("no-such"));
+        assert_eq!(ep.base_url, "http://explicit");
+        assert_eq!(ep.api_key, "KEY_LLM");
+        assert_eq!(ep.model, "m");
+    }
+
+    #[test]
+    fn resolve_explicit_base_uses_llm_key() {
+        // 无绑定 + 显式 image_gen_base_url → llm key（N 轮语义保持）
+        let cfg = cfg_of("http://llm", "KEY_LLM", "m", "http://explicit");
+        let ep = resolve_image_endpoint(&cfg, &[], None);
+        assert_eq!(ep.base_url, "http://explicit");
+        assert_eq!(ep.api_key, "KEY_LLM");
+    }
+
+    #[test]
+    fn resolve_all_empty_follows_llm() {
+        // 全空 → 跟随 llm
+        let cfg = cfg_of("http://llm", "KEY_LLM", "m", "");
+        let ep = resolve_image_endpoint(&cfg, &[], None);
+        assert_eq!(ep.base_url, "http://llm");
+        assert_eq!(ep.api_key, "KEY_LLM");
+        assert_eq!(ep.model, "m");
+    }
+
+    // ---- apply_llm_binding（O-F2）----
+
+    #[test]
+    fn apply_llm_binding_overrides_cfg() {
+        let dir = std::env::temp_dir().join(format!("yuwo-apply-llm-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let store = crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        store.providers_set(&[provider_row("prov-llm", "http://prov", "KEY_PROV", &["prov-model"])]);
+        store.set("providers.binding.llm", "prov-llm");
+        store.set("providers.binding.llm_model", "prov-model");
+        let mut cfg = cfg_of("http://llm", "KEY_LLM", "old-model", "");
+        apply_llm_binding(&mut cfg, &store);
+        assert_eq!(cfg.llm_base_url, "http://prov");
+        assert_eq!(cfg.llm_api_key, "KEY_PROV");
+        assert_eq!(cfg.llm_model, "prov-model");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn apply_llm_binding_missing_provider_keeps_cfg() {
+        let dir = std::env::temp_dir().join(format!("yuwo-apply-llm-miss-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let store = crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        store.set("providers.binding.llm", "gone");
+        let mut cfg = cfg_of("http://llm", "KEY_LLM", "old-model", "");
+        apply_llm_binding(&mut cfg, &store);
+        assert_eq!(cfg.llm_base_url, "http://llm");
+        assert_eq!(cfg.llm_api_key, "KEY_LLM");
+        assert_eq!(cfg.llm_model, "llm-m", "供应商不存在 → cfg 完全不动");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn apply_llm_binding_empty_keeps_cfg() {
+        let dir = std::env::temp_dir().join(format!("yuwo-apply-llm-empty-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let store = crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let mut cfg = cfg_of("http://llm", "KEY_LLM", "old-model", "");
+        apply_llm_binding(&mut cfg, &store);
+        assert_eq!(cfg.llm_base_url, "http://llm");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn seed_builtin_provider_idempotent() {
+        let dir = std::env::temp_dir().join(format!("yuwo-seed-builtin-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let store = crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        seed_builtin_provider(&store);
+        seed_builtin_provider(&store);
+        let list = store.providers_get();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], "builtin-edge-tts");
+        assert_eq!(list[0]["name"], "Edge TTS（内置）");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

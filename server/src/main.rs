@@ -43,7 +43,11 @@ async fn async_main(env_cfg: config::Config) {
             return;
         }
     };
-    let cfg = config::Config::effective(&store, &env_cfg);
+    let mut cfg = config::Config::effective(&store, &env_cfg);
+    // LLM 绑定跨重启持久化：启动时按 providers.binding.llm 解析供应商覆盖 base/key/model（O-F2）
+    chat::imagegen::apply_llm_binding(&mut cfg, &store);
+    // 内置供应商 seeding：providers 为空时写入 builtin-edge-tts（幂等）
+    chat::imagegen::seed_builtin_provider(&store);
     let cfg_for_state = cfg.clone();
     tracing::info!("生效配置: master_enabled={} trial_mode={} owner_bound={}", cfg.master_enabled, cfg.trial_mode, !cfg.owner_openid.is_empty());
 

@@ -343,24 +343,13 @@ impl Hub {
         let cfg = self.state.cfg.read().await.clone();
         let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
         let prompt_cleaned = self.state.policies.read_cleaning().apply(arg, &secrets);
-        // base/key 解析：显式 image_gen_base_url 优先；否则绑定供应商；再否则跟随 llm
-        let mut base_url = cfg.image_gen_base_url.clone();
-        let mut api_key = cfg.llm_api_key.clone();
-        if base_url.trim().is_empty() {
-            let binding = self.state.store.get("providers.binding.image");
-            if let Some(id) = binding.filter(|s| !s.is_empty())
-                && let Some(p) = self.state.store.providers_get().iter().find(|p| p["id"].as_str() == Some(&id)) {
-                    base_url = p["base_url"].as_str().unwrap_or("").to_string();
-                    api_key = p["api_key"].as_str().unwrap_or("").to_string();
-                }
-        }
-        if base_url.trim().is_empty() {
-            base_url = cfg.llm_base_url.clone();
-        }
+        // 端点裁决统一走 resolve_image_endpoint（绑定 > 手动覆盖 > 跟随 llm；单一来源）
+        let binding = self.state.store.get("providers.binding.image");
+        let ep = crate::chat::imagegen::resolve_image_endpoint(&cfg, &self.state.store.providers_get(), binding.as_deref());
         let bytes = match self
             .state
             .imagegen
-            .generate(&base_url, &api_key, &cfg.image_gen_model, &prompt_cleaned, &cfg.image_gen_size)
+            .generate(&ep.base_url, &ep.api_key, &ep.model, &prompt_cleaned, &cfg.image_gen_size)
             .await
         {
             Ok(b) => b,
@@ -2501,10 +2490,46 @@ mod tests {
         assert_eq!(state.stats.get().messages_sent, 1);
         // LLM 0 请求
         assert_eq!(llm_seen.lock().unwrap().len(), 0);
+        // 鉴权断言（O-F1）：无绑定 → 用 llm_api_key（test-key-0123456789abcdef）
+        assert_eq!(imgs[0]["auth"], "Bearer test-key-0123456789abcdef", "无绑定时应带 llm key: {}", imgs[0]["auth"]);
         // chatlog 含 [draw]
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
         let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
         assert!(log.contains("[draw]"), "chatlog 应含 [draw] 行: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_draw_bound_provider_key() {
+        // O-F1：绑定生图供应商（key 与 llm 不同）→ images 请求应带供应商的 key
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-draw-bind-{}", std::process::id()));
+        let (llm_base, send_base, _llm_seen, sent) = spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+        )
+        .await;
+        let (state, modules, images_seen, _sent, _llm_seen) =
+            make_draw_state(dir.clone(), llm_base, send_base, "b64", sent, _llm_seen).await;
+        // 预置两个供应商（llm key 与 image key 不同值）+ 绑定 image=prov-img
+        state.store.providers_set(&[
+            serde_json::json!({"id":"prov-llm","name":"LLM","base_url":"http://llm-prov","api_key":"KEY_LLM","context_window":0,"vision":false,"supports_image_gen":false,"models":[]}),
+            serde_json::json!({"id":"prov-img","name":"IMG","base_url": state.cfg.read().await.image_gen_base_url,"api_key":"KEY_IMG","context_window":0,"vision":false,"supports_image_gen":true,"models":["img-model-x"]}),
+        ]);
+        state.store.set("providers.binding.image", "prov-img");
+        // cfg.image_gen_base_url 必须为空（binding 是唯一真相；N 轮曾把 base 写进 cfg——O-F1 修复后不再写）
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "/draw 一只猫"));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        let imgs = images_seen.lock().unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0]["auth"], "Bearer KEY_IMG", "绑定后应带供应商 key: {}", imgs[0]["auth"]);
+        // model 取供应商 models 第一个（cfg.image_gen_model 为空时）
         std::fs::remove_dir_all(&dir).ok();
     }
 

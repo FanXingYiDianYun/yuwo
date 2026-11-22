@@ -174,6 +174,9 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/image/test", post(image_test))
         .route("/api/providers", get(list_providers).post(save_providers))
         .route("/api/providers/bindings", get(get_bindings).put(put_bindings))
+        .route("/api/providers/export", get(export_providers))
+        .route("/api/providers/import", post(import_providers))
+        .route("/api/providers/{id}/test", post(test_provider))
         .route("/api/person/{id}", axum::routing::delete(delete_person))
         .with_state(state);
 
@@ -584,9 +587,19 @@ async fn save_providers(
             return Err((axum::http::StatusCode::BAD_REQUEST, "id/name 不能为空".into()));
         }
         if id == "builtin-edge-tts" {
-            // 内置 TTS 供应商：不可改，原样保留
-            if let Some(orig) = state.store.providers_get().iter().find(|p| p["id"] == "builtin-edge-tts") {
-                out.push(orig.clone());
+            // 内置 TTS 供应商：不可删改。提交里出现时强制写回规范行（无则补种），名称/参数一律忽略
+            let canonical = serde_json::json!({
+                "id": "builtin-edge-tts",
+                "name": "Edge TTS（内置）",
+                "base_url": "",
+                "api_key": "",
+                "context_window": 0,
+                "vision": false,
+                "supports_image_gen": false,
+                "models": []
+            });
+            if !out.iter().any(|x| x["id"] == "builtin-edge-tts") {
+                out.push(canonical);
             }
             continue;
         }
@@ -647,30 +660,106 @@ async fn put_bindings(
             let _ = state.store.set(&format!("providers.binding.{key}"), m.trim());
         }
     }
-    // 绑定即时生效：llm/image 的 base/key/model 从绑定供应商解析进 cfg（apply_config 重算 llm 客户端）
+    // 绑定即时生效（llm）：cfg 从绑定供应商解析（apply_llm_binding 单一来源）→ apply_config 重算 llm 客户端。
+    // image 绑定不写 cfg（运行时由 resolve_image_endpoint 每次按 binding kv 裁决；binding 是唯一真相）。
+    // llm 解绑（空串）→ 以 effective() 为底重建（回落 env/上次保存值），binding 已清 → apply_llm_binding 不覆盖。
     let prev = state.cfg.read().await.clone();
-    let mut next = prev.clone();
-    let list = state.store.providers_get();
-    let find = |id: &str| list.iter().find(|p| p["id"].as_str() == Some(id)).cloned();
-    if let Some(id) = body["llm"].as_str().filter(|s| !s.trim().is_empty())
-        && let Some(p) = find(id.trim()) {
-            next.llm_base_url = p["base_url"].as_str().unwrap_or("").to_string();
-            next.llm_api_key = p["api_key"].as_str().unwrap_or("").to_string();
-            if let Some(m) = body["llm_model"].as_str() {
-                next.llm_model = m.trim().to_string();
-            }
-        }
-    if let Some(id) = body["image"].as_str().filter(|s| !s.trim().is_empty())
-        && let Some(p) = find(id.trim()) {
-            next.image_gen_base_url = p["base_url"].as_str().unwrap_or("").to_string();
-            next.image_gen_model = body["image_model"].as_str().unwrap_or("").trim().to_string();
-            // 生图 key 独立存（providers.api_key 复用进 image_gen 专用 kv，避免覆盖 llm key）
-            if let Some(k) = p["api_key"].as_str() {
-                let _ = state.store.set("image_gen_api_key", k);
-            }
-        }
+    let mut next = if body["llm"].as_str().map(|s| s.trim().is_empty()).unwrap_or(false) {
+        let env_cfg = crate::config::Config::from_env();
+        crate::config::Config::effective(&state.store, &env_cfg)
+    } else {
+        prev.clone()
+    };
+    crate::chat::imagegen::apply_llm_binding(&mut next, &state.store);
     state.apply_config(next, &prev).await;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// POST /api/providers/{id}/test：按供应商标注探测连通性（15s 超时；单 id 单次）。
+async fn test_provider(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Json<serde_json::Value> {
+    let providers = state.store.providers_get();
+    let Some(p) = providers.iter().find(|p| p["id"].as_str() == Some(&id)) else {
+        return Json(serde_json::json!({ "ok": false, "error": "供应商不存在" }));
+    };
+    let base = p["base_url"].as_str().unwrap_or("").trim_end_matches('/').to_string();
+    let key = p["api_key"].as_str().unwrap_or("").to_string();
+    let models: Vec<String> = p["models"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let supports_image = p["supports_image_gen"].as_bool().unwrap_or(false);
+    let started = std::time::Instant::now();
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .expect("provider test client");
+    let result: Result<axum::http::StatusCode, String> = if base.is_empty() {
+        Err("base_url 为空（内置供应商无需测试）".to_string())
+    } else if supports_image {
+        // images 探测
+        let mut body = serde_json::json!({ "prompt": "ping", "n": 1, "size": "1024x1024", "response_format": "url" });
+        if let Some(m) = models.first() {
+            body["model"] = serde_json::Value::String(m.clone());
+        }
+        let mut req = http.post(format!("{base}/v1/images/generations")).json(&body);
+        if !key.is_empty() {
+            req = req.header("Authorization", format!("Bearer {key}"));
+        }
+        req.send().await.map(|r| r.status()).map_err(|e| e.to_string())
+    } else if !models.is_empty() {
+        // chat completions 探测（model 取 models 第一个）
+        let mut req = http
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": models[0],
+                "messages": [{ "role": "user", "content": "ping" }],
+                "stream": false,
+            }));
+        if !key.is_empty() {
+            req = req.header("Authorization", format!("Bearer {key}"));
+        }
+        req.send().await.map(|r| r.status()).map_err(|e| e.to_string())
+    } else {
+        // 无标注：GET 根路径判可达
+        http.get(&base).send().await.map(|r| r.status()).map_err(|e| e.to_string())
+    };
+    let latency = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(st) if st.is_success() => Json(serde_json::json!({ "ok": true, "latency_ms": latency })),
+        Ok(st) => {
+            let brief = format!("HTTP {st}");
+            Json(serde_json::json!({ "ok": false, "error": brief }))
+        }
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": format!("{e}") })),
+    }
+}
+
+/// GET /api/providers/export：下载 JSON 附件（含明文 api_key；本机自用迁移必需，严禁日志打印内容）。
+async fn export_providers(State(state): State<std::sync::Arc<AppState>>) -> axum::response::Response {
+    let list = state.store.providers_get();
+    let body = serde_json::to_string_pretty(&serde_json::json!({ "items": list })).unwrap_or_default();
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"yuwo-providers.json\"",
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// POST /api/providers/import：导入（复用 save_providers 校验逻辑覆盖写入）。
+async fn import_providers(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    save_providers(State(state), Json(body)).await
 }
 
 /// POST /api/image/test {"prompt"}：用当前配置生成（不发送 QQ）。prompt 1..=100 字。
@@ -689,20 +778,10 @@ async fn image_test(
     let cfg = state.cfg.read().await.clone();
     let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
     let prompt_cleaned = state.policies.read_cleaning().apply(prompt, &secrets);
-    let mut base_url = cfg.image_gen_base_url.clone();
-    let mut api_key = cfg.llm_api_key.clone();
-    if base_url.trim().is_empty() {
-        let binding = state.store.get("providers.binding.image");
-        if let Some(id) = binding.filter(|s| !s.is_empty())
-            && let Some(p) = state.store.providers_get().iter().find(|p| p["id"].as_str() == Some(&id)) {
-                base_url = p["base_url"].as_str().unwrap_or("").to_string();
-                api_key = p["api_key"].as_str().unwrap_or("").to_string();
-            }
-    }
-    if base_url.trim().is_empty() {
-        base_url = cfg.llm_base_url.clone();
-    }
-    match state.imagegen.generate(&base_url, &api_key, &cfg.image_gen_model, &prompt_cleaned, &cfg.image_gen_size).await {
+    // 端点裁决统一走 resolve_image_endpoint（绑定 > 手动覆盖 > 跟随 llm；单一来源）
+    let binding = state.store.get("providers.binding.image");
+    let ep = crate::chat::imagegen::resolve_image_endpoint(&cfg, &state.store.providers_get(), binding.as_deref());
+    match state.imagegen.generate(&ep.base_url, &ep.api_key, &ep.model, &prompt_cleaned, &cfg.image_gen_size).await {
         Ok(bytes) => Json(serde_json::json!({ "ok": true, "bytes": bytes.len() })),
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
     }
@@ -1656,5 +1735,215 @@ mod tests {
         let body: serde_json::Value = reqwest::get(format!("{base}/api/persons"))
             .await.unwrap().json().await.unwrap();
         assert_eq!(body["total"], 2);
+    }
+
+    #[tokio::test]
+    async fn providers_save_desensitize_and_keep_key() {
+        // O-F3：脱敏回显（has_api_key、无明文）；api_key 留空 = 保留原值；builtin 不可删改；空 id/name → 400
+        let state = test_state().await;
+        let base = serve(state).await;
+        let client = reqwest::Client::new();
+        // 首存：带 key
+        let r: serde_json::Value = client.post(format!("{base}/api/providers"))
+            .json(&serde_json::json!({ "items": [
+                { "id": "p1", "name": "P1", "base_url": "http://p1", "api_key": "KEY_P1", "context_window": 1, "vision": false, "supports_image_gen": false, "models": [] },
+                { "id": "builtin-edge-tts", "name": "试图改名", "base_url": "http://x", "api_key": "X", "context_window": 0, "vision": false, "supports_image_gen": false, "models": [] }
+            ]}))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        // GET：脱敏
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/providers")).await.unwrap().json().await.unwrap();
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "builtin-edge-tts 应被保留");
+        let p1 = items.iter().find(|x| x["id"] == "p1").unwrap();
+        assert_eq!(p1["has_api_key"], true);
+        assert!(p1.get("api_key").is_none(), "响应不得含明文 key");
+        let builtin = items.iter().find(|x| x["id"] == "builtin-edge-tts").unwrap();
+        assert_eq!(builtin["name"], "Edge TTS（内置）", "builtin 不可改名");
+        assert_eq!(builtin["base_url"], "", "builtin 不可改 base_url");
+        // 二存：p1 api_key 留空 → 保留原值
+        let r: serde_json::Value = client.post(format!("{base}/api/providers"))
+            .json(&serde_json::json!({ "items": [
+                { "id": "p1", "name": "P1", "base_url": "http://p1", "api_key": "", "context_window": 1, "vision": false, "supports_image_gen": false, "models": [] }
+            ]}))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/providers")).await.unwrap().json().await.unwrap();
+        let p1 = body["items"].as_array().unwrap().iter().find(|x| x["id"] == "p1").unwrap();
+        assert_eq!(p1["has_api_key"], true, "留空应保留原 key");
+        // 空 name → 400
+        let resp = client.post(format!("{base}/api/providers"))
+            .json(&serde_json::json!({ "items": [ { "id": "p2", "name": "", "base_url": "", "api_key": "", "context_window": 0, "vision": false, "supports_image_gen": false, "models": [] } ]}))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn providers_bindings_hot_apply_and_400() {
+        // O-F3：llm 绑定后 cfg 热更（base/key 变化）；绑定不存在 id → 400；image 绑定不污染 cfg.image_gen_base_url
+        let state = test_state().await;
+        state.store.providers_set(&[
+            serde_json::json!({"id":"prov-a","name":"A","base_url":"http://prov-a","api_key":"KEY_A","context_window":0,"vision":false,"supports_image_gen":true,"models":["ma"]}),
+        ]);
+        let base = serve(state).await;
+        let client = reqwest::Client::new();
+        // 绑定 llm=prov-a → cfg 热更
+        let r: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "llm": "prov-a", "llm_model": "ma" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let cfg: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(cfg["llm_base_url"], "http://prov-a", "llm 绑定应热更 base");
+        assert_eq!(cfg["llm_model"], "ma");
+        // has_llm_api_key 仍为 true（key 来自供应商）
+        assert_eq!(cfg["has_llm_api_key"], true);
+        // 绑定 image=prov-a → binding kv 正确，cfg.image_gen_base_url 不被污染（O-F1：binding 是唯一真相）
+        let r: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "image": "prov-a", "image_model": "ma" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let b: serde_json::Value = reqwest::get(format!("{base}/api/providers/bindings")).await.unwrap().json().await.unwrap();
+        assert_eq!(b["image"], "prov-a");
+        assert_eq!(b["image_model"], "ma");
+        // 绑定不存在 id → 400
+        let resp = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "llm": "no-such" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn image_test_endpoint_paths() {
+        // O-F3：image/test ok（mock images）/100 字上限/出站 prompt 含 [已脱敏]
+        let state = test_state().await;
+        // mock images 端点
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen2 = std::sync::Arc::clone(&seen);
+        let images_app = Router::new().route(
+            "/v1/images/generations",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let seen = std::sync::Arc::clone(&seen2);
+                async move {
+                    seen.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "data": [ { "b64_json": "" } ] }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let images_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, images_app).await.unwrap() });
+        state.cfg.write().await.image_gen_base_url = format!("http://{images_addr}");
+        let base = serve(state).await;
+        let client = reqwest::Client::new();
+        // ok 路径（带 secret 的 prompt → 出站应脱敏）；secret 取 test_state 预置的 app_secret
+        let secret = "SEC1";
+        let r: serde_json::Value = client.post(format!("{base}/api/image/test"))
+            .json(&serde_json::json!({ "prompt": format!("画一只猫 {secret}") }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        let req_body = seen.lock().unwrap().last().unwrap()["prompt"].as_str().unwrap().to_string();
+        assert!(req_body.contains("[已脱敏]"), "出站 prompt 应脱敏: {req_body}");
+        assert!(!req_body.contains(secret), "出站 prompt 不得含明文 secret");
+        // 100 字上限
+        let long = "字".repeat(101);
+        let r: serde_json::Value = client.post(format!("{base}/api/image/test"))
+            .json(&serde_json::json!({ "prompt": long }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("100"));
+        // 空 prompt
+        let r: serde_json::Value = client.post(format!("{base}/api/image/test"))
+            .json(&serde_json::json!({ "prompt": "  " }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn providers_unbind_falls_back() {
+        // 4.1 解绑：llm 传空串 = 清除绑定 kv；cfg 回落（binding 清空后 llm base 回 effective 值）
+        let state = test_state().await;
+        state.store.providers_set(&[
+            serde_json::json!({"id":"prov-a","name":"A","base_url":"http://prov-a","api_key":"KEY_A","context_window":0,"vision":false,"supports_image_gen":true,"models":["ma"]}),
+        ]);
+        let base = serve(state).await;
+        let client = reqwest::Client::new();
+        // 先绑定
+        let _: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "llm": "prov-a" }))
+            .send().await.unwrap().json().await.unwrap();
+        let cfg: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(cfg["llm_base_url"], "http://prov-a");
+        // 解绑（llm 空串）
+        let _: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "llm": "" }))
+            .send().await.unwrap().json().await.unwrap();
+        let b: serde_json::Value = reqwest::get(format!("{base}/api/providers/bindings")).await.unwrap().json().await.unwrap();
+        assert_eq!(b["llm"], "", "解绑后 binding 应为空");
+        // cfg 回落：解绑后 llm_base_url 不再是 prov-a
+        let cfg: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_ne!(cfg["llm_base_url"], "http://prov-a", "解绑后应回落");
+    }
+
+    #[tokio::test]
+    async fn providers_test_endpoint_mock() {
+        // 4.1 test 端点：chat 探测 ok / 401 / 不可达 三形态
+        let state = test_state().await;
+        let ok_app = Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async { Json(serde_json::json!({ "choices": [] })) }),
+        );
+        let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(ok_listener, ok_app).await.unwrap() });
+        let unauth_app = Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async { (axum::http::StatusCode::UNAUTHORIZED, "bad key") }),
+        );
+        let unauth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unauth_addr = unauth_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(unauth_listener, unauth_app).await.unwrap() });
+        state.store.providers_set(&[
+            serde_json::json!({"id":"pok","name":"OK","base_url":format!("http://{ok_addr}"),"api_key":"k","context_window":0,"vision":false,"supports_image_gen":false,"models":["m1"]}),
+            serde_json::json!({"id":"p401","name":"UNAUTH","base_url":format!("http://{unauth_addr}"),"api_key":"bad","context_window":0,"vision":false,"supports_image_gen":false,"models":["m1"]}),
+            serde_json::json!({"id":"pdead","name":"DEAD","base_url":"http://127.0.0.1:1","api_key":"k","context_window":0,"vision":false,"supports_image_gen":false,"models":["m1"]}),
+        ]);
+        let base = serve(state).await;
+        let client = reqwest::Client::new();
+        let r: serde_json::Value = client.post(format!("{base}/api/providers/pok/test"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(r["latency_ms"].as_u64().is_some());
+        let r: serde_json::Value = client.post(format!("{base}/api/providers/p401/test"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("401"), "{r}");
+        let r: serde_json::Value = client.post(format!("{base}/api/providers/pdead/test"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn providers_import_export_roundtrip() {
+        // 4.1 导入（合法/非法）+ 导出（含明文 key，Content-Disposition）
+        let state = test_state().await;
+        let base = serve(state).await;
+        let client = reqwest::Client::new();
+        // 非法：缺 name → 400
+        let resp = client.post(format!("{base}/api/providers/import"))
+            .json(&serde_json::json!({ "items": [ { "id": "x", "base_url": "http://x", "api_key": "", "context_window": 0, "vision": false, "supports_image_gen": false, "models": [] } ]}))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // 合法导入
+        let r: serde_json::Value = client.post(format!("{base}/api/providers/import"))
+            .json(&serde_json::json!({ "items": [ { "id": "imp1", "name": "Imported", "base_url": "http://imp", "api_key": "KEY_IMP", "context_window": 8, "vision": false, "supports_image_gen": false, "models": [] } ]}))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        // 导出：附件头 + 明文 key（决策 2：本机自用迁移必需）
+        let resp = reqwest::get(format!("{base}/api/providers/export")).await.unwrap();
+        assert!(resp.headers()["content-disposition"].to_str().unwrap().contains("yuwo-providers.json"));
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let items = body["items"].as_array().unwrap();
+        let imp1 = items.iter().find(|x| x["id"] == "imp1").unwrap();
+        assert_eq!(imp1["api_key"], "KEY_IMP", "导出应含明文 key（迁移必需）");
     }
 }
