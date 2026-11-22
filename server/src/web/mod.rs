@@ -630,7 +630,7 @@ async fn put_bindings(
             if !id.is_empty() && !has(id) {
                 return Err((axum::http::StatusCode::BAD_REQUEST, format!("绑定的供应商不存在: {id}")));
             }
-            state.store.set(&format!("providers.binding.{key}"), id);
+            let _ = state.store.set(&format!("providers.binding.{key}"), id);
         }
     }
     // 绑定即时生效：llm/image 的 base/key/model 从绑定供应商解析进 cfg（apply_config 重算 llm 客户端）
@@ -652,7 +652,7 @@ async fn put_bindings(
             next.image_gen_model = body["image_model"].as_str().unwrap_or("").trim().to_string();
             // 生图 key 独立存（providers.api_key 复用进 image_gen 专用 kv，避免覆盖 llm key）
             if let Some(k) = p["api_key"].as_str() {
-                state.store.set("image_gen_api_key", k);
+                let _ = state.store.set("image_gen_api_key", k);
             }
         }
     state.apply_config(next, &prev).await;

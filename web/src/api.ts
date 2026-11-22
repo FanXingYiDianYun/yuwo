@@ -347,3 +347,44 @@ export function testImage(prompt: string): Promise<{ ok: boolean; bytes?: number
     body: JSON.stringify({ prompt }),
   })
 }
+
+export interface Provider {
+  id: string
+  name: string
+  base_url: string
+  api_key?: string
+  has_api_key?: boolean
+  context_window: number
+  vision: boolean
+  supports_image_gen: boolean
+}
+
+export interface ProviderBindings {
+  llm: string
+  image: string
+  tts: string
+}
+
+export function getProviders(): Promise<{ items: Provider[] }> {
+  return request<{ items: Provider[] }>('/providers')
+}
+
+export function saveProviders(items: Provider[]): Promise<{ ok: boolean; items: number }> {
+  return request<{ ok: boolean; items: number }>('/providers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items }),
+  })
+}
+
+export function getProviderBindings(): Promise<ProviderBindings> {
+  return request<ProviderBindings>('/providers/bindings')
+}
+
+export function putProviderBindings(b: { llm?: string; image?: string; llm_model?: string }): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>('/providers/bindings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(b),
+  })
+}

@@ -1,49 +1,83 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { getConfig, testLlm, putConfig, type ConfigView, type LlmTestResult } from '../api'
+import { Plus, Trash2 } from 'lucide-vue-next'
+import {
+  getProviderBindings,
+  getProviders,
+  putProviderBindings,
+  saveProviders,
+  testLlm,
+  type Provider,
+} from '../api'
 import { toast } from '../components/toast'
 import FormField from '../components/FormField.vue'
 
-const cfg = ref<ConfigView | null>(null)
-const baseUrl = ref('')
-const model = ref('')
-const apiKey = ref('')
-const testing = ref(false)
-const testResult = ref<LlmTestResult | null>(null)
+const providers = ref<Provider[]>([])
+const bindings = ref<{ llm: string; image: string; tts: string }>({ llm: '', image: '', tts: '' })
+const loading = ref(true)
+const dirty = ref(false)
 
-const dirty = computed(() => {
-  if (!cfg.value) return false
-  return baseUrl.value !== cfg.value.llm_base_url || model.value !== cfg.value.llm_model || apiKey.value !== ''
-})
+function touch() {
+  dirty.value = true
+}
 
 async function load() {
+  loading.value = true
   try {
-    cfg.value = await getConfig()
-    baseUrl.value = cfg.value.llm_base_url
-    model.value = cfg.value.llm_model
-    apiKey.value = ''
-  } catch { /* toast 已提示 */ }
+    const [items, b] = await Promise.all([getProviders(), getProviderBindings()])
+    providers.value = items.items
+    bindings.value = b
+    dirty.value = false
+  } catch { /* toast 已提示 */ } finally {
+    loading.value = false
+  }
+}
+
+async function addProvider() {
+  const id = `provider-${providers.value.length + 1}-${Date.now() % 10000}`
+  providers.value = [
+    ...providers.value,
+    { id, name: '新供应商', base_url: '', api_key: '', context_window: 0, vision: false, supports_image_gen: false },
+  ]
+  touch()
+}
+
+async function removeProvider(idx: number) {
+  const p = providers.value[idx]
+  if (p.id === 'builtin-edge-tts') {
+    toast('内置 Edge TTS 供应商不可删除', false)
+    return
+  }
+  providers.value = providers.value.filter((_, i) => i !== idx)
+  touch()
 }
 
 async function save() {
   try {
-    const patch: Record<string, string> = { llm_base_url: baseUrl.value, llm_model: model.value }
-    if (apiKey.value !== '') patch.llm_api_key = apiKey.value
-    cfg.value = await putConfig(patch)
-    apiKey.value = ''
+    await saveProviders(providers.value)
+    await load()
+    toast('已保存')
+  } catch { /* toast 已提示 */ }
+}
+
+async function saveBindings() {
+  try {
+    await putProviderBindings({ llm: bindings.value.llm, image: bindings.value.image })
+    await load()
     toast('已保存')
   } catch { /* toast 已提示 */ }
 }
 
 async function runTest() {
-  testing.value = true
-  testResult.value = null
   try {
-    testResult.value = await testLlm()
-  } catch { /* toast 已提示 */ } finally {
-    testing.value = false
-  }
+    const r = await testLlm()
+    if (r.ok) toast(`连通正常：${r.model} · ${r.latency_ms}ms`)
+    else toast(`失败：${r.error}`, false)
+  } catch { /* toast 已提示 */ }
 }
+
+const llmCandidates = computed(() => providers.value)
+const imageCandidates = computed(() => providers.value.filter((p) => p.supports_image_gen))
 
 onMounted(load)
 </script>
@@ -51,25 +85,82 @@ onMounted(load)
 <template>
   <div>
     <h1 class="page-title">模型</h1>
-    <div class="card">
-      <FormField label="Base URL" help="OpenAI 兼容端点（尾斜杠自动归一化）">
-        <input v-model="baseUrl" class="input" />
-      </FormField>
-      <FormField label="模型名">
-        <input v-model="model" class="input" />
-      </FormField>
-      <FormField label="API Key" help="留空不修改">
-        <input v-model="apiKey" type="password" class="input" placeholder="留空不修改" />
-      </FormField>
-      <div class="actions">
-        <button class="btn btn-primary" :disabled="!dirty" @click="save">保存</button>
-        <button class="btn btn-secondary" :disabled="testing" @click="runTest">测试连通</button>
+
+    <div class="card" style="margin-bottom: 12px">
+      <div class="card-title-row">
+        <div class="card-title">供应商</div>
+        <button class="btn btn-secondary" @click="addProvider">
+          <Plus :size="14" style="margin-right: 4px" />新增
+        </button>
       </div>
-      <div v-if="testResult" class="result" :class="{ bad: !testResult.ok }">
-        <template v-if="testResult.ok">
-          连通正常：{{ testResult.model }} · {{ testResult.latency_ms }}ms · {{ testResult.reply_preview }}
-        </template>
-        <template v-else>失败：{{ testResult.error }}</template>
+      <div class="hint" style="margin-bottom: 12px">
+        供应商 = OpenAI 兼容端点（base_url + api_key）。可标注上下文窗口与是否视觉模型；supports_image_gen 为 true 才可被生图绑定。内置 Edge TTS 供应商不可删除。
+      </div>
+
+      <div v-for="(p, idx) in providers" :key="p.id" class="provider-row">
+        <div class="provider-grid">
+          <FormField label="ID">
+            <input v-model="p.id" class="input" :disabled="p.id === 'builtin-edge-tts'" @input="touch" />
+          </FormField>
+          <FormField label="名称">
+            <input v-model="p.name" class="input" @input="touch" />
+          </FormField>
+          <FormField label="Base URL">
+            <input v-model="p.base_url" class="input" placeholder="https://api.example.com" @input="touch" />
+          </FormField>
+          <FormField label="API Key" help="留空不修改">
+            <input v-model="p.api_key" type="password" class="input" :placeholder="p.has_api_key ? '已设置（留空不修改）' : ''" @input="touch" />
+          </FormField>
+          <FormField label="上下文窗口">
+            <input v-model.number="p.context_window" type="number" class="input" @input="touch" />
+          </FormField>
+          <div class="check-row">
+            <label class="check"><input v-model="p.vision" type="checkbox" @change="touch" /> 视觉模型</label>
+            <label class="check"><input v-model="p.supports_image_gen" type="checkbox" @change="touch" /> 支持生图</label>
+          </div>
+        </div>
+        <button class="btn btn-danger-outline small" @click="removeProvider(idx)">
+          <Trash2 :size="13" style="margin-right: 4px" />删除
+        </button>
+      </div>
+
+      <div class="actions">
+        <button class="btn btn-primary" :disabled="!dirty" @click="save">保存供应商</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom: 12px">
+      <div class="card-title">模型绑定</div>
+      <div class="hint" style="margin-bottom: 12px">
+        对话（LLM）与生图分别绑定到哪个供应商；TTS 固定使用内置 Edge TTS（微软免费端点，无需密钥）。
+      </div>
+      <div class="bind-grid">
+        <FormField label="对话模型（LLM）">
+          <select v-model="bindings.llm" class="input" @change="touch">
+            <option value="">（未绑定）</option>
+            <option v-for="p in llmCandidates" :key="p.id" :value="p.id">{{ p.name }}（{{ p.id }}）</option>
+          </select>
+        </FormField>
+        <FormField label="生图">
+          <select v-model="bindings.image" class="input" @change="touch">
+            <option value="">（未绑定）</option>
+            <option v-for="p in imageCandidates" :key="p.id" :value="p.id">{{ p.name }}（{{ p.id }}）</option>
+          </select>
+        </FormField>
+        <FormField label="TTS">
+          <input class="input" value="内置 Edge TTS（builtin-edge-tts）" disabled />
+        </FormField>
+      </div>
+      <div class="actions">
+        <button class="btn btn-primary" :disabled="!dirty" @click="saveBindings">保存绑定</button>
+        <button class="btn btn-secondary" @click="runTest">测试对话连通</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">旧版直连配置（兼容）</div>
+      <div class="hint">
+        当前对话/生图的 base_url 与 key 若在下方填写，会直接写入全局配置；推荐改用上方供应商与绑定管理。此表单保留兼容。
       </div>
     </div>
   </div>
@@ -77,11 +168,31 @@ onMounted(load)
 
 <style scoped>
 .page-title { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
-.actions { display: flex; gap: 8px; }
-.result {
-  margin-top: 12px;
-  font-size: var(--font-13);
-  color: var(--text-2);
+.card-title { font-size: var(--font-14); font-weight: 600; }
+.card-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
 }
-.result.bad { color: var(--danger); }
+.hint { font-size: var(--font-13); color: var(--text-2); }
+.provider-row {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  margin-bottom: 10px;
+}
+.provider-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 16px;
+}
+.bind-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0 16px;
+}
+.check-row { display: flex; gap: 16px; align-items: center; padding-top: 26px; }
+.check { font-size: var(--font-13); color: var(--text-2); display: flex; align-items: center; gap: 6px; }
+.actions { display: flex; gap: 8px; margin-top: 10px; }
 </style>
