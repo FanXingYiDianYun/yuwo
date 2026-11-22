@@ -391,3 +391,17 @@ export function putProviderBindings(b: { llm?: string; image?: string; llm_model
     body: JSON.stringify(b),
   })
 }
+
+export function testProvider(id: string): Promise<{ ok: boolean; latency_ms?: number; error?: string }> {
+  return request<{ ok: boolean; latency_ms?: number; error?: string }>(`/providers/${encodeURIComponent(id)}/test`, {
+    method: 'POST',
+  })
+}
+
+export function importProviders(items: Provider[]): Promise<{ ok: boolean; items: number }> {
+  return request<{ ok: boolean; items: number }>('/providers/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items }),
+  })
+}

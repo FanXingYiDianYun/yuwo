@@ -95,7 +95,7 @@ onMounted(load)
         </span>
       </div>
 
-      <FormField label="端点地址" help="OpenAI 兼容 /v1/images/generations 的基址；留空时使用模型页的端点与密钥">
+      <FormField label="端点地址" help="OpenAI 兼容 /v1/images/generations 的基址；绑定生图供应商时优先使用绑定，此处为未绑定时的手动覆盖">
         <input v-model="baseUrl" class="input" placeholder="留空跟随模型端点" />
       </FormField>
 

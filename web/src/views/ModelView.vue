@@ -4,9 +4,11 @@ import { Plus, Trash2 } from 'lucide-vue-next'
 import {
   getProviderBindings,
   getProviders,
+  importProviders,
   putProviderBindings,
   saveProviders,
   testLlm,
+  testProvider,
   type Provider,
 } from '../api'
 import { toast } from '../components/toast'
@@ -22,6 +24,8 @@ const bindings = ref<{ llm: string; image: string; tts: string; llm_model: strin
 })
 const loading = ref(true)
 const dirty = ref(false)
+const testingId = ref('')
+const testResult = ref<{ id: string; ok: boolean; text: string } | null>(null)
 
 function touch() {
   dirty.value = true
@@ -103,6 +107,52 @@ function modelsOf(id: string): string[] {
   return providers.value.find((p) => p.id === id)?.models ?? []
 }
 
+function badgeOf(id: string): string[] {
+  const badges: string[] = []
+  if (bindings.value.llm === id) badges.push('对话')
+  if (bindings.value.image === id) badges.push('生图')
+  if (id === 'builtin-edge-tts') badges.push('语音')
+  return badges
+}
+
+async function runProviderTest(p: Provider) {
+  testingId.value = p.id
+  testResult.value = null
+  try {
+    const r = await testProvider(p.id)
+    testResult.value = r.ok
+      ? { id: p.id, ok: true, text: `连通正常 · ${r.latency_ms}ms` }
+      : { id: p.id, ok: false, text: r.error || '测试失败' }
+  } catch { /* toast 已提示 */ } finally {
+    testingId.value = ''
+  }
+}
+
+async function exportProviders() {
+  window.open('/api/providers/export')
+}
+
+async function onImportFile(e: Event) {
+  const file = (e.target as HTMLInputElement).files?.[0]
+  if (!file) return
+  try {
+    const text = await file.text()
+    const parsed = JSON.parse(text)
+    const items = Array.isArray(parsed?.items) ? parsed.items : null
+    if (!items) {
+      toast('导入文件格式不正确（缺少 items）', false)
+      return
+    }
+    const r = await importProviders(items)
+    toast(`已导入 ${r.items} 个供应商`)
+    await load()
+  } catch (err) {
+    toast(`导入失败：${String(err)}`, false)
+  } finally {
+    (e.target as HTMLInputElement).value = ''
+  }
+}
+
 const llmCandidates = computed(() => providers.value)
 const imageCandidates = computed(() => providers.value.filter((p) => p.supports_image_gen))
 
@@ -116,15 +166,33 @@ onMounted(load)
     <div class="card" style="margin-bottom: 12px">
       <div class="card-title-row">
         <div class="card-title">供应商</div>
-        <button class="btn btn-secondary" @click="addProvider">
-          <Plus :size="14" style="margin-right: 4px" />新增
-        </button>
+        <div style="display: flex; gap: 8px">
+          <button class="btn btn-secondary" @click="exportProviders">导出</button>
+          <label class="btn btn-secondary" style="cursor: pointer">
+            导入
+            <input type="file" accept="application/json" style="display: none" @change="onImportFile" />
+          </label>
+          <button class="btn btn-secondary" @click="addProvider">
+            <Plus :size="14" style="margin-right: 4px" />新增
+          </button>
+        </div>
       </div>
       <div class="hint" style="margin-bottom: 12px">
         供应商 = OpenAI 兼容端点（base_url + api_key）。可标注上下文窗口与是否视觉模型；supports_image_gen 为 true 才可被生图绑定。内置 Edge TTS 供应商不可删除。
       </div>
 
       <div v-for="(p, idx) in providers" :key="p.id" class="provider-row">
+        <div class="provider-head">
+          <span class="badges">
+            <span v-for="b in badgeOf(p.id)" :key="b" class="badge">{{ b }}</span>
+          </span>
+          <button class="btn btn-secondary small" :disabled="testingId === p.id" @click="runProviderTest(p)">
+            {{ testingId === p.id ? '测试中…' : '测试' }}
+          </button>
+        </div>
+        <div v-if="testResult && testResult.id === p.id" class="test-line" :class="{ bad: !testResult.ok }">
+          {{ testResult.text }}
+        </div>
         <div class="provider-grid">
           <FormField label="ID">
             <input v-model="p.id" class="input" :disabled="p.id === 'builtin-edge-tts'" @input="touch" />
@@ -224,6 +292,22 @@ onMounted(load)
   padding: 12px;
   margin-bottom: 10px;
 }
+.provider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.badges { display: flex; gap: 6px; }
+.badge {
+  font-size: var(--font-12);
+  color: var(--text-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 8px;
+}
+.test-line { font-size: var(--font-12); color: var(--ok); margin-bottom: 8px; }
+.test-line.bad { color: var(--danger); }
 .provider-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
