@@ -13,7 +13,13 @@ import { toast } from '../components/toast'
 import FormField from '../components/FormField.vue'
 
 const providers = ref<Provider[]>([])
-const bindings = ref<{ llm: string; image: string; tts: string }>({ llm: '', image: '', tts: '' })
+const bindings = ref<{ llm: string; image: string; tts: string; llm_model: string; image_model: string }>({
+  llm: '',
+  image: '',
+  tts: '',
+  llm_model: '',
+  image_model: '',
+})
 const loading = ref(true)
 const dirty = ref(false)
 
@@ -26,11 +32,23 @@ async function load() {
   try {
     const [items, b] = await Promise.all([getProviders(), getProviderBindings()])
     providers.value = items.items
-    bindings.value = b
+    bindings.value = {
+      llm: b.llm,
+      image: b.image,
+      tts: b.tts,
+      llm_model: b.llm_model ?? '',
+      image_model: b.image_model ?? '',
+    }
     dirty.value = false
   } catch { /* toast 已提示 */ } finally {
     loading.value = false
   }
+}
+
+function setModels(p: Provider, e: Event) {
+  const raw = (e.target as HTMLInputElement).value
+  p.models = raw.split(/[，,]/).map((x) => x.trim()).filter((x) => x !== '')
+  touch()
 }
 
 async function addProvider() {
@@ -62,7 +80,12 @@ async function save() {
 
 async function saveBindings() {
   try {
-    await putProviderBindings({ llm: bindings.value.llm, image: bindings.value.image })
+    await putProviderBindings({
+      llm: bindings.value.llm,
+      image: bindings.value.image,
+      llm_model: bindings.value.llm_model,
+      image_model: bindings.value.image_model,
+    })
     await load()
     toast('已保存')
   } catch { /* toast 已提示 */ }
@@ -74,6 +97,10 @@ async function runTest() {
     if (r.ok) toast(`连通正常：${r.model} · ${r.latency_ms}ms`)
     else toast(`失败：${r.error}`, false)
   } catch { /* toast 已提示 */ }
+}
+
+function modelsOf(id: string): string[] {
+  return providers.value.find((p) => p.id === id)?.models ?? []
 }
 
 const llmCandidates = computed(() => providers.value)
@@ -118,6 +145,9 @@ onMounted(load)
             <label class="check"><input v-model="p.vision" type="checkbox" @change="touch" /> 视觉模型</label>
             <label class="check"><input v-model="p.supports_image_gen" type="checkbox" @change="touch" /> 支持生图</label>
           </div>
+          <FormField label="模型列表" help="该供应商可用的模型名，逗号分隔（对话与生图模型都列在此处，绑定时报具体型号）">
+            <input class="input" :value="(p.models ?? []).join(', ')" @change="setModels(p, $event)" />
+          </FormField>
         </div>
         <button class="btn btn-danger-outline small" @click="removeProvider(idx)">
           <Trash2 :size="13" style="margin-right: 4px" />删除
@@ -135,16 +165,28 @@ onMounted(load)
         对话（LLM）与生图分别绑定到哪个供应商；TTS 固定使用内置 Edge TTS（微软免费端点，无需密钥）。
       </div>
       <div class="bind-grid">
-        <FormField label="对话模型（LLM）">
+        <FormField label="对话供应商（LLM）">
           <select v-model="bindings.llm" class="input" @change="touch">
             <option value="">（未绑定）</option>
             <option v-for="p in llmCandidates" :key="p.id" :value="p.id">{{ p.name }}（{{ p.id }}）</option>
           </select>
         </FormField>
-        <FormField label="生图">
+        <FormField label="对话模型名">
+          <select v-model="bindings.llm_model" class="input" @change="touch">
+            <option value="">（端点默认）</option>
+            <option v-for="m in modelsOf(bindings.llm)" :key="m" :value="m">{{ m }}</option>
+          </select>
+        </FormField>
+        <FormField label="生图供应商">
           <select v-model="bindings.image" class="input" @change="touch">
             <option value="">（未绑定）</option>
             <option v-for="p in imageCandidates" :key="p.id" :value="p.id">{{ p.name }}（{{ p.id }}）</option>
+          </select>
+        </FormField>
+        <FormField label="生图模型名">
+          <select v-model="bindings.image_model" class="input" @change="touch">
+            <option value="">（端点默认）</option>
+            <option v-for="m in modelsOf(bindings.image)" :key="m" :value="m">{{ m }}</option>
           </select>
         </FormField>
         <FormField label="TTS">
@@ -189,7 +231,7 @@ onMounted(load)
 }
 .bind-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0 16px;
 }
 .check-row { display: flex; gap: 16px; align-items: center; padding-top: 26px; }

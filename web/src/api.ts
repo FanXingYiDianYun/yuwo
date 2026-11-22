@@ -357,12 +357,15 @@ export interface Provider {
   context_window: number
   vision: boolean
   supports_image_gen: boolean
+  models?: string[]
 }
 
 export interface ProviderBindings {
   llm: string
   image: string
   tts: string
+  llm_model?: string
+  image_model?: string
 }
 
 export function getProviders(): Promise<{ items: Provider[] }> {
@@ -381,7 +384,7 @@ export function getProviderBindings(): Promise<ProviderBindings> {
   return request<ProviderBindings>('/providers/bindings')
 }
 
-export function putProviderBindings(b: { llm?: string; image?: string; llm_model?: string }): Promise<{ ok: boolean }> {
+export function putProviderBindings(b: { llm?: string; image?: string; llm_model?: string; image_model?: string }): Promise<{ ok: boolean }> {
   return request<{ ok: boolean }>('/providers/bindings', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },

@@ -575,6 +575,11 @@ async fn save_providers(
         let context_window = it["context_window"].as_i64().unwrap_or(0);
         let vision = it["vision"].as_bool().unwrap_or(false);
         let supports_image_gen = it["supports_image_gen"].as_bool().unwrap_or(false);
+        // 模型名列表：字符串数组（该供应商可用的模型，LLM 与生图模型都列在这里，绑定时报具体型号）
+        let models: Vec<String> = it["models"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
         if id.is_empty() || name.is_empty() {
             return Err((axum::http::StatusCode::BAD_REQUEST, "id/name 不能为空".into()));
         }
@@ -602,6 +607,7 @@ async fn save_providers(
             "id": id, "name": name, "base_url": base_url, "api_key": api_key,
             "context_window": context_window, "vision": vision,
             "supports_image_gen": supports_image_gen,
+            "models": models,
         }));
     }
     state.store.providers_set(&out);
@@ -614,6 +620,8 @@ async fn get_bindings(State(state): State<std::sync::Arc<AppState>>) -> Json<ser
         "llm": state.store.get("providers.binding.llm").unwrap_or_default(),
         "image": state.store.get("providers.binding.image").unwrap_or_default(),
         "tts": "builtin-edge-tts",
+        "llm_model": state.store.get("providers.binding.llm_model").unwrap_or_default(),
+        "image_model": state.store.get("providers.binding.image_model").unwrap_or_default(),
     }))
 }
 
@@ -631,6 +639,12 @@ async fn put_bindings(
                 return Err((axum::http::StatusCode::BAD_REQUEST, format!("绑定的供应商不存在: {id}")));
             }
             let _ = state.store.set(&format!("providers.binding.{key}"), id);
+        }
+    }
+    // 具体模型名：与绑定一并落 kv（面板“模型名”下拉的选中值）
+    for key in ["llm_model", "image_model"] {
+        if let Some(m) = body[key].as_str() {
+            let _ = state.store.set(&format!("providers.binding.{key}"), m.trim());
         }
     }
     // 绑定即时生效：llm/image 的 base/key/model 从绑定供应商解析进 cfg（apply_config 重算 llm 客户端）
