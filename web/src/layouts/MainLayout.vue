@@ -71,7 +71,13 @@ const nav: NavGroup[] = [
       { label: '生图', to: '/expression/image', icon: BarChart3 },
     ],
   },
-  { label: '平台', items: [{ label: 'B站', to: '/platform/bilibili', icon: Cpu }] },
+  {
+    label: '平台',
+    items: [
+      { label: 'B站', to: '/platform/bilibili', icon: Cpu },
+      { label: '群管', to: '/platform/groupadmin', icon: ShieldCheck },
+    ],
+  },
   {
     label: '系统',
     items: [
