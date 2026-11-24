@@ -38,6 +38,11 @@ export interface ConfigView {
   image_gen_base_url: string
   image_gen_model: string
   image_gen_size: string
+  group_admin_enabled: boolean
+  forbidden_words: string
+  group_punish_mode: string
+  mute_duration_secs: number
+  mute_cooldown_secs: number
 }
 
 export interface ConfigPatch {
@@ -60,6 +65,11 @@ export interface ConfigPatch {
   image_gen_base_url?: string
   image_gen_model?: string
   image_gen_size?: string
+  group_admin_enabled?: boolean
+  forbidden_words?: string
+  group_punish_mode?: string
+  mute_duration_secs?: number
+  mute_cooldown_secs?: number
 }
 
 export interface AccessLogEntry {
@@ -404,4 +414,50 @@ export function importProviders(items: Provider[]): Promise<{ ok: boolean; items
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ items }),
   })
+}
+
+export interface KeywordRule {
+  id: number
+  chat_id: string
+  pattern: string
+  reply: string
+  enabled: boolean
+  created_at: number
+}
+
+export interface ViolationEntry {
+  id: number
+  chat_id: string
+  sender: string
+  matched: string
+  action: string
+  acted_at: number
+}
+
+export function getKeywords(limit = 50, offset = 0): Promise<{ total: number; items: KeywordRule[] }> {
+  return request<{ total: number; items: KeywordRule[] }>(`/keywords?limit=${limit}&offset=${offset}`)
+}
+
+export function addKeyword(pattern: string, reply: string): Promise<{ ok: boolean; id?: number; error?: string }> {
+  return request<{ ok: boolean; id?: number; error?: string }>('/keywords', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pattern, reply }),
+  })
+}
+
+export function setKeywordEnabled(id: number, enabled: boolean): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(`/keywords/${id}/enabled`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  })
+}
+
+export function deleteKeyword(id: number): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(`/keywords/${id}`, { method: 'DELETE' })
+}
+
+export function getViolations(limit = 50, offset = 0): Promise<{ total: number; items: ViolationEntry[] }> {
+  return request<{ total: number; items: ViolationEntry[] }>(`/violations?limit=${limit}&offset=${offset}`)
 }
