@@ -1,3 +1,4 @@
+pub mod groupadmin;
 pub mod keyboard;
 pub mod media;
 pub mod message;

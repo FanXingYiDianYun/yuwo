@@ -48,6 +48,16 @@ pub struct Config {
     pub image_gen_model: String,
     /// 生图尺寸（默认 1024x1024）
     pub image_gen_size: String,
+    /// 群管总开关（关键词 + 违禁词，默认 true）
+    pub group_admin_enabled: bool,
+    /// 违禁词（逗号分隔，默认空 = 关闭）
+    pub forbidden_words: String,
+    /// 处罚方式：remind | mute（默认 remind）
+    pub group_punish_mode: String,
+    /// 禁言时长秒（默认 600，上限 2592000=30 天，effective 时 clamp）
+    pub mute_duration_secs: i64,
+    /// 同一成员两次禁言最小间隔秒（默认 300）
+    pub mute_cooldown_secs: i64,
 }
 
 impl Config {
@@ -78,6 +88,11 @@ impl Config {
             image_gen_base_url: String::new(),
             image_gen_model: String::new(),
             image_gen_size: "1024x1024".into(),
+            group_admin_enabled: true,
+            forbidden_words: String::new(),
+            group_punish_mode: "remind".into(),
+            mute_duration_secs: 600,
+            mute_cooldown_secs: 300,
         }
     }
 
@@ -169,6 +184,37 @@ impl Config {
                 .unwrap_or_default();
             if v.trim().is_empty() { "1024x1024".into() } else { v }
         };
+        let group_admin_enabled = match repo.get("group_admin_enabled").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("YUWO_GROUP_ADMIN_ENABLED")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(true),
+        };
+        let forbidden_words = repo
+            .get("forbidden_words")
+            .or_else(|| std::env::var("YUWO_FORBIDDEN_WORDS").ok())
+            .unwrap_or_default();
+        let group_punish_mode = {
+            let v = repo
+                .get("group_punish_mode")
+                .or_else(|| std::env::var("YUWO_GROUP_PUNISH_MODE").ok())
+                .unwrap_or_default();
+            if v.trim() == "mute" { "mute".into() } else { "remind".into() }
+        };
+        let mute_duration_secs = repo
+            .get("mute_duration_secs")
+            .or_else(|| std::env::var("YUWO_MUTE_DURATION").ok())
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(600)
+            .clamp(1, 2_592_000);
+        let mute_cooldown_secs = repo
+            .get("mute_cooldown_secs")
+            .or_else(|| std::env::var("YUWO_MUTE_COOLDOWN").ok())
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(300)
+            .clamp(0, 86_400);
         Config {
             app_id: pick("app_id", &env.app_id, ""),
             app_secret: pick("app_secret", &env.app_secret, ""),
@@ -191,6 +237,11 @@ impl Config {
             image_gen_base_url,
             image_gen_model,
             image_gen_size,
+            group_admin_enabled,
+            forbidden_words,
+            group_punish_mode,
+            mute_duration_secs,
+            mute_cooldown_secs,
         }
     }
 
@@ -228,6 +279,11 @@ impl fmt::Debug for Config {
             .field("image_gen_base_url", &self.image_gen_base_url)
             .field("image_gen_model", &self.image_gen_model)
             .field("image_gen_size", &self.image_gen_size)
+            .field("group_admin_enabled", &self.group_admin_enabled)
+            .field("forbidden_words", &self.forbidden_words)
+            .field("group_punish_mode", &self.group_punish_mode)
+            .field("mute_duration_secs", &self.mute_duration_secs)
+            .field("mute_cooldown_secs", &self.mute_cooldown_secs)
             .finish()
     }
 }
@@ -236,7 +292,7 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {} }}",
+            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {} }}",
             self.app_id,
             self.app_secret.len(),
             self.listen_addr,
@@ -257,7 +313,12 @@ impl fmt::Display for Config {
             self.image_gen_enabled,
             self.image_gen_base_url,
             self.image_gen_model,
-            self.image_gen_size
+            self.image_gen_size,
+            self.group_admin_enabled,
+            self.forbidden_words.len(),
+            self.group_punish_mode,
+            self.mute_duration_secs,
+            self.mute_cooldown_secs
         )
     }
 }
@@ -290,6 +351,11 @@ mod tests {
             image_gen_base_url: String::new(),
             image_gen_model: String::new(),
             image_gen_size: "1024x1024".into(),
+            group_admin_enabled: true,
+            forbidden_words: String::new(),
+            group_punish_mode: "remind".into(),
+            mute_duration_secs: 600,
+            mute_cooldown_secs: 300,
         };
         let s = format!("{cfg:?}");
         assert!(!s.contains("super-secret-value"), "debug 不应含明文 secret: {s}");
@@ -324,6 +390,11 @@ mod tests {
             image_gen_base_url: String::new(),
             image_gen_model: String::new(),
             image_gen_size: "1024x1024".into(),
+            group_admin_enabled: true,
+            forbidden_words: String::new(),
+            group_punish_mode: "remind".into(),
+            mute_duration_secs: 600,
+            mute_cooldown_secs: 300,
         };
         assert!(!mk("", "k").has_credentials());
         assert!(mk("s", "k").has_credentials());
@@ -359,6 +430,11 @@ mod tests {
             image_gen_base_url: String::new(),
             image_gen_model: String::new(),
             image_gen_size: "1024x1024".into(),
+            group_admin_enabled: true,
+            forbidden_words: String::new(),
+            group_punish_mode: "remind".into(),
+            mute_duration_secs: 600,
+            mute_cooldown_secs: 300,
         };
         // repo 为空：全部回退 env
         let c = Config::effective(&repo, &env);

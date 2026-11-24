@@ -427,6 +427,11 @@ mod tests {
             image_gen_base_url: img_base.into(),
             image_gen_model: model.into(),
             image_gen_size: "1024x1024".into(),
+            group_admin_enabled: true,
+            forbidden_words: String::new(),
+            group_punish_mode: "remind".into(),
+            mute_duration_secs: 600,
+            mute_cooldown_secs: 300,
         }
     }
 

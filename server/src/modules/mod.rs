@@ -55,7 +55,6 @@ pub struct ModuleManifest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinModule {
     PrefixCommand,
-    StickerMeme,
     BilibiliLink,
 }
 
@@ -66,15 +65,7 @@ impl BuiltinModule {
                 id: "builtin.prefix_command".into(),
                 name: "前缀命令".into(),
                 version: "0.1.0".into(),
-                description: "处理 /help、/ping、/echo、/about 等以 / 开头的命令，命中即短路不走 LLM".into(),
-                kind: ModuleKind::Builtin,
-                enabled_by_default: true,
-            },
-            BuiltinModule::StickerMeme => ModuleManifest {
-                id: "builtin.sticker_meme".into(),
-                name: "表情包".into(),
-                version: "0.1.0".into(),
-                description: "/meme 随机发一张表情库图片，/meme list 查看数量".into(),
+                description: "处理 /help、/ping、/echo、/meme、/about、/remember、/voice、/draw 等以 / 开头的命令，命中即短路不走 LLM".into(),
                 kind: ModuleKind::Builtin,
                 enabled_by_default: true,
             },
@@ -392,7 +383,7 @@ impl ModuleRegistry {
         None
     }
 
-    /// 表情库张数（/meme list、/about、StickerMeme 判空用）。
+    /// 表情库张数（/meme list、/about 文案用）。
     pub async fn sticker_count(&self) -> i64 {
         self.store.sticker_count()
     }
@@ -561,7 +552,6 @@ impl BuiltinModule {
     pub fn try_from_id(id: &str) -> Result<BuiltinModule, String> {
         match id {
             "builtin.prefix_command" => Ok(BuiltinModule::PrefixCommand),
-            "builtin.sticker_meme" => Ok(BuiltinModule::StickerMeme),
             "builtin.bilibili" => Ok(BuiltinModule::BilibiliLink),
             other => Err(format!("未知内置模块 {other}")),
         }

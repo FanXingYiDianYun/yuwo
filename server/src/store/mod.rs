@@ -92,6 +92,29 @@ fn migrate(conn: &Connection) -> Result<(), anyhow::Error> {
              COMMIT;",
         )?;
     }
+    if version < 6 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS keyword_rules (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 chat_id TEXT NOT NULL DEFAULT '',
+                 pattern TEXT NOT NULL,
+                 reply TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS violation_log (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 chat_id TEXT NOT NULL,
+                 sender TEXT NOT NULL,
+                 matched TEXT NOT NULL,
+                 action TEXT NOT NULL,
+                 acted_at INTEGER NOT NULL
+             );
+             PRAGMA user_version = 6;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -238,6 +261,28 @@ pub const PROACTIVE_MONTH_LIMIT: i64 = 4;
 
 /// 人物记忆每用户容量上限。
 pub const PERSON_PER_USER_CAP: usize = 50;
+
+/// 关键词规则。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KeywordRule {
+    pub id: i64,
+    pub chat_id: String,
+    pub pattern: String,
+    pub reply: String,
+    pub enabled: bool,
+    pub created_at: i64,
+}
+
+/// 违规处置记录。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ViolationEntry {
+    pub id: i64,
+    pub chat_id: String,
+    pub sender: String,
+    pub matched: String,
+    pub action: String,
+    pub acted_at: i64,
+}
 
 /// 人物记忆条目（按 user_openid 作用域，跨会话跟随用户）。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -465,6 +510,116 @@ impl ConfigRepo {
     /// 供应商列表写入。
     pub fn providers_set(&self, list: &[serde_json::Value]) {
         let _ = self.set("providers.list", &serde_json::to_string(list).unwrap_or_default());
+    }
+
+    /// 关键词规则：插入（chat_id 空 = 全部白名单会话），返回 id。
+    pub fn keyword_insert(&self, chat_id: &str, pattern: &str, reply: &str, now: i64) -> i64 {
+        let Ok(conn) = self.conn.lock() else { return -1 };
+        match conn.execute(
+            "INSERT INTO keyword_rules(chat_id, pattern, reply, enabled, created_at) VALUES(?1, ?2, ?3, 1, ?4)",
+            [chat_id, pattern, reply, &now.to_string()],
+        ) {
+            Ok(_) => conn.last_insert_rowid(),
+            Err(_) => -1,
+        }
+    }
+
+    /// 关键词规则：列表（新在前）。
+    pub fn keyword_list(&self, limit: usize, offset: usize) -> (i64, Vec<KeywordRule>) {
+        let Ok(conn) = self.conn.lock() else { return (0, vec![]) };
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM keyword_rules", [], |r| r.get(0))
+            .unwrap_or(0);
+        let mut stmt = match conn.prepare(
+            "SELECT id, chat_id, pattern, reply, enabled, created_at FROM keyword_rules
+             ORDER BY id ASC LIMIT ?1 OFFSET ?2",
+        ) {
+            Ok(s) => s,
+            Err(_) => return (total, vec![]),
+        };
+        let items = stmt
+            .query_map([limit.to_string(), offset.to_string()], |r| {
+                Ok(KeywordRule {
+                    id: r.get(0)?,
+                    chat_id: r.get(1)?,
+                    pattern: r.get(2)?,
+                    reply: r.get(3)?,
+                    enabled: r.get::<_, i64>(4)? != 0,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map(|rows| rows.flatten().collect::<Vec<_>>())
+            .unwrap_or_default();
+        (total, items)
+    }
+
+    /// 关键词规则：启停。
+    pub fn keyword_set_enabled(&self, id: i64, on: bool) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute(
+            "UPDATE keyword_rules SET enabled = ?1 WHERE id = ?2",
+            [(if on { "1".to_string() } else { "0".to_string() }), id.to_string()],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    /// 关键词规则：删除。
+    pub fn keyword_delete(&self, id: i64) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute("DELETE FROM keyword_rules WHERE id = ?1", [id.to_string()])
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    /// 违规记录：插入。
+    pub fn violation_insert(&self, chat_id: &str, sender: &str, matched: &str, action: &str, now: i64) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "INSERT INTO violation_log(chat_id, sender, matched, action, acted_at) VALUES(?1, ?2, ?3, ?4, ?5)",
+            [chat_id, sender, matched, action, &now.to_string()],
+        );
+    }
+
+    /// 违规记录：列表（新在前）。
+    pub fn violation_list(&self, limit: usize, offset: usize) -> (i64, Vec<ViolationEntry>) {
+        let Ok(conn) = self.conn.lock() else { return (0, vec![]) };
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM violation_log", [], |r| r.get(0))
+            .unwrap_or(0);
+        let mut stmt = match conn.prepare(
+            "SELECT id, chat_id, sender, matched, action, acted_at FROM violation_log
+             ORDER BY acted_at DESC, id DESC LIMIT ?1 OFFSET ?2",
+        ) {
+            Ok(s) => s,
+            Err(_) => return (total, vec![]),
+        };
+        let items = stmt
+            .query_map([limit.to_string(), offset.to_string()], |r| {
+                Ok(ViolationEntry {
+                    id: r.get(0)?,
+                    chat_id: r.get(1)?,
+                    sender: r.get(2)?,
+                    matched: r.get(3)?,
+                    action: r.get(4)?,
+                    acted_at: r.get(5)?,
+                })
+            })
+            .map(|rows| rows.flatten().collect::<Vec<_>>())
+            .unwrap_or_default();
+        (total, items)
+    }
+
+    /// 违规记录：该 sender 在 [now-since, now] 内是否存在某 action（冷却查询）。
+    pub fn violation_recent_action(&self, sender: &str, action: &str, since_secs: i64, now: i64) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.query_row(
+            "SELECT COUNT(*) FROM violation_log WHERE sender = ?1 AND action = ?2 AND acted_at > ?3",
+            [sender, action, &(now - since_secs).to_string()],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
     }
 
     /// 主动消息：插入一条发送记录（status: sent | failed | rejected_quota | trial）。
@@ -732,7 +887,7 @@ mod tests {
         // 幂等迁移
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v, 6);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -769,7 +924,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v, 6);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -863,7 +1018,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v, 6);
         // memories 表可写
         assert!(repo.memory_insert("x", "c2c:U", 1.0, 1, 3000));
         std::fs::remove_dir_all(&dir).ok();
@@ -953,7 +1108,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 5, "v3 旧库应升级到 v5");
+        assert_eq!(v, 6, "v3 旧库应升级到 v6");
         // proactive_log 可写可查
         repo.proactive_insert("c2c:U1", "hello", "sent", 123);
         assert_eq!(repo.proactive_count("c2c:U1", 0, 1000), 1);
@@ -979,7 +1134,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 5, "v4 旧库应升级到 v5");
+        assert_eq!(v, 6, "v4 旧库应升级到 v6");
         // person_memories 可写
         assert!(repo.person_insert("自称测试", "U1", 1.0, 123));
         assert_eq!(repo.person_count(), 1);
@@ -1056,6 +1211,82 @@ mod tests {
         assert!(repo.person_delete(page2[0].id));
         assert!(!repo.person_delete(page2[0].id));
         assert_eq!(repo.person_count(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_v5_to_v6_upgrades_old_db() {
+        let dir = std::env::temp_dir().join(format!("yuwo-mig56-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("yuwo.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE stickers(content_hash TEXT PRIMARY KEY, ext TEXT NOT NULL, bytes INTEGER NOT NULL, chat_id TEXT NOT NULL, sender TEXT NOT NULL, first_seen INTEGER NOT NULL, use_count INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE memories(id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL, chat_id TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1.0, created_at INTEGER NOT NULL, last_hit_at INTEGER NOT NULL, hit_count INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE proactive_log(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL, sent_at INTEGER NOT NULL);
+                 CREATE TABLE person_memories(id INTEGER PRIMARY KEY AUTOINCREMENT, user_openid TEXT NOT NULL, content TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1.0, created_at INTEGER NOT NULL, last_hit_at INTEGER NOT NULL, hit_count INTEGER NOT NULL DEFAULT 0);
+                 PRAGMA user_version = 5;",
+            ).unwrap();
+        }
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let conn = open(dir.to_str().unwrap()).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 6, "v5 旧库应升级到 v6");
+        // 两张新表可写
+        assert!(repo.keyword_insert("", "p", "r", 1) > 0);
+        repo.violation_insert("c2c:U1", "U1", "w", "remind", 1);
+        assert_eq!(repo.person_count() + 1, 1); // person 表未受影响
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keyword_crud_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("yuwo-kw-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let id1 = repo.keyword_insert("", "早安", "早上好呀", 100);
+        let id2 = repo.keyword_insert("", "晚安", "晚安啦", 200);
+        assert!(id1 > 0 && id2 > id1);
+        let (total, items) = repo.keyword_list(50, 0);
+        assert_eq!(total, 2);
+        assert_eq!(items[0].pattern, "早安"); // id 升序
+        assert!(items[0].enabled);
+        // 启停
+        assert!(repo.keyword_set_enabled(id1, false));
+        let (_, items) = repo.keyword_list(50, 0);
+        assert!(!items[0].enabled);
+        // 分页
+        let (total, page) = repo.keyword_list(1, 1);
+        assert_eq!(total, 2);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, id2);
+        // 删除
+        assert!(repo.keyword_delete(id1));
+        assert!(!repo.keyword_delete(id1));
+        assert_eq!(repo.keyword_list(50, 0).0, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn violation_recent_action_boundary() {
+        let dir = std::env::temp_dir().join(format!("yuwo-viol-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        // now=1000，冷却 300：记录 acted_at=800（恰在边界外，>700 成立? 800>700 → 内）
+        repo.violation_insert("group:G1", "U1", "w", "mute", 800);
+        assert!(repo.violation_recent_action("U1", "mute", 300, 1000), "acted_at=800 > 700 → 冷却内");
+        // 恰好等于边界：acted_at=700 → 不 > 700 → 视为冷却外
+        repo.violation_insert("group:G1", "U2", "w", "mute", 700);
+        assert!(!repo.violation_recent_action("U2", "mute", 300, 1000), "acted_at=700 不 > 700 → 冷却外");
+        // 更早：acted_at=600 → 外
+        repo.violation_insert("group:G1", "U3", "w", "mute", 600);
+        assert!(!repo.violation_recent_action("U3", "mute", 300, 1000));
+        // action 不匹配 → false
+        assert!(!repo.violation_recent_action("U1", "remind", 300, 1000));
+        // sender 不匹配 → false
+        assert!(!repo.violation_recent_action("U9", "mute", 300, 1000));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

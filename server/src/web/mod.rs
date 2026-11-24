@@ -51,6 +51,11 @@ pub struct ConfigView {
     pub image_gen_base_url: String,
     pub image_gen_model: String,
     pub image_gen_size: String,
+    pub group_admin_enabled: bool,
+    pub forbidden_words: String,
+    pub group_punish_mode: String,
+    pub mute_duration_secs: i64,
+    pub mute_cooldown_secs: i64,
 }
 
 /// PUT /api/config 请求体（各字段均可选）。
@@ -94,6 +99,16 @@ pub struct ConfigPatch {
     pub image_gen_model: Option<String>,
     #[serde(default)]
     pub image_gen_size: Option<String>,
+    #[serde(default)]
+    pub group_admin_enabled: Option<bool>,
+    #[serde(default)]
+    pub forbidden_words: Option<String>,
+    #[serde(default)]
+    pub group_punish_mode: Option<String>,
+    #[serde(default)]
+    pub mute_duration_secs: Option<i64>,
+    #[serde(default)]
+    pub mute_cooldown_secs: Option<i64>,
 }
 
 /// 静态目录锚定（F-G4）：
@@ -177,6 +192,10 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/providers/export", get(export_providers))
         .route("/api/providers/import", post(import_providers))
         .route("/api/providers/{id}/test", post(test_provider))
+        .route("/api/keywords", get(list_keywords).post(add_keyword))
+        .route("/api/keywords/{id}/enabled", put(keyword_enabled))
+        .route("/api/keywords/{id}", axum::routing::delete(delete_keyword))
+        .route("/api/violations", get(list_violations))
         .route("/api/person/{id}", axum::routing::delete(delete_person))
         .with_state(state);
 
@@ -271,6 +290,11 @@ fn config_view(cfg: &crate::config::Config) -> ConfigView {
         image_gen_base_url: cfg.image_gen_base_url.clone(),
         image_gen_model: cfg.image_gen_model.clone(),
         image_gen_size: cfg.image_gen_size.clone(),
+        group_admin_enabled: cfg.group_admin_enabled,
+        forbidden_words: cfg.forbidden_words.clone(),
+        group_punish_mode: cfg.group_punish_mode.clone(),
+        mute_duration_secs: cfg.mute_duration_secs,
+        mute_cooldown_secs: cfg.mute_cooldown_secs,
     }
 }
 
@@ -357,9 +381,25 @@ async fn put_config(
         let t = v.trim();
         next.image_gen_size = if t.is_empty() { "1024x1024".into() } else { t.to_string() };
     }
+    if let Some(v) = patch.group_admin_enabled {
+        next.group_admin_enabled = v;
+    }
+    if let Some(v) = &patch.forbidden_words {
+        next.forbidden_words = v.trim().to_string();
+    }
+    // punish_mode 非 remind/mute → 回退 remind；非数字时长 → 回退默认（不 400）
+    if let Some(v) = &patch.group_punish_mode {
+        next.group_punish_mode = if v.trim() == "mute" { "mute".into() } else { "remind".into() };
+    }
+    if let Some(v) = patch.mute_duration_secs {
+        next.mute_duration_secs = v.clamp(1, 2_592_000);
+    }
+    if let Some(v) = patch.mute_cooldown_secs {
+        next.mute_cooldown_secs = v.clamp(0, 86_400);
+    }
 
     // 写 repo（secret 写入本地 SQLite，与 .env 同级风险，可接受）
-    let repo_pairs: [(&str, String); 19] = [
+    let repo_pairs: [(&str, String); 24] = [
         ("app_id", next.app_id.clone()),
         ("app_secret", next.app_secret.clone()),
         ("llm_base_url", next.llm_base_url.clone()),
@@ -379,6 +419,11 @@ async fn put_config(
         ("image_gen_base_url", next.image_gen_base_url.clone()),
         ("image_gen_model", next.image_gen_model.clone()),
         ("image_gen_size", next.image_gen_size.clone()),
+        ("group_admin_enabled", next.group_admin_enabled.to_string()),
+        ("forbidden_words", next.forbidden_words.clone()),
+        ("group_punish_mode", next.group_punish_mode.clone()),
+        ("mute_duration_secs", next.mute_duration_secs.to_string()),
+        ("mute_cooldown_secs", next.mute_cooldown_secs.to_string()),
     ];
     for (k, v) in &repo_pairs {
         if let Err(e) = state.store.set(k, v) {
@@ -623,6 +668,19 @@ async fn save_providers(
             "models": models,
         }));
     }
+    // P-c1：提交完全省略 builtin 时也补齐规范行（内置供应商不可删的完整语义）
+    if !out.iter().any(|x| x["id"] == "builtin-edge-tts") {
+        out.push(serde_json::json!({
+            "id": "builtin-edge-tts",
+            "name": "Edge TTS（内置）",
+            "base_url": "",
+            "api_key": "",
+            "context_window": 0,
+            "vision": false,
+            "supports_image_gen": false,
+            "models": []
+        }));
+    }
     state.store.providers_set(&out);
     Ok(Json(serde_json::json!({ "ok": true, "items": out.len() })))
 }
@@ -760,6 +818,65 @@ async fn import_providers(
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     save_providers(State(state), Json(body)).await
+}
+
+/// GET /api/keywords?limit=&offset=：关键词规则列表。
+async fn list_keywords(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).min(200);
+    let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let (total, items) = state.store.keyword_list(limit, offset);
+    Json(serde_json::json!({ "total": total, "items": items }))
+}
+
+/// POST /api/keywords {"pattern"(1..=100),"reply"(1..=500)}：新增规则（chat_id=""）。
+async fn add_keyword(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let pattern = body["pattern"].as_str().unwrap_or("").trim();
+    let reply = body["reply"].as_str().unwrap_or("").trim();
+    let pn = pattern.chars().count();
+    let rn = reply.chars().count();
+    if pn == 0 || pn > 100 {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "pattern 需 1~100 字符".into()));
+    }
+    if rn == 0 || rn > 500 {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "reply 需 1~500 字符".into()));
+    }
+    let id = state.store.keyword_insert("", pattern, reply, crate::chat::memory::now_secs());
+    Ok(Json(serde_json::json!({ "ok": id > 0, "id": id })))
+}
+
+/// PUT /api/keywords/{id}/enabled {"enabled":bool}。
+async fn keyword_enabled(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let on = body["enabled"].as_bool().unwrap_or(true);
+    Json(serde_json::json!({ "ok": state.store.keyword_set_enabled(id, on) }))
+}
+
+/// DELETE /api/keywords/{id}。
+async fn delete_keyword(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": state.store.keyword_delete(id) }))
+}
+
+/// GET /api/violations?limit=&offset=：违规记录列表。
+async fn list_violations(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).min(200);
+    let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let (total, items) = state.store.violation_list(limit, offset);
+    Json(serde_json::json!({ "total": total, "items": items }))
 }
 
 /// POST /api/image/test {"prompt"}：用当前配置生成（不发送 QQ）。prompt 1..=100 字。
@@ -1157,6 +1274,11 @@ mod tests {
             image_gen_base_url: String::new(),
             image_gen_model: String::new(),
             image_gen_size: "1024x1024".into(),
+            group_admin_enabled: true,
+            forbidden_words: String::new(),
+            group_punish_mode: "remind".into(),
+            mute_duration_secs: 600,
+            mute_cooldown_secs: 300,
         sticker_collect_enabled: true,
         };
         let modules = crate::modules::ModuleRegistry::new(
