@@ -610,12 +610,21 @@ impl ConfigRepo {
         (total, items)
     }
 
-    /// 违规记录：该 sender 在 [now-since, now] 内是否存在某 action（冷却查询）。
-    pub fn violation_recent_action(&self, sender: &str, action: &str, since_secs: i64, now: i64) -> bool {
+    /// 违规记录：该 sender 是否处于冷却期。
+    /// 冷却期 = 禁言执行时刻起 (duration + cooldown) 秒（禁言期间本就发不出消息，
+    /// 冷却从禁言结束后再计 cooldown 秒才有意义——owner 实测反馈）。
+    pub fn violation_in_cooldown(&self, sender: &str, action: &str, duration_secs: i64, cooldown_secs: i64, now: i64) -> bool {
         let Ok(conn) = self.conn.lock() else { return false };
         conn.query_row(
-            "SELECT COUNT(*) FROM violation_log WHERE sender = ?1 AND action = ?2 AND acted_at > ?3",
-            [sender, action, &(now - since_secs).to_string()],
+            "SELECT COUNT(*) FROM violation_log
+             WHERE sender = ?1 AND action = ?2 AND ?3 - acted_at < ?4 + ?5",
+            [
+                sender,
+                action,
+                &now.to_string(),
+                &duration_secs.to_string(),
+                &cooldown_secs.to_string(),
+            ],
             |r| r.get::<_, i64>(0),
         )
         .map(|n| n > 0)
@@ -1270,23 +1279,24 @@ mod tests {
     }
 
     #[test]
-    fn violation_recent_action_boundary() {
+    fn violation_cooldown_after_mute_ends() {
+        // 冷却期 = 禁言期 + 冷却秒（自禁言结束后起算——owner 实测反馈）。
+        // 场景：duration=600、cooldown=300、now=1000。
         let dir = std::env::temp_dir().join(format!("yuwo-viol-test-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
-        // now=1000，冷却 300：记录 acted_at=800（恰在边界外，>700 成立? 800>700 → 内）
-        repo.violation_insert("group:G1", "U1", "w", "mute", 800);
-        assert!(repo.violation_recent_action("U1", "mute", 300, 1000), "acted_at=800 > 700 → 冷却内");
-        // 恰好等于边界：acted_at=700 → 不 > 700 → 视为冷却外
-        repo.violation_insert("group:G1", "U2", "w", "mute", 700);
-        assert!(!repo.violation_recent_action("U2", "mute", 300, 1000), "acted_at=700 不 > 700 → 冷却外");
-        // 更早：acted_at=600 → 外
-        repo.violation_insert("group:G1", "U3", "w", "mute", 600);
-        assert!(!repo.violation_recent_action("U3", "mute", 300, 1000));
-        // action 不匹配 → false
-        assert!(!repo.violation_recent_action("U1", "remind", 300, 1000));
-        // sender 不匹配 → false
-        assert!(!repo.violation_recent_action("U9", "mute", 300, 1000));
+        // acted_at=500：禁言期 500~1100，冷却期 1100~1400；now=1000 处于禁言期内 → 冷却中
+        repo.violation_insert("group:G1", "U1", "w", "mute", 500);
+        assert!(repo.violation_in_cooldown("U1", "mute", 600, 300, 1000), "禁言期内即冷却中");
+        // acted_at=100：禁言期 100~700、冷却 700~1000；now=1000 恰在冷却结束边界（acted_at+d+c > now → 1000 > 1000 不成立）→ 冷却外
+        repo.violation_insert("group:G1", "U2", "w", "mute", 100);
+        assert!(!repo.violation_in_cooldown("U2", "mute", 600, 300, 1000), "冷却期恰满 → 冷却外");
+        // acted_at=200：冷却 800~1100；now=1000 → 冷却内
+        repo.violation_insert("group:G1", "U3", "w", "mute", 200);
+        assert!(repo.violation_in_cooldown("U3", "mute", 600, 300, 1000));
+        // action/sender 不匹配 → false
+        assert!(!repo.violation_in_cooldown("U1", "remind", 600, 300, 1000));
+        assert!(!repo.violation_in_cooldown("U9", "mute", 600, 300, 1000));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

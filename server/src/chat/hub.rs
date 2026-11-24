@@ -367,7 +367,7 @@ impl Hub {
                     if self
                         .state
                         .store
-                        .violation_recent_action(sender_openid, "mute", cfg.mute_cooldown_secs, now)
+                        .violation_in_cooldown(sender_openid, "mute", cfg.mute_duration_secs, cfg.mute_cooldown_secs, now)
                     {
                         ("remind", "请注意言辞，该内容包含违禁词。".to_string())
                     } else {
