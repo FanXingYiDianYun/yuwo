@@ -1860,6 +1860,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keywords_endpoints_crud_and_400() {
+        // P5 补测（Q-F1）：POST 合法 → GET 分页 → PUT enabled → DELETE → 四条 400
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // POST 合法
+        let r: serde_json::Value = client.post(format!("{base}/api/keywords"))
+            .json(&serde_json::json!({ "pattern": "打卡", "reply": "收到打卡" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert!(r["id"].as_i64().unwrap() > 0);
+        // GET 分页（插 3 条查 limit=2：total 3、2 条、id 升序）
+        for p in ["早", "晚安"] {
+            let r: serde_json::Value = client.post(format!("{base}/api/keywords"))
+                .json(&serde_json::json!({ "pattern": p, "reply": "hi" }))
+                .send().await.unwrap().json().await.unwrap();
+            assert_eq!(r["ok"], true);
+        }
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/keywords?limit=2&offset=0"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(body["total"], 3);
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let ids: Vec<i64> = items.iter().map(|x| x["id"].as_i64().unwrap()).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "id 升序: {ids:?}");
+        // PUT /{id}/enabled → {ok:true} 且 GET 反映
+        let first_id = ids[0];
+        let r: serde_json::Value = client.put(format!("{base}/api/keywords/{first_id}/enabled"))
+            .json(&serde_json::json!({ "enabled": false }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/keywords?limit=200&offset=0"))
+            .await.unwrap().json().await.unwrap();
+        let it = body["items"].as_array().unwrap().iter().find(|x| x["id"] == first_id).unwrap();
+        assert_eq!(it["enabled"], false);
+        // DELETE → {ok:true} 且列表减一
+        let r: serde_json::Value = client.delete(format!("{base}/api/keywords/{first_id}"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/keywords"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(body["total"], 2);
+        // 四条 400：pattern 空 / pattern 101 字 / reply 空 / reply 501 字
+        let p101 = "词".repeat(101);
+        let r501 = "回".repeat(501);
+        for payload in [
+            serde_json::json!({ "pattern": "", "reply": "r" }),
+            serde_json::json!({ "pattern": p101, "reply": "r" }),
+            serde_json::json!({ "pattern": "k", "reply": "" }),
+            serde_json::json!({ "pattern": "k", "reply": r501 }),
+        ] {
+            let resp = client.post(format!("{base}/api/keywords")).json(&payload).send().await.unwrap();
+            assert_eq!(resp.status(), 400, "payload: {payload}");
+        }
+    }
+
+    #[tokio::test]
+    async fn violations_endpoint_paging() {
+        // P5 补测（Q-F1）：插 7 条（acted_at 递增）→ GET limit=3 offset=0 → total 7、3 条、acted_at 最新在前
+        let state = test_state().await;
+        let now = crate::chat::memory::now_secs();
+        for i in 0..7i64 {
+            state.store.violation_insert("c2c:013386213FAF6A9A", "U1", "w", "remind", now + i);
+        }
+        let base = serve(Arc::clone(&state)).await;
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/violations?limit=3&offset=0"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(body["total"], 7);
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        let acted: Vec<i64> = items.iter().map(|x| x["acted_at"].as_i64().unwrap()).collect();
+        assert!(acted[0] > acted[1] && acted[1] > acted[2], "acted_at 最新在前: {acted:?}");
+    }
+
+    #[tokio::test]
+    async fn config_group_admin_fields_roundtrip() {
+        // P5 补测（Q-F1）：PUT 五字段 → GET 回读一致；非法 punish_mode 回退 remind；cooldown 越界 clamp 上界
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({
+                "group_admin_enabled": false, "forbidden_words": "词A,词B",
+                "group_punish_mode": "mute", "mute_duration_secs": 3600, "mute_cooldown_secs": 60
+            }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["group_admin_enabled"], false);
+        assert_eq!(r["forbidden_words"], "词A,词B");
+        assert_eq!(r["group_punish_mode"], "mute");
+        assert_eq!(r["mute_duration_secs"], 3600);
+        assert_eq!(r["mute_cooldown_secs"], 60);
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["group_admin_enabled"], false);
+        assert_eq!(body["forbidden_words"], "词A,词B");
+        assert_eq!(body["group_punish_mode"], "mute");
+        assert_eq!(body["mute_duration_secs"], 3600);
+        assert_eq!(body["mute_cooldown_secs"], 60);
+        // 非法 punish_mode → 回退 remind（PUT 响应即热更后 cfg）
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "group_punish_mode": "ban" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["group_punish_mode"], "remind", "非法值应回退 remind");
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["group_punish_mode"], "remind", "GET 回读应为 remind");
+        // cooldown 999999 → clamp 上界 86400
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "mute_cooldown_secs": 999999 }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["mute_cooldown_secs"], 86400, "越界应 clamp 上界");
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["mute_cooldown_secs"], 86400);
+    }
+
+    #[tokio::test]
     async fn providers_save_desensitize_and_keep_key() {
         // O-F3：脱敏回显（has_api_key、无明文）；api_key 留空 = 保留原值；builtin 不可删改；空 id/name → 400
         let state = test_state().await;
@@ -1891,8 +2005,11 @@ mod tests {
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(r["ok"], true);
         let body: serde_json::Value = reqwest::get(format!("{base}/api/providers")).await.unwrap().json().await.unwrap();
-        let p1 = body["items"].as_array().unwrap().iter().find(|x| x["id"] == "p1").unwrap();
+        let items = body["items"].as_array().unwrap();
+        let p1 = items.iter().find(|x| x["id"] == "p1").unwrap();
         assert_eq!(p1["has_api_key"], true, "留空应保留原 key");
+        // 二存省略了 builtin 提交行 → builtin 仍应保留（P-c1 缺口回归断言）
+        assert!(items.iter().any(|x| x["id"] == "builtin-edge-tts"), "省略提交后 builtin 仍应保留");
         // 空 name → 400
         let resp = client.post(format!("{base}/api/providers"))
             .json(&serde_json::json!({ "items": [ { "id": "p2", "name": "", "base_url": "", "api_key": "", "context_window": 0, "vision": false, "supports_image_gen": false, "models": [] } ]}))

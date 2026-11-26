@@ -65,7 +65,7 @@ impl BuiltinModule {
                 id: "builtin.prefix_command".into(),
                 name: "前缀命令".into(),
                 version: "0.1.0".into(),
-                description: "处理 /help、/ping、/echo、/meme、/about、/remember、/voice、/draw 等以 / 开头的命令，命中即短路不走 LLM".into(),
+                description: "处理 /help、/ping、/echo、/meme、/about、/remember、/voice、/sing、/draw 等以 / 开头的命令，命中即短路不走 LLM".into(),
                 kind: ModuleKind::Builtin,
                 enabled_by_default: true,
             },
@@ -92,8 +92,17 @@ impl BuiltinModule {
         let arg = parts.next().unwrap_or("").trim();
         match cmd.as_str() {
             "/help" => Some(CommandAction::Text(
-                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来\n/draw 提示词 画一张图".into(),
+                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来\n/draw 提示词 画一张图\n/sing 主题 围绕主题念唱一段歌词".into(),
             )),
+            "/sing" => {
+                if arg.is_empty() {
+                    Some(CommandAction::Text("用法：/sing 主题——我给你念唱一段".into()))
+                } else if arg.chars().count() > 50 {
+                    Some(CommandAction::Text("主题有点长，精简一点".into()))
+                } else {
+                    Some(CommandAction::Sing(arg.to_string()))
+                }
+            }
             "/draw" => {
                 if arg.is_empty() {
                     Some(CommandAction::Text("用法：/draw 描述你想画的画面".into()))
@@ -575,9 +584,24 @@ mod tests {
         assert_eq!(
             m.handle_command(&ctx("/help"), 0).await,
             Some(CommandAction::Text(
-                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来\n/draw 提示词 画一张图".into(),
+                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来\n/draw 提示词 画一张图\n/sing 主题 围绕主题念唱一段歌词".into(),
             ))
         );
+        // /sing：空参用法、超长拒绝（>50）、正常 → Sing
+        assert_eq!(
+            m.handle_command(&ctx("/sing"), 0).await,
+            Some(CommandAction::Text("用法：/sing 主题——我给你念唱一段".into()))
+        );
+        let long51 = "主".repeat(51);
+        assert_eq!(
+            m.handle_command(&ctx(&format!("/sing {long51}")), 0).await,
+            Some(CommandAction::Text("主题有点长，精简一点".into()))
+        );
+        let ok50 = "主".repeat(50);
+        assert!(matches!(
+            m.handle_command(&ctx(&format!("/sing {ok50}")), 0).await,
+            Some(CommandAction::Sing(_))
+        ));
         assert_eq!(m.handle_command(&ctx("/ping"), 0).await, Some(CommandAction::Text("pong".into())));
         assert_eq!(
             m.handle_command(&ctx("/echo 你好"), 0).await,

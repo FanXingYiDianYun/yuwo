@@ -15,4 +15,6 @@ pub enum CommandAction {
     Speak(String),
     /// 生图并发送（/draw；OpenAI 兼容 images 端点）
     GenerateImage(String),
+    /// 翻唱念唱并发送（/sing；LLM 生成改编歌词，Edge TTS 分行念唱成语音条逐条发送，失败行降级文本）
+    Sing(String),
 }

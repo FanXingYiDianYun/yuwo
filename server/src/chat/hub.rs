@@ -16,6 +16,9 @@ use crate::state::{AccessLogEntry, AppState};
 /// 全局 LLM 并发上限。
 const LLM_CONCURRENCY: usize = 4;
 
+/// /sing 念唱最大语音条数（被动窗口每事件 5 条，留 1 条余量给降级提示；红线不突破）。
+pub(crate) const SING_MAX_LINES: usize = 4;
+
 pub struct Hub {
     state: Arc<AppState>,
     modules: Arc<ModuleRegistry>,
@@ -275,6 +278,7 @@ impl Hub {
             CommandAction::SendMarkdown(_) => "[markdown]".into(),
             CommandAction::Speak(_) => "[voice]".into(),
             CommandAction::GenerateImage(_) => "[draw]".into(),
+            CommandAction::Sing(_) => "[sing]".into(),
         };
         self.execute_action_log(chat, action).await;
         log_line
@@ -336,6 +340,9 @@ impl Hub {
             }
             CommandAction::GenerateImage(arg) => {
                 self.handle_draw(chat, arg).await;
+            }
+            CommandAction::Sing(arg) => {
+                self.handle_sing(chat, arg).await;
             }
         }
     }
@@ -526,6 +533,85 @@ impl Hub {
             }
             Err(e) => {
                 tracing::warn!("语音发送失败: {e}");
+            }
+        }
+    }
+
+    /// /sing：翻唱念唱 v1（LLM 改编歌词 → 分行 Edge TTS → 语音条逐条发送）。
+    /// 安全边界：歌词是 LLM 输出，出站（送 TTS）前必须过 cleaning（泄漏防护要害；与 /draw prompt 同型）；
+    /// 主题 arg 是 owner 手写输入，不过清洗。逐行降级保达：synth/upload 失败发该行文本。
+    async fn handle_sing(&self, chat: &ChatId, arg: &str) {
+        let cfg = self.state.cfg.read().await.clone();
+        if !cfg.voice_enabled {
+            let _ = self
+                .send_reply(chat, &["翻唱功能未开启，可在面板开启".to_string()])
+                .await;
+            return;
+        }
+        // 歌词生成（必须 acquire llm 并发许可；与主对话共享上限）
+        let llm = match &*self.state.llm.read().await {
+            Some(l) => l.clone(),
+            None => {
+                let _ = self.send_reply(chat, &["歌词生成失败，稍后再试".to_string()]).await;
+                return;
+            }
+        };
+        let _permit = self.llm_permits.acquire().await;
+        let messages = [
+            ChatTurn {
+                role: "system",
+                content: "你是歌词作者。根据用户给的主题写一段中文歌词：6 到 10 行，每行一句，不要标题、不要序号、不要任何解释，只输出歌词正文。".into(),
+            },
+            ChatTurn { role: "user", content: arg.to_string() },
+        ];
+        let lyrics = match llm.complete(&messages).await {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("歌词生成失败: {e}");
+                let _ = self.send_reply(chat, &["歌词生成失败，稍后再试".to_string()]).await;
+                return;
+            }
+        };
+        // 出站清洗：歌词是 LLM 输出，送 TTS 前防密钥泄漏
+        let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
+        let cleaned = self.state.policies.read_cleaning().apply(&lyrics, &secrets);
+        let lines: Vec<&str> = cleaned
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .take(SING_MAX_LINES)
+            .collect();
+        if lines.is_empty() {
+            let _ = self.send_reply(chat, &["生成的歌词是空的，再试一次".to_string()]).await;
+            return;
+        }
+        // 语速微变模拟节奏感：四档循环
+        const RATES: [&str; 4] = ["+0%", "+10%", "-5%", "+15%"];
+        for (i, line) in lines.iter().enumerate() {
+            let rate = RATES[i % RATES.len()];
+            let bytes = match self.state.voice.synthesize(line, &cfg.voice_voice, rate).await {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!("翻唱第 {i} 行合成失败，降级文本: {e}");
+                    let _ = self.send_reply(chat, &[line.to_string()]).await;
+                    continue;
+                }
+            };
+            let file_info = match crate::api::media::upload_media(&self.state.rest, chat, 3, &bytes, "sing.mp3").await {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::warn!("翻唱第 {i} 行上传失败，降级文本: {e}");
+                    let _ = self.send_reply(chat, &[line.to_string()]).await;
+                    continue;
+                }
+            };
+            let Some((msg_id, seq)) = self.state.windows.acquire(chat).await else {
+                tracing::warn!("被动回复窗口耗尽/过期，翻唱余下行停止");
+                break; // 窗口红线：停止而非报错刷屏
+            };
+            match crate::api::media::send_media(&self.state.rest, chat, &file_info, &msg_id, seq).await {
+                Ok(_) => self.state.stats.set(|s| s.messages_sent += 1),
+                Err(e) => tracing::warn!("翻唱第 {i} 行发送失败（丢弃）: {e}"),
             }
         }
     }
@@ -1473,33 +1559,58 @@ mod tests {
         assert_eq!(log[0].chat_id, "c2c:STRANGER123");
     }
 
-    /// 语音/提取 e2e 公共装配：mock LLM（按 system 内容分流：含"记忆提取器"→提取 JSON，否则对话文本）
+    /// 语音/提取 e2e 公共装配：mock LLM（按 system 内容分流：含"记忆提取器"→提取 JSON；
+    /// 含"歌词作者"且 lyric 有预设 → 预设歌词（lyric_fail 时返回 500 模拟生成失败）；否则对话文本）
     /// + mock 发送端（记录 POST）。返回 (llm_base, send_base, llm_seen, sent)。
+    /// lyric 参数为 Q 轮翻唱测试扩展（既有用法一律传 None，语义零漂移）。
     pub(crate) async fn spawn_llm_and_send_mocks(
         extract_json: serde_json::Value,
         chat_content: &str,
+        lyric: Option<&str>,
+        lyric_fail: bool,
     ) -> (String, String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         use axum::routing::post;
         let llm_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
         let llm_seen2 = Arc::clone(&llm_seen);
         let extract = extract_json.clone();
         let content = chat_content.to_string();
+        let lyric = lyric.map(str::to_string);
+        let lyric_fail2 = lyric_fail;
         let llm_app = Router::new().route(
             "/v1/chat/completions",
             post(move |Json(body): Json<serde_json::Value>| {
                 let seen = Arc::clone(&llm_seen2);
                 let extract = extract.clone();
                 let content = content.clone();
+                let lyric = lyric.clone();
+                let lyric_fail = lyric_fail2;
                 async move {
-                    let is_extractor = body["messages"]
+                    let sys = body["messages"]
                         .as_array()
                         .and_then(|m| m.first())
                         .and_then(|s| s["content"].as_str())
-                        .map(|s| s.contains("记忆提取器"))
-                        .unwrap_or(false);
+                        .unwrap_or("")
+                        .to_string();
+                    let is_extractor = sys.contains("记忆提取器");
                     seen.lock().unwrap().push(body);
+                    if sys.contains("歌词作者") {
+                        if lyric_fail {
+                            return (
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({ "error": { "message": "mock lyric fail" } })),
+                            );
+                        }
+                        let text = lyric.clone().unwrap_or_default();
+                        return (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({ "choices": [{ "message": { "content": text } }] })),
+                        );
+                    }
                     let reply = if is_extractor { extract.to_string() } else { content.clone() };
-                    Json(serde_json::json!({ "choices": [{ "message": { "content": reply } }] }))
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::json!({ "choices": [{ "message": { "content": reply } }] })),
+                    )
                 }
             }),
         );
@@ -1621,6 +1732,8 @@ mod tests {
         let (llm_base, send_base, _llm_seen, _sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":["主人喜欢喝冰美式"],"mood":{"valence":0.6,"energy":0.8}}),
             "好嘞",
+            None,
+            false,
         )
         .await;
         let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
@@ -1658,6 +1771,8 @@ mod tests {
         let (llm_base, send_base, _llm_seen, _sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[format!("密钥是{secret}")],"mood":{"valence":0.0,"energy":0.5}}),
             "好",
+            None,
+            false,
         )
         .await;
         let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
@@ -1692,6 +1807,8 @@ mod tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":["不该出现"],"mood":{"valence":0.9,"energy":0.9}}),
             "好",
+            None,
+            false,
         )
         .await;
         let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, true, None).await;
@@ -1718,6 +1835,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
@@ -1755,6 +1874,8 @@ mod tests {
                 "mood":{"valence":0.3,"energy":0.6}
             }),
             "知道啦",
+            None,
+            false,
         )
         .await;
         let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
@@ -1798,6 +1919,8 @@ mod tests {
                 "mood":{"valence":0.0,"energy":0.5}
             }),
             "好",
+            None,
+            false,
         )
         .await;
         let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
@@ -1834,6 +1957,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, _sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "好的",
+            None,
+            false,
         )
         .await;
         let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
@@ -2073,6 +2198,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"mood":{"valence":0.0,"energy":0.5}}),
             "听到啦，你说：你好呀",
+            None,
+            false,
         )
         .await;
         let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
@@ -2119,6 +2246,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
@@ -2197,6 +2326,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let dir = std::env::temp_dir().join(format!("yuwo-bili-view-{}", std::process::id()));
@@ -2250,6 +2381,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let dir = std::env::temp_dir().join(format!("yuwo-bili-live-{}", std::process::id()));
@@ -2302,6 +2435,8 @@ mod tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let dir = std::env::temp_dir().join(format!("yuwo-bili-b23-{}", std::process::id()));
@@ -2350,6 +2485,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let dir = std::env::temp_dir().join(format!("yuwo-bili-404-{}", std::process::id()));
@@ -2383,6 +2520,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let dir = std::env::temp_dir().join(format!("yuwo-bili-risk-{}", std::process::id()));
@@ -2416,6 +2555,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "这是 LLM 回复",
+            None,
+            false,
         )
         .await;
         let dir = std::env::temp_dir().join(format!("yuwo-bili-off-{}", std::process::id()));
@@ -2452,6 +2593,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let dir = std::env::temp_dir().join(format!("yuwo-bili-trial-{}", std::process::id()));
@@ -2536,6 +2679,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules, images_seen, sent, _llm_seen) =
@@ -2651,6 +2796,8 @@ mod tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules, images_seen, _sent, _llm_seen) =
@@ -2686,6 +2833,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules, _images_seen, _sent, _llm_seen) =
@@ -2713,6 +2862,8 @@ mod tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules, images_seen, _sent, _llm_seen) =
@@ -2740,6 +2891,8 @@ mod tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules, images_seen, _sent, _llm_seen) =
@@ -2771,6 +2924,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules, _images_seen, _sent, _llm_seen) =
@@ -2798,6 +2953,8 @@ mod tests {
         let (llm_base, send_base, llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules, images_seen, _sent, _llm_seen) =
@@ -2816,6 +2973,275 @@ mod tests {
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
         let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
         assert!(log.contains("[draw]") && log.contains("\"trial\":true"), "chatlog 应有 trial [draw] 行: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 翻唱 e2e 公共装配：LLM mock（system 含"歌词作者"→预设歌词 / lyric_fail 时 500）
+    /// + files+messages 合并 mock。返回 (state, modules, files_seen, sent, llm_seen, synth, dir)。
+    #[allow(clippy::type_complexity)]
+    async fn spawn_sing_mocks(
+        tag: &str,
+        lyric: Option<&str>,
+        lyric_fail: bool,
+        synth_fail: bool,
+        trial: bool,
+    ) -> (
+        Arc<AppState>,
+        Arc<ModuleRegistry>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        Arc<VoiceFakeSynth>,
+        std::path::PathBuf,
+    ) {
+        use axum::routing::post;
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-sing-{tag}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // LLM mock：歌词作者分流 + 记忆提取兜底
+        let llm_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let llm_seen2 = Arc::clone(&llm_seen);
+        let lyric = lyric.map(str::to_string);
+        let lyric_fail = lyric_fail;
+        let llm_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&llm_seen2);
+                let lyric = lyric.clone();
+                let lyric_fail = lyric_fail;
+                async move {
+                    let sys = body["messages"]
+                        .as_array()
+                        .and_then(|m| m.first())
+                        .and_then(|s| s["content"].as_str())
+                        .unwrap_or("");
+                    seen.lock().unwrap().push(body.clone());
+                    if sys.contains("歌词作者") {
+                        if lyric_fail {
+                            return (
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({ "error": { "message": "mock lyric fail" } })),
+                            );
+                        }
+                        return (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({ "choices": [{ "message": { "content": lyric.clone().unwrap_or_default() } }] })),
+                        );
+                    }
+                    // 非歌词调用（不应出现于 /sing 命令路径）
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::json!({ "choices": [{ "message": { "content": "ok" } }] })),
+                    )
+                }
+            }),
+        );
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(llm_listener, llm_app).await.unwrap() });
+
+        // files + messages 合并 mock
+        let files_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let files_seen2 = Arc::clone(&files_seen);
+        let files_app = Router::new().route(
+            "/v2/users/{openid}/files",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&files_seen2);
+                async move {
+                    seen.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "file_info": "SFI1", "file_uuid": "s1", "ttl": 3600 }))
+                }
+            }),
+        );
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sent2 = Arc::clone(&sent);
+        let send_app = Router::new().route(
+            "/v2/users/{openid}/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sent = Arc::clone(&sent2);
+                async move {
+                    sent.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "id": "x" }))
+                }
+            }),
+        );
+        let combined = Router::new().merge(files_app).merge(send_app);
+        let send_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let send_addr = send_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(send_listener, combined).await.unwrap() });
+
+        let synth = Arc::new(VoiceFakeSynth::new(synth_fail));
+        let synth_dyn: Arc<dyn crate::chat::tts::VoiceSynth> = synth.clone() as Arc<dyn crate::chat::tts::VoiceSynth>;
+        let (state, modules) =
+            test_state_full(dir.clone(), format!("http://{llm_addr}"), format!("http://{send_addr}"), trial, Some(synth_dyn)).await;
+        (state, modules, files_seen, sent, llm_seen, synth, dir)
+    }
+
+    #[tokio::test]
+    async fn hub_sing_e2e() {
+        // 4.4：lyric 4 行（第 2 行含 app_secret）→ /sing 下雨的猫
+        //   → FakeSynth 4 次、rate 依序、第 2 次 text 脱敏、files 4×file_type=3/sing.mp3、
+        //     messages 4×msg_seq 1..=4/msg_type=7、stats 4、chatlog [sing]、歌词 LLM 恰 1 次
+        let secret = "appsec-Qq7Xk9Lm2Vb8Nz4Rt6Yw1Pd3Fg5Hj0Aa".to_string();
+        let lyric = format!("第一行雨落屋檐\n月光洒在 {secret} 的窗台\n第三行风过街角\n第四行猫在打盹");
+        let (state, modules, files, sent, llm_seen, synth, dir) =
+            spawn_sing_mocks("e2e", Some(&lyric), false, false, false).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "/sing 下雨的猫"));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+
+        // FakeSynth 4 次调用，rate 依序
+        let calls = synth.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4, "应合成 4 行");
+        assert_eq!(calls[0].2, "+0%");
+        assert_eq!(calls[1].2, "+10%");
+        assert_eq!(calls[2].2, "-5%");
+        assert_eq!(calls[3].2, "+15%");
+        // 第 2 行含 secret → 出站脱敏（清洗在送 TTS 前）
+        assert!(calls[1].0.contains("[已脱敏]"), "第 2 行应脱敏: {}", calls[1].0);
+        assert!(!calls[1].0.contains(&secret), "第 2 行不得含明文 secret: {}", calls[1].0);
+
+        // files 4 次 file_type=3/sing.mp3
+        let files = files.lock().unwrap();
+        assert_eq!(files.len(), 4);
+        for f in files.iter() {
+            assert_eq!(f["file_type"], 3);
+            assert_eq!(f["file_name"], "sing.mp3");
+        }
+        // messages 4 次 msg_seq 1..=4 / msg_type=7
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 4);
+        for (i, m) in sent.iter().enumerate() {
+            assert_eq!(m["msg_type"], 7);
+            assert_eq!(m["msg_seq"], i as u32 + 1);
+        }
+        assert_eq!(state.stats.get().messages_sent, 4);
+        // 歌词 LLM 生成恰 1 次（命令路径不触发记忆提取）
+        let lyric_calls = llm_seen.lock().unwrap().iter()
+            .filter(|b| b["messages"].as_array().and_then(|m| m.first())
+                .and_then(|s| s["content"].as_str()).map(|s| s.contains("歌词作者")).unwrap_or(false)).count();
+        assert_eq!(lyric_calls, 1, "歌词生成应恰 1 次");
+        // chatlog [sing]
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(log.contains("[sing]"), "chatlog 应含 [sing]: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_sing_line_cap() {
+        // 4.4：lyric 10 行 → 行数上限 SING_MAX_LINES=4 → FakeSynth 恰 4 次、messages 恰 4 条
+        let lines: Vec<String> = (1..=10).map(|i| format!("第 {i} 行歌词")).collect();
+        let lyric = lines.join("\n");
+        let (state, modules, files, sent, _llm_seen, synth, dir) =
+            spawn_sing_mocks("cap", Some(&lyric), false, false, false).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "/sing 一首歌"));
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        assert_eq!(synth.calls.lock().unwrap().len(), 4, "10 行应截断为 4 次合成");
+        assert_eq!(files.lock().unwrap().len(), 4, "应上传 4 条语音");
+        assert_eq!(sent.lock().unwrap().len(), 4, "应发送 4 条语音条");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_sing_tts_fail_degrade() {
+        // 4.4：FakeSynth fail=true → files 0、messages 4 条且 content 为四行歌词文本（保达降级）
+        let lyric = "一\n二\n三\n四";
+        let (state, modules, files, sent, _llm_seen, synth, dir) =
+            spawn_sing_mocks("fail", Some(lyric), false, true, false).await;
+        let _ = synth;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "/sing 下雨"));
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        assert_eq!(files.lock().unwrap().len(), 0, "合成失败不应上传");
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 4, "四行应逐行降级为文本");
+        let contents: Vec<&str> = sent.iter().map(|m| m["content"].as_str().unwrap_or("")).collect();
+        assert_eq!(contents, vec!["一", "二", "三", "四"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_sing_no_arg_and_too_long() {
+        // 4.4：空参 → 用法文案；51 字 → 精简提示；两场景 synth 0 调用（命令层短路，不进 handle_sing）
+        let (state, modules, _files, sent, _llm_seen, synth, dir) =
+            spawn_sing_mocks("narg", None, false, false, false).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "/sing"));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let long51 = "主".repeat(51);
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m2", &format!("/sing {long51}")));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        assert_eq!(synth.calls.lock().unwrap().len(), 0, "命令层短路不应合成");
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2, "两场景各发 1 条提示");
+        let c1 = sent[0]["content"].as_str().unwrap_or("");
+        let c2 = sent[1]["content"].as_str().unwrap_or("");
+        assert!(c1.contains("用法：/sing 主题"), "空参应提示用法: {c1}");
+        assert!(c2.contains("主题有点长，精简一点"), "超长应提示精简: {c2}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_sing_voice_off() {
+        // 4.4：voice_enabled=false → "翻唱功能未开启，可在面板开启"，synth/LLM 0 调用
+        let (state, modules, _files, _sent, llm_seen, synth, dir) =
+            spawn_sing_mocks("off", Some("一\n二"), false, false, false).await;
+        state.cfg.write().await.voice_enabled = false;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "/sing 雨"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        assert_eq!(synth.calls.lock().unwrap().len(), 0, "未开启不应合成");
+        assert_eq!(llm_seen.lock().unwrap().len(), 0, "未开启不应调 LLM");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_sing_trial() {
+        // 4.4：trial → 0 files 0 messages 0 LLM + chatlog trial [sing] 行
+        let (state, modules, files, sent, llm_seen, _synth, dir) =
+            spawn_sing_mocks("trial", Some("一\n二\n三\n四"), false, false, true).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "/sing 雨"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        assert_eq!(files.lock().unwrap().len(), 0, "试运行不应上传");
+        assert_eq!(sent.lock().unwrap().len(), 0, "试运行不应发送");
+        assert_eq!(llm_seen.lock().unwrap().len(), 0, "试运行不应调 LLM");
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(log.contains("[sing]") && (log.contains("\"trial\":true") || log.contains("\"trial\": true")), "chatlog 应含 trial [sing]: {log}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
@@ -2864,6 +3290,8 @@ mod group_tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules, images_seen, _sent, llm_seen) =
@@ -2896,6 +3324,8 @@ mod group_tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "正常回复",
+            None,
+            false,
         )
         .await;
         let (state, modules, _images, _sent, llm_seen) =
@@ -2923,6 +3353,8 @@ mod group_tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules, _images, _sent, llm_seen) =
@@ -2961,6 +3393,8 @@ mod group_tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         // mock restrict 端点（合并进 send mock：用独立 server 再覆盖 rest）
@@ -3032,6 +3466,8 @@ mod group_tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "主人说什么都对",
+            None,
+            false,
         )
         .await;
         let (state, modules, _images, _sent, llm_seen) =
@@ -3065,6 +3501,8 @@ mod group_tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let mute_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
@@ -3127,6 +3565,8 @@ mod group_tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let fail_app = Router::new().route(
@@ -3176,6 +3616,8 @@ mod group_tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules, _images, _sent, _llm_seen) =
@@ -3212,6 +3654,8 @@ mod group_tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "不应出现",
+            None,
+            false,
         )
         .await;
         let (state, modules, _images, _sent, _llm_seen) =
@@ -3249,6 +3693,8 @@ mod group_tests {
         let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
             serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
             "正常回复",
+            None,
+            false,
         )
         .await;
         let (state, modules, _images, _sent, llm_seen) =
