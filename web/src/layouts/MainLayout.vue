@@ -4,7 +4,7 @@ import { RouterView, useRoute } from 'vue-router'
 import {
   Activity, BarChart3, Boxes, CircleUser, Cpu, FolderHeart,
   Image as ImageIcon, KeyRound, MessageSquare, Mic, Moon, ScrollText,
-  ShieldCheck, SlidersHorizontal, Sun, Users, Waypoints,
+  ShieldCheck, SlidersHorizontal, Sun, Type, Users, Waypoints,
 } from 'lucide-vue-next'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import StatusDot from '../components/StatusDot.vue'
@@ -87,6 +87,7 @@ const nav: NavGroup[] = [
       { label: '安全', to: '/system/safety', icon: ShieldCheck },
       { label: '模块', to: '/system/modules', icon: Boxes },
       { label: '日志', to: '/system/logs', icon: ScrollText },
+      { label: '预设文案', to: '/settings/texts', icon: Type },
     ],
   },
 ]

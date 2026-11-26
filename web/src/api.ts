@@ -461,3 +461,23 @@ export function deleteKeyword(id: number): Promise<{ ok: boolean }> {
 export function getViolations(limit = 50, offset = 0): Promise<{ total: number; items: ViolationEntry[] }> {
   return request<{ total: number; items: ViolationEntry[] }>(`/violations?limit=${limit}&offset=${offset}`)
 }
+
+export interface TemplateItem {
+  key: string
+  label: string
+  value: string
+  default: string
+  modified: boolean
+}
+
+export function getTemplates(): Promise<{ items: TemplateItem[] }> {
+  return request<{ items: TemplateItem[] }>('/templates')
+}
+
+export function putTemplate(key: string, value: string): Promise<TemplateItem> {
+  return request<TemplateItem>('/templates', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key, value }),
+  })
+}

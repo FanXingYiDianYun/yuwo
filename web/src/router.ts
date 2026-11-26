@@ -16,6 +16,7 @@ import ProactiveView from './views/ProactiveView.vue'
 import BilibiliView from './views/BilibiliView.vue'
 import GroupAdminView from './views/GroupAdminView.vue'
 import ImageView from './views/ImageView.vue'
+import TextsView from './views/TextsView.vue'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -41,5 +42,7 @@ export const router = createRouter({
     { path: '/system/logs', component: LogsView },
     { path: '/system/safety', component: SafetyView },
     { path: '/system/modules', component: ModulesView },
+    // 设置
+    { path: '/settings/texts', component: TextsView },
   ],
 })

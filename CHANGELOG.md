@@ -9,6 +9,7 @@
 - Provider management aligned with CC-Switch（供应商管理对齐 CC-Switch：预设库与三类绑定完善、连通性测试、导入导出、解绑跟随链、绑定跨重启持久化）
 - Group moderation（群管 v1：关键词规则自动回应、违禁词检测与处置（提醒/禁言面板可切）、违规记录、防误禁（主人豁免/冷却/官方普通成员限制））
 - Sing command（翻唱 v1：/sing 命令，LLM 生成改编歌词、Edge TTS 分行念唱并发送语音条，歌词出站经泄漏防护，失败行降级文本）
+- Custom reply templates（预设文案系统：24 处不走 AI 的固定回复面板可自定义，支持占位符 {count}/{minutes}，留空恢复默认，默认值与内置常量逐字一致零漂移）
 
 ## [0.2.0-beta.1] - 2026-11-21
 
