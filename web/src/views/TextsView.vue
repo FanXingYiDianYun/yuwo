@@ -31,7 +31,9 @@ function save(it: TemplateItem) {
 }
 
 function reset(it: TemplateItem) {
-  doSave(it, it.default)
+  // 规格：重置 = PUT 空串（后端 trim 后删 kv，回默认；同时清掉本地草稿）
+  drafts.value[it.key] = ''
+  doSave(it, '')
 }
 
 async function doSave(it: TemplateItem, value: string) {
