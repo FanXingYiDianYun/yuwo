@@ -8,6 +8,7 @@
 
 - [x] QQ 官方 Bot WebSocket 网关接入：Access Token 管理（到期自动刷新）、Gateway 状态机（Hello/Identify/心跳/Resume/自动重连/致命错误停机）
 - [x] Rust 后端（tokio + axum）与 Vue3 Web 面板骨架
+- [x] 翻唱 v1：/sing 命令，LLM 生成改编歌词、Edge TTS 分行念唱并发送语音条（无旋律，念唱形态）
 
 ## 快速开始（开发）
 
@@ -100,8 +101,13 @@ data/modules/echo/
 - [x] B站只读（链接自动解析：视频/直播信息卡）
 - [x] 生图（/draw，OpenAI 兼容端点）
 - [x] 群管 v1（关键词回应 + 违禁词处置：提醒/禁言可切）
+- [x] 翻唱 v1（/sing 念唱：LLM 歌词 + TTS 分行合成）
 - [ ] 模块系统（市场/自动下载/插件 command 能力）
 - [ ] 管理面板全量页面
+
+## 已知限制
+
+- 翻唱为 TTS 念唱（无旋律），Edge TTS 端点区域风控时自动降级为文本歌词。
 
 ## 许可证
 

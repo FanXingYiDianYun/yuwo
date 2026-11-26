@@ -8,6 +8,7 @@
 - Image generation（生图：/draw 命令、OpenAI 兼容 images 端点（可独立配置或跟随模型端点）、提示词出站泄漏防护、面板测试按钮）
 - Provider management aligned with CC-Switch（供应商管理对齐 CC-Switch：预设库与三类绑定完善、连通性测试、导入导出、解绑跟随链、绑定跨重启持久化）
 - Group moderation（群管 v1：关键词规则自动回应、违禁词检测与处置（提醒/禁言面板可切）、违规记录、防误禁（主人豁免/冷却/官方普通成员限制））
+- Sing command（翻唱 v1：/sing 命令，LLM 生成改编歌词、Edge TTS 分行念唱并发送语音条，歌词出站经泄漏防护，失败行降级文本）
 
 ## [0.2.0-beta.1] - 2026-11-21
 
