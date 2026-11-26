@@ -304,14 +304,19 @@ impl Hub {
                     .state
                     .memory
                     .insert_scoped(&cleaned, &chat.to_string(), crate::store::MEMORY_CAP);
-                let reply = if ok { "已记住" } else { "这条我已经记过了" };
-                let _ = self.send_reply(chat, &[reply.to_string()]).await;
+                let reply = if ok {
+                    crate::chat::replies::effective(&self.state.store, "tpl.remember.ok")
+                } else {
+                    crate::chat::replies::effective(&self.state.store, "tpl.remember.dup")
+                };
+                let _ = self.send_reply(chat, std::slice::from_ref(&reply)).await;
             }
             CommandAction::SendSticker => {
                 // 随机取一张 → 上传 → 发送；任一步失败降级为文字提示
                 let sent = self.send_random_sticker(chat).await;
                 if !sent {
-                    let _ = self.send_reply(chat, &["表情发送失败，稍后再试".to_string()]).await;
+                    let msg = crate::chat::replies::effective(&self.state.store, "tpl.sticker.fail");
+                    let _ = self.send_reply(chat, &[msg]).await;
                 }
             }
             CommandAction::SendMarkdown(md) => {
@@ -367,6 +372,11 @@ impl Hub {
             return false;
         }
         let now = crate::chat::memory::now_secs();
+        // 预设文案（面板可自定义；默认值与现常量逐字一致）
+        let remind = crate::chat::replies::effective(&self.state.store, "tpl.mod.remind");
+        let mute_tpl = crate::chat::replies::effective(&self.state.store, "tpl.mod.mute");
+        let mutefail = crate::chat::replies::effective(&self.state.store, "tpl.mod.mutefail");
+        let minutes = (cfg.mute_duration_secs / 60).to_string();
         let (action, reply): (&str, String) = if cfg.group_punish_mode == "mute" {
             match crate::api::groupadmin::group_id_of(chat) {
                 Some(gid) => {
@@ -376,7 +386,7 @@ impl Hub {
                         .store
                         .violation_in_cooldown(sender_openid, "mute", cfg.mute_duration_secs, cfg.mute_cooldown_secs, now)
                     {
-                        ("remind", "请注意言辞，该内容包含违禁词。".to_string())
+                        ("remind", remind.clone())
                     } else {
                         match crate::api::groupadmin::mute_group_member(
                             &self.state.rest,
@@ -388,22 +398,19 @@ impl Hub {
                         {
                             Ok(_) => (
                                 "mute",
-                                format!("请注意言辞，你已被禁言 {} 分钟。", cfg.mute_duration_secs / 60),
+                                crate::chat::replies::render(&mute_tpl, &[("minutes", &minutes)]),
                             ),
                             Err(e) => {
                                 tracing::warn!("禁言执行失败（权限/参数）: {e}");
-                                (
-                                    "mute_failed",
-                                    "请注意言辞（禁言执行失败，请联系管理员检查机器人权限）。".to_string(),
-                                )
+                                ("mute_failed", mutefail)
                             }
                         }
                     }
                 }
-                None => ("remind", "请注意言辞，该内容包含违禁词。".to_string()),
+                None => ("remind", remind.clone()),
             }
         } else {
-            ("remind", "请注意言辞，该内容包含违禁词。".to_string())
+            ("remind", remind)
         };
         self.state.store.violation_insert(
             &chat.to_string(),
@@ -440,9 +447,8 @@ impl Hub {
     /// 安全边界：清洗对象是提示词（出站到第三方绘图端点前防密钥泄漏）；生成图片是二进制，不过文本清洗。
     async fn handle_draw(&self, chat: &ChatId, arg: &str) {
         if !self.state.cfg.read().await.image_gen_enabled {
-            let _ = self
-                .send_reply(chat, &["生图功能未开启，可在面板开启".to_string()])
-                .await;
+            let msg = crate::chat::replies::effective(&self.state.store, "tpl.draw.disabled");
+            let _ = self.send_reply(chat, &[msg]).await;
             return;
         }
         let cfg = self.state.cfg.read().await.clone();
@@ -460,17 +466,17 @@ impl Hub {
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!("生图失败: {e}");
-                let _ = self
-                    .send_reply(chat, &["画图失败，端点可能不支持生图或暂时不可用，稍后再试".to_string()])
-                    .await;
+                let msg = crate::chat::replies::effective(&self.state.store, "tpl.draw.genfail");
+                let _ = self.send_reply(chat, &[msg]).await;
                 return;
             }
         };
+        let uploadfail = crate::chat::replies::effective(&self.state.store, "tpl.draw.uploadfail");
         let file_info = match crate::api::media::upload_media(&self.state.rest, chat, 1, &bytes, "draw.png").await {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!("生图上传失败: {e}");
-                let _ = self.send_reply(chat, &["图片发送失败，稍后再试".to_string()]).await;
+                let _ = self.send_reply(chat, std::slice::from_ref(&uploadfail)).await;
                 return;
             }
         };
@@ -484,7 +490,7 @@ impl Hub {
             }
             Err(e) => {
                 tracing::warn!("图片发送失败: {e}");
-                let _ = self.send_reply(chat, &["图片发送失败，稍后再试".to_string()]).await;
+                let _ = self.send_reply(chat, &[uploadfail]).await;
             }
         }
     }
@@ -493,17 +499,17 @@ impl Hub {
     /// 未开启/合成失败/上传失败 → 文字提示降级；窗口耗尽仅 warn（无窗口可降级）。
     async fn handle_speak(&self, chat: &ChatId, arg: &str) {
         if !self.state.cfg.read().await.voice_enabled {
-            let _ = self
-                .send_reply(chat, &["语音功能未开启，可在面板开启".to_string()])
-                .await;
+            let msg = crate::chat::replies::effective(&self.state.store, "tpl.voice.disabled");
+            let _ = self.send_reply(chat, &[msg]).await;
             return;
         }
         let cfg = self.state.cfg.read().await.clone();
+        let fail = crate::chat::replies::effective(&self.state.store, "tpl.voice.fail");
         let bytes = match self.state.voice.synthesize(arg, &cfg.voice_voice, &cfg.voice_rate).await {
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!("语音合成失败: {e}");
-                let _ = self.send_reply(chat, &["语音合成失败，稍后再试".to_string()]).await;
+                let _ = self.send_reply(chat, std::slice::from_ref(&fail)).await;
                 return;
             }
         };
@@ -519,7 +525,7 @@ impl Hub {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!("语音上传失败: {e}");
-                let _ = self.send_reply(chat, &["语音合成失败，稍后再试".to_string()]).await;
+                let _ = self.send_reply(chat, &[fail]).await;
                 return;
             }
         };
@@ -543,16 +549,16 @@ impl Hub {
     async fn handle_sing(&self, chat: &ChatId, arg: &str) {
         let cfg = self.state.cfg.read().await.clone();
         if !cfg.voice_enabled {
-            let _ = self
-                .send_reply(chat, &["翻唱功能未开启，可在面板开启".to_string()])
-                .await;
+            let msg = crate::chat::replies::effective(&self.state.store, "tpl.sing.disabled");
+            let _ = self.send_reply(chat, &[msg]).await;
             return;
         }
+        let lyricsfail = crate::chat::replies::effective(&self.state.store, "tpl.sing.lyricsfail");
         // 歌词生成（必须 acquire llm 并发许可；与主对话共享上限）
         let llm = match &*self.state.llm.read().await {
             Some(l) => l.clone(),
             None => {
-                let _ = self.send_reply(chat, &["歌词生成失败，稍后再试".to_string()]).await;
+                let _ = self.send_reply(chat, std::slice::from_ref(&lyricsfail)).await;
                 return;
             }
         };
@@ -568,7 +574,7 @@ impl Hub {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!("歌词生成失败: {e}");
-                let _ = self.send_reply(chat, &["歌词生成失败，稍后再试".to_string()]).await;
+                let _ = self.send_reply(chat, &[lyricsfail]).await;
                 return;
             }
         };
@@ -582,7 +588,8 @@ impl Hub {
             .take(SING_MAX_LINES)
             .collect();
         if lines.is_empty() {
-            let _ = self.send_reply(chat, &["生成的歌词是空的，再试一次".to_string()]).await;
+            let msg = crate::chat::replies::effective(&self.state.store, "tpl.sing.empty");
+            let _ = self.send_reply(chat, &[msg]).await;
             return;
         }
         // 语速微变模拟节奏感：四档循环
@@ -675,12 +682,11 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use crate::modules::BuiltinModule;
     use axum::{Json, Router};
     use axum::extract::Query;
     use base64::Engine as _;
     use crate::api::RestClient;
+    use crate::modules::BuiltinModule;
     use crate::chat::chatlog::ChatlogWriter;
     use crate::chat::reply_window::WindowStore;
     use crate::chat::session::SessionManager;
@@ -2191,6 +2197,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hub_template_mod_remind_custom() {
+        // GATE-R3：自定义 tpl.mod.remind → 违禁词命中发自定义文案（violation/action 逻辑不变）
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-tpl-mod-{}", std::process::id()));
+        let (llm_base, send_base, _llm_seen, sent) = crate::chat::hub::tests::spawn_llm_and_send_mocks(
+            serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+            "不应出现",
+            None,
+            false,
+        )
+        .await;
+        let (state, modules, _i, _s, _l) =
+            crate::chat::hub::tests::make_draw_state(dir.clone(), llm_base, send_base, "b64", sent.clone(), _llm_seen).await;
+        {
+            let prev = state.cfg.read().await.clone();
+            let mut next = prev.clone();
+            next.allow_groups = "G1".into();
+            state.apply_config(next, &prev).await;
+        }
+        state.cfg.write().await.forbidden_words = "垃圾".into();
+        state.cfg.write().await.group_punish_mode = "remind".into();
+        state.store.set_raw("tpl.mod.remind", "主人自定义提醒：注意发言").unwrap();
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::group_tests::group_event("m1", "G1", "MEM1", "你是垃圾"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["content"], "主人自定义提醒：注意发言", "应发自定义提醒文案");
+        // violation/action 逻辑不变
+        let (total, items) = state.store.violation_list(10, 0);
+        assert_eq!(total, 1);
+        assert_eq!(items[0].action, "remind");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_template_voice_fail_custom() {
+        // GATE-R3：自定义 tpl.voice.fail → FakeSynth 失败 → 发自定义降级文本
+        crate::logging::init();
+        let (send_base, _files, sent) = spawn_files_and_send_mocks().await;
+        let dir = std::env::temp_dir().join(format!("yuwo-tpl-voicefail-{}", std::process::id()));
+        let (state, modules) =
+            test_state_full(dir.clone(), "http://127.0.0.1:1".into(), send_base, false, Some(Arc::new(VoiceFakeSynth::new(true)))).await;
+        state.store.set_raw("tpl.voice.fail", "声音合成罢工了，稍后再试").unwrap();
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "/voice 你好"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["content"], "声音合成罢工了，稍后再试", "应发自定义合成失败文案");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_template_meme_list_placeholder() {
+        // GATE-R3：预置 2 张表情 + tpl.meme.list 设"库存 {count} 张哦" → /meme list 发"库存 2 张哦"
+        crate::logging::init();
+        let (send_base, _files, sent) = spawn_files_and_send_mocks().await;
+        let dir = std::env::temp_dir().join(format!("yuwo-tpl-meme-{}", std::process::id()));
+        let (state, modules) =
+            test_state_full(dir.clone(), "http://127.0.0.1:1".into(), send_base, false, None).await;
+        let now = crate::chat::memory::now_secs();
+        state.store.sticker_insert("h1", "png", 10, "c2c:O", "O", now);
+        state.store.sticker_insert("h2", "png", 10, "c2c:O", "O", now);
+        state.store.set_raw("tpl.meme.list", "库存 {count} 张哦").unwrap();
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "/meme list"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["content"], "库存 2 张哦", "占位符 count 应替换为张数");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_template_defaults_zero_drift() {
+        // GATE-R3：不设任何模板 → /draw 空参、/voice 超长、/remember 成功 三场景回复与现常量逐字一致（零漂移哨兵）
+        crate::logging::init();
+        let (send_base, _files, sent) = spawn_files_and_send_mocks().await;
+        let dir = std::env::temp_dir().join(format!("yuwo-tpl-drift-{}", std::process::id()));
+        let (state, modules) =
+            test_state_full(dir.clone(), "http://127.0.0.1:1".into(), send_base, false, None).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "/draw"));
+        let long = "长".repeat(301);
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m2", &format!("/voice {long}")));
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m3", "/remember 鱼窝爱虾"));
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let sends = sent.lock().unwrap();
+        let contents: Vec<&str> = sends.iter().map(|m| m["content"].as_str().unwrap_or("")).collect();
+        assert!(contents.contains(&"用法：/draw 描述你想画的画面"), "draw 空参应默认文案: {contents:?}");
+        assert!(contents.contains(&"太长了，短一点我再念"), "voice 超长应默认文案: {contents:?}");
+        assert!(contents.contains(&"已记住"), "remember 成功应默认文案: {contents:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn hub_asr_voice_input_e2e() {
         // 语音消息（content 空 + asr_refer_text）→ 按转写文本进管线：chatlog user 行、LLM 调用、回复
         crate::logging::init();
@@ -3267,7 +3390,6 @@ mod group_tests {
     use tokio::sync::broadcast;
     use axum::{Json, Router};
     use axum::routing::post;
-    use crate::modules::BuiltinModule;
     use crate::api::RestClient;
 
     pub(crate) fn group_event(msg_id: &str, group_openid: &str, member_openid: &str, content: &str) -> DispatchEvent {
@@ -3417,7 +3539,6 @@ mod group_tests {
             crate::chat::hub::tests::make_draw_state(dir.clone(), llm_base, send_base, "b64", sent.clone(), _llm_seen).await;
         // 覆盖 rest 指向 mute mock（messages 也走这里——mute mock 无 messages 路由 → 提醒发送 404 忽略）
         let store2 = Arc::new(crate::store::ConfigRepo::open(dir.join("s2").to_str().unwrap()).unwrap());
-        let cfg = state.cfg.read().await.clone();
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
         tokens.preset_token_for_test("t").await;
         let state = {

@@ -866,6 +866,26 @@ impl ConfigRepo {
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store 锁中毒"))?;
         kv_set(&conn, &format!("cfg.{key}"), value)
     }
+
+    /// 无 cfg. 前缀读取原始 kv（预设文案模板专用；与 cfg.* 配置完全隔离，严禁混入 put_config）。
+    pub fn get_raw(&self, key: &str) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        kv_get(&conn, key).ok().flatten()
+    }
+
+    /// 无 cfg. 前缀写入原始 kv。
+    pub fn set_raw(&self, key: &str, value: &str) -> Result<(), anyhow::Error> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store 锁中毒"))?;
+        kv_set(&conn, key, value)
+    }
+
+    /// 无 cfg. 前缀删除原始 kv（模板重置）。
+    pub fn delete_raw(&self, key: &str) -> Result<(), anyhow::Error> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store 锁中毒"))?;
+        conn.execute("DELETE FROM kv WHERE key = ?1", [key])
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("kv 删除失败: {e}"))
+    }
 }
 
 /// kv 读取。

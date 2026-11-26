@@ -197,6 +197,8 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/keywords/{id}", axum::routing::delete(delete_keyword))
         .route("/api/violations", get(list_violations))
         .route("/api/person/{id}", axum::routing::delete(delete_person))
+        .route("/api/templates", get(list_templates))
+        .route("/api/templates", axum::routing::put(put_template))
         .with_state(state);
 
     let static_router = if web_dist.exists() {
@@ -877,6 +879,29 @@ async fn list_violations(
     let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     let (total, items) = state.store.violation_list(limit, offset);
     Json(serde_json::json!({ "total": total, "items": items }))
+}
+
+/// GET /api/templates：预设文案全量 24 项（key/label/value=生效值/default/modified）。
+async fn list_templates(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let items = crate::chat::replies::list(&state.store);
+    Json(serde_json::json!({ "items": items }))
+}
+
+/// PUT /api/templates {"key","value"}：保存预设文案。未知 key / 越界 → 400；空串 = 重置回默认。
+async fn put_template(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<crate::chat::replies::TemplateItem>, (axum::http::StatusCode, String)> {
+    let key = body["key"].as_str().unwrap_or("");
+    let value = body["value"].as_str().unwrap_or("");
+    if let Err(e) = crate::chat::replies::set(&state.store, key, value) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, e));
+    }
+    let item = crate::chat::replies::list(&state.store)
+        .into_iter()
+        .find(|i| i.key == key)
+        .ok_or((axum::http::StatusCode::NOT_FOUND, "未知模板".into()))?;
+    Ok(Json(item))
 }
 
 /// POST /api/image/test {"prompt"}：用当前配置生成（不发送 QQ）。prompt 1..=100 字。
@@ -1971,6 +1996,52 @@ mod tests {
         assert_eq!(r["mute_cooldown_secs"], 86400, "越界应 clamp 上界");
         let body: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
         assert_eq!(body["mute_cooldown_secs"], 86400);
+    }
+
+    #[tokio::test]
+    async fn templates_endpoints_list_save_reset_bounds() {
+        // GATE-R2：list 全 24 项默认 modified=false；PUT 自定义 → modified=true 且 GET 反映；PUT 空串 → 回默认；未知 key / 501 字 → 400
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // list：24 项、全默认、modified 全 false
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/templates")).await.unwrap().json().await.unwrap();
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 24, "注册表 24 项");
+        let keys: Vec<&str> = items.iter().map(|x| x["key"].as_str().unwrap()).collect();
+        assert!(keys.contains(&"tpl.mod.remind") && keys.contains(&"tpl.help") && keys.contains(&"tpl.meme.list"));
+        assert!(items.iter().all(|x| x["modified"] == false), "未自定义应全 modified=false");
+        // 自定义 tpl.mod.remind
+        let r: serde_json::Value = client.put(format!("{base}/api/templates"))
+            .json(&serde_json::json!({ "key": "tpl.mod.remind", "value": "主人自定义提醒" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["modified"], true, "自定义后应 modified=true");
+        assert_eq!(r["value"], "主人自定义提醒");
+        assert_eq!(r["default"], "请注意言辞，该内容包含违禁词。");
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/templates")).await.unwrap().json().await.unwrap();
+        let it = body["items"].as_array().unwrap().iter().find(|x| x["key"] == "tpl.mod.remind").unwrap();
+        assert_eq!(it["modified"], true);
+        assert_eq!(it["value"], "主人自定义提醒");
+        // 重置：PUT 空串 → 回默认 modified=false
+        let r: serde_json::Value = client.put(format!("{base}/api/templates"))
+            .json(&serde_json::json!({ "key": "tpl.mod.remind", "value": "   " }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["modified"], false, "重置后应 modified=false");
+        assert_eq!(r["value"], "请注意言辞，该内容包含违禁词。");
+        // 未知 key → 400
+        let resp = client.put(format!("{base}/api/templates"))
+            .json(&serde_json::json!({ "key": "tpl.nope", "value": "x" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // 501 字 → 400
+        let long = "字".repeat(501);
+        let resp = client.put(format!("{base}/api/templates"))
+            .json(&serde_json::json!({ "key": "tpl.help", "value": long }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // 模板与 cfg.* 隔离：GET /api/config 无 tpl 字段
+        let cfg: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert!(cfg.get("templates").is_none() && cfg.get("tpl.help").is_none(), "模板键不得混入 config 视图");
     }
 
     #[tokio::test]

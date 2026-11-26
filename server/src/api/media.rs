@@ -79,7 +79,6 @@ pub async fn send_media(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     #[test]
     fn upload_body_shape_is_official() {

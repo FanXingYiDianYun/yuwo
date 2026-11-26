@@ -81,8 +81,14 @@ impl BuiltinModule {
     }
 
     /// 命令短路：Some(action) = 该消息由命令处理、不走 LLM。
-    /// sticker_count：表情库张数（/meme list 与空库提示用）。
-    pub async fn handle_command(&self, ctx: &MsgCtx, sticker_count: i64) -> Option<CommandAction> {
+    /// sticker_count：表情库张数（/meme list 与空库提示用）；texts：预设文案包（面板可自定义，默认零漂移）。
+    pub async fn handle_command(
+        &self,
+        ctx: &MsgCtx,
+        sticker_count: i64,
+        texts: &crate::chat::replies::CommandTexts,
+    ) -> Option<CommandAction> {
+        use crate::chat::replies::render;
         let text = ctx.text.trim();
         if !text.starts_with('/') {
             return None;
@@ -91,9 +97,7 @@ impl BuiltinModule {
         let cmd = parts.next().unwrap_or("").to_lowercase();
         let arg = parts.next().unwrap_or("").trim();
         match cmd.as_str() {
-            "/help" => Some(CommandAction::Text(
-                "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来\n/draw 提示词 画一张图\n/sing 主题 围绕主题念唱一段歌词".into(),
-            )),
+            "/help" => Some(CommandAction::Text(texts.help.clone())),
             "/sing" => {
                 if arg.is_empty() {
                     Some(CommandAction::Text("用法：/sing 主题——我给你念唱一段".into()))
@@ -105,18 +109,18 @@ impl BuiltinModule {
             }
             "/draw" => {
                 if arg.is_empty() {
-                    Some(CommandAction::Text("用法：/draw 描述你想画的画面".into()))
+                    Some(CommandAction::Text(texts.draw_usage.clone()))
                 } else if arg.chars().count() > 200 {
-                    Some(CommandAction::Text("描述有点长，精简一点我再画".into()))
+                    Some(CommandAction::Text(texts.draw_toolong.clone()))
                 } else {
                     Some(CommandAction::GenerateImage(arg.to_string()))
                 }
             }
             "/voice" => {
                 if arg.is_empty() {
-                    Some(CommandAction::Text("用法：/voice 内容".into()))
+                    Some(CommandAction::Text(texts.voice_usage.clone()))
                 } else if arg.chars().count() > 300 {
-                    Some(CommandAction::Text("太长了，短一点我再念".into()))
+                    Some(CommandAction::Text(texts.voice_toolong.clone()))
                 } else {
                     Some(CommandAction::Speak(arg.to_string()))
                 }
@@ -129,27 +133,26 @@ impl BuiltinModule {
                     Some(CommandAction::Text(arg.to_string()))
                 }
             }
-            "/meme" if arg == "list" => Some(CommandAction::Text(format!(
-                "表情库共 {sticker_count} 张，发送 /meme 随机发一张"
+            "/meme" if arg == "list" => Some(CommandAction::Text(render(
+                &texts.meme_list_tpl,
+                &[("count", &sticker_count.to_string())],
             ))),
             "/meme" => {
                 if sticker_count == 0 {
-                    Some(CommandAction::Text("表情库还是空的，在会话里给我发图就有了".into()))
+                    Some(CommandAction::Text(texts.meme_empty.clone()))
                 } else {
                     Some(CommandAction::SendSticker)
                 }
             }
-            "/about" => Some(CommandAction::SendMarkdown(
-                "**yuwo · 鱼窝**\n\n以 QQ 官方 Bot API（WebSocket）为接入的模块化 AI 陪伴机器人。\n\n发送 /help 查看命令".into(),
-            )),
+            "/about" => Some(CommandAction::SendMarkdown(texts.about.clone())),
             "/remember" => {
                 if arg.is_empty() {
-                    Some(CommandAction::Text("用法：/remember 内容".into()))
+                    Some(CommandAction::Text(texts.remember_usage.clone()))
                 } else {
                     Some(CommandAction::Remember(arg.to_string()))
                 }
             }
-            _ => Some(CommandAction::Text("未知命令，发送 /help 查看可用命令".into())),
+            _ => Some(CommandAction::Text(texts.unknown.clone())),
         }
     }
 
@@ -373,7 +376,9 @@ impl ModuleRegistry {
     }
 
     /// 命令短路：遍历 enabled 内置模块，第一个命中的动作生效。
+    /// 文案现读（面板"预设文案"页改动即时生效，无需重启/热更）。
     pub async fn handle_command(&self, ctx: &MsgCtx) -> Option<CommandAction> {
+        let texts = crate::chat::replies::CommandTexts::from_repo(&self.store);
         let entries: Vec<(ModuleManifest, ModuleKind)> = {
             let manifests = self.manifests.read().await;
             manifests.values().map(|m| (m.clone(), m.kind)).collect()
@@ -384,7 +389,7 @@ impl ModuleRegistry {
             }
             if let Ok(builtin) = BuiltinModule::try_from_id(&manifest.id) {
                 let sticker_count = self.sticker_count().await;
-                if let Some(action) = builtin.handle_command(ctx, sticker_count).await {
+                if let Some(action) = builtin.handle_command(ctx, sticker_count, &texts).await {
                     return Some(action);
                 }
             }
@@ -572,7 +577,6 @@ impl BuiltinModule {
 mod tests {
     use std::path::Path;
     use super::*;
-    use crate::modules::plugin::{request_pre_llm, PluginState};
 
     fn ctx(text: &str) -> MsgCtx {
         MsgCtx { chat_id: "c2c:U1".into(), sender: "U1".into(), text: text.into() }
@@ -581,75 +585,76 @@ mod tests {
     #[tokio::test]
     async fn prefix_command_spec() {
         let m = BuiltinModule::PrefixCommand;
+        let texts = crate::chat::replies::CommandTexts::defaults();
         assert_eq!(
-            m.handle_command(&ctx("/help"), 0).await,
+            m.handle_command(&ctx("/help"), 0, &texts).await,
             Some(CommandAction::Text(
                 "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来\n/draw 提示词 画一张图\n/sing 主题 围绕主题念唱一段歌词".into(),
             ))
         );
         // /sing：空参用法、超长拒绝（>50）、正常 → Sing
         assert_eq!(
-            m.handle_command(&ctx("/sing"), 0).await,
+            m.handle_command(&ctx("/sing"), 0, &texts).await,
             Some(CommandAction::Text("用法：/sing 主题——我给你念唱一段".into()))
         );
         let long51 = "主".repeat(51);
         assert_eq!(
-            m.handle_command(&ctx(&format!("/sing {long51}")), 0).await,
+            m.handle_command(&ctx(&format!("/sing {long51}")), 0, &texts).await,
             Some(CommandAction::Text("主题有点长，精简一点".into()))
         );
         let ok50 = "主".repeat(50);
         assert!(matches!(
-            m.handle_command(&ctx(&format!("/sing {ok50}")), 0).await,
+            m.handle_command(&ctx(&format!("/sing {ok50}")), 0, &texts).await,
             Some(CommandAction::Sing(_))
         ));
-        assert_eq!(m.handle_command(&ctx("/ping"), 0).await, Some(CommandAction::Text("pong".into())));
+        assert_eq!(m.handle_command(&ctx("/ping"), 0, &texts).await, Some(CommandAction::Text("pong".into())));
         assert_eq!(
-            m.handle_command(&ctx("/echo 你好"), 0).await,
+            m.handle_command(&ctx("/echo 你好"), 0, &texts).await,
             Some(CommandAction::Text("你好".into()))
         );
         assert_eq!(
-            m.handle_command(&ctx("/echo"), 0).await,
+            m.handle_command(&ctx("/echo"), 0, &texts).await,
             Some(CommandAction::Text("用法：/echo 内容".into()))
         );
         assert_eq!(
-            m.handle_command(&ctx("/nope"), 0).await,
+            m.handle_command(&ctx("/nope"), 0, &texts).await,
             Some(CommandAction::Text("未知命令，发送 /help 查看可用命令".into()))
         );
-        assert_eq!(m.handle_command(&ctx("普通消息"), 0).await, None);
-        assert_eq!(m.handle_command(&ctx("  /ping"), 0).await, Some(CommandAction::Text("pong".into())));
+        assert_eq!(m.handle_command(&ctx("普通消息"), 0, &texts).await, None);
+        assert_eq!(m.handle_command(&ctx("  /ping"), 0, &texts).await, Some(CommandAction::Text("pong".into())));
         // /meme：空库提示、list 文案、非空 → SendSticker
         assert_eq!(
-            m.handle_command(&ctx("/meme"), 0).await,
+            m.handle_command(&ctx("/meme"), 0, &texts).await,
             Some(CommandAction::Text("表情库还是空的，在会话里给我发图就有了".into()))
         );
         assert_eq!(
-            m.handle_command(&ctx("/meme list"), 7).await,
+            m.handle_command(&ctx("/meme list"), 7, &texts).await,
             Some(CommandAction::Text("表情库共 7 张，发送 /meme 随机发一张".into()))
         );
-        assert_eq!(m.handle_command(&ctx("/meme"), 3).await, Some(CommandAction::SendSticker));
+        assert_eq!(m.handle_command(&ctx("/meme"), 3, &texts).await, Some(CommandAction::SendSticker));
         // /about → markdown
         assert!(matches!(
-            m.handle_command(&ctx("/about"), 0).await,
+            m.handle_command(&ctx("/about"), 0, &texts).await,
             Some(CommandAction::SendMarkdown(_))
         ));
         // /voice：空参用法、超长拒绝、正常 → Speak
         assert_eq!(
-            m.handle_command(&ctx("/voice"), 0).await,
+            m.handle_command(&ctx("/voice"), 0, &texts).await,
             Some(CommandAction::Text("用法：/voice 内容".into()))
         );
         let long = "长".repeat(301);
         assert_eq!(
-            m.handle_command(&ctx(&format!("/voice {long}")), 0).await,
+            m.handle_command(&ctx(&format!("/voice {long}")), 0, &texts).await,
             Some(CommandAction::Text("太长了，短一点我再念".into()))
         );
         assert_eq!(
-            m.handle_command(&ctx("/voice 你好呀"), 0).await,
+            m.handle_command(&ctx("/voice 你好呀"), 0, &texts).await,
             Some(CommandAction::Speak("你好呀".into()))
         );
         // 300 字整 → 允许
         let ok300 = "字".repeat(300);
         assert!(matches!(
-            m.handle_command(&ctx(&format!("/voice {ok300}")), 0).await,
+            m.handle_command(&ctx(&format!("/voice {ok300}")), 0, &texts).await,
             Some(CommandAction::Speak(_))
         ));
     }
