@@ -4,6 +4,7 @@ pub mod hub;
 pub mod imagegen;
 pub mod llm;
 pub mod memory;
+pub mod quiet;
 pub mod mood;
 pub mod reply;
 pub mod replies;

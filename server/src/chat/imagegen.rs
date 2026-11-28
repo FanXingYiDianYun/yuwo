@@ -432,6 +432,9 @@ mod tests {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
         }
     }
 

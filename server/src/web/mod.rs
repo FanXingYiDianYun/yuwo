@@ -56,6 +56,9 @@ pub struct ConfigView {
     pub group_punish_mode: String,
     pub mute_duration_secs: i64,
     pub mute_cooldown_secs: i64,
+    pub quiet_enabled: bool,
+    pub quiet_start: String,
+    pub quiet_end: String,
 }
 
 /// PUT /api/config 请求体（各字段均可选）。
@@ -109,6 +112,12 @@ pub struct ConfigPatch {
     pub mute_duration_secs: Option<i64>,
     #[serde(default)]
     pub mute_cooldown_secs: Option<i64>,
+    #[serde(default)]
+    pub quiet_enabled: Option<bool>,
+    #[serde(default)]
+    pub quiet_start: Option<String>,
+    #[serde(default)]
+    pub quiet_end: Option<String>,
 }
 
 /// 静态目录锚定（F-G4）：
@@ -177,6 +186,9 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/stickers", get(list_stickers))
         .route("/api/stickers/{hash}", axum::routing::delete(delete_sticker))
         .route("/api/stickers/{hash}/raw", get(sticker_raw))
+        .route("/api/stickers/delete_batch", axum::routing::post(stickers_delete_batch))
+        .route("/api/stickers/export", get(stickers_export))
+        .route("/api/stickers/import", axum::routing::post(stickers_import))
         .route("/api/memories", get(list_memories).post(add_memory))
         .route("/api/memory/{id}", axum::routing::delete(delete_memory))
         .route("/api/mood", get(get_mood).put(put_mood))
@@ -199,6 +211,9 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/person/{id}", axum::routing::delete(delete_person))
         .route("/api/templates", get(list_templates))
         .route("/api/templates", axum::routing::put(put_template))
+        // 表情导入 base64 内联（单项 ≤5MB → 体 ≈6.7MB）超出 axum 默认 2MB；抬至 32MB（axum 内置，无新依赖）。
+        // 其余端点 body 极小，抬上限无副作用；handler 内仍有逐项 5MB / 500 项校验兜底。
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state);
 
     let static_router = if web_dist.exists() {
@@ -297,6 +312,9 @@ fn config_view(cfg: &crate::config::Config) -> ConfigView {
         group_punish_mode: cfg.group_punish_mode.clone(),
         mute_duration_secs: cfg.mute_duration_secs,
         mute_cooldown_secs: cfg.mute_cooldown_secs,
+        quiet_enabled: cfg.quiet_enabled,
+        quiet_start: cfg.quiet_start.clone(),
+        quiet_end: cfg.quiet_end.clone(),
     }
 }
 
@@ -399,9 +417,31 @@ async fn put_config(
     if let Some(v) = patch.mute_cooldown_secs {
         next.mute_cooldown_secs = v.clamp(0, 86_400);
     }
+    // 安静时段：enabled 布尔直写；start/end 非法 HH:MM → 400（显式拒绝，防静默失效）
+    if let Some(v) = patch.quiet_enabled {
+        next.quiet_enabled = v;
+    }
+    if let Some(v) = &patch.quiet_start {
+        if crate::chat::quiet::parse_hhmm(v.trim()).is_none() {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                "quiet_start 需 HH:MM 格式".into(),
+            ));
+        }
+        next.quiet_start = v.trim().to_string();
+    }
+    if let Some(v) = &patch.quiet_end {
+        if crate::chat::quiet::parse_hhmm(v.trim()).is_none() {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                "quiet_end 需 HH:MM 格式".into(),
+            ));
+        }
+        next.quiet_end = v.trim().to_string();
+    }
 
     // 写 repo（secret 写入本地 SQLite，与 .env 同级风险，可接受）
-    let repo_pairs: [(&str, String); 24] = [
+    let repo_pairs: [(&str, String); 27] = [
         ("app_id", next.app_id.clone()),
         ("app_secret", next.app_secret.clone()),
         ("llm_base_url", next.llm_base_url.clone()),
@@ -426,6 +466,9 @@ async fn put_config(
         ("group_punish_mode", next.group_punish_mode.clone()),
         ("mute_duration_secs", next.mute_duration_secs.to_string()),
         ("mute_cooldown_secs", next.mute_cooldown_secs.to_string()),
+        ("quiet_enabled", next.quiet_enabled.to_string()),
+        ("quiet_start", next.quiet_start.clone()),
+        ("quiet_end", next.quiet_end.clone()),
     ];
     for (k, v) in &repo_pairs {
         if let Err(e) = state.store.set(k, v) {
@@ -887,13 +930,17 @@ async fn list_templates(State(state): State<std::sync::Arc<AppState>>) -> Json<s
     Json(serde_json::json!({ "items": items }))
 }
 
-/// PUT /api/templates {"key","value"}：保存预设文案。未知 key / 越界 → 400；空串 = 重置回默认。
+/// PUT /api/templates {"key","value"}：保存预设文案。未知 key / 越界 / 缺 value 字段 → 400；
+/// 显式空串 = 重置回默认（与"缺 value"语义不同：缺字段是请求不合法）。
 async fn put_template(
     State(state): State<std::sync::Arc<AppState>>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<crate::chat::replies::TemplateItem>, (axum::http::StatusCode, String)> {
     let key = body["key"].as_str().unwrap_or("");
-    let value = body["value"].as_str().unwrap_or("");
+    // R-c2（S 轮）：value 键缺失或为 Null/非字符串 → 400；显式 "" 仍是合法重置
+    let value = body["value"]
+        .as_str()
+        .ok_or((axum::http::StatusCode::BAD_REQUEST, "缺少 value（显式空串 = 重置，请传 \"\"）".into()))?;
     if let Err(e) = crate::chat::replies::set(&state.store, key, value) {
         return Err((axum::http::StatusCode::BAD_REQUEST, e));
     }
@@ -1060,6 +1107,142 @@ async fn delete_sticker(
     }
     let ok = state.store.sticker_delete(&hash);
     Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
+/// 表情文件路径（data_dir/stickers/<hash>.<ext>）。
+fn sticker_file_path(data_dir: &str, meta: &crate::store::StickerMeta) -> std::path::PathBuf {
+    std::path::Path::new(data_dir).join("stickers").join(format!("{}.{}", meta.content_hash, meta.ext))
+}
+
+/// POST /api/stickers/delete_batch {"hashes":[...]}：逐个 valid_hash 校验（任一非法 → 400）→
+/// 数量 1..=200 → 循环复用既有删除逻辑（删文件 + 删行）→ {ok:true, deleted:n}。
+#[derive(serde::Deserialize)]
+struct StickerBatchBody {
+    hashes: Vec<String>,
+}
+
+async fn stickers_delete_batch(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<StickerBatchBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    for h in &body.hashes {
+        if !valid_hash(h) {
+            return Err((axum::http::StatusCode::BAD_REQUEST, format!("hash 格式非法: {h}")));
+        }
+    }
+    if body.hashes.is_empty() || body.hashes.len() > 200 {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "数量需 1~200".into()));
+    }
+    let data_dir = state.cfg.read().await.data_dir.clone();
+    let mut deleted = 0usize;
+    for h in &body.hashes {
+        // 复用既有单删逻辑：删文件 + 删行（防孤儿文件）
+        if let Some(m) = state.store.sticker_get(h) {
+            let p = sticker_file_path(&data_dir, &m);
+            if p.exists() {
+                std::fs::remove_file(&p).ok();
+            }
+        }
+        if state.store.sticker_delete(h) {
+            deleted += 1;
+        }
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
+}
+
+/// GET /api/stickers/export：全部表情 → JSON（data_b64 = 文件字节 base64 内联，零新依赖）。
+/// 总原始字节 > 50MB → 400。Content-Disposition: attachment。
+async fn stickers_export(
+    State(state): State<std::sync::Arc<AppState>>,
+) -> Result<axum::response::Response, (axum::http::StatusCode, String)> {
+    use base64::Engine as _;
+    const MAX_TOTAL: u64 = 50 * 1024 * 1024;
+    let data_dir = state.cfg.read().await.data_dir.clone();
+    // i64::MAX（SQLite 整数域内）；usize::MAX 超出 i64 域会导致 LIMIT 绑定失败返回空
+    let (total, metas) = state.store.sticker_list(i64::MAX as usize, 0);
+    let mut raw_total: u64 = 0;
+    for m in &metas {
+        raw_total += m.bytes.max(0) as u64;
+    }
+    if raw_total > MAX_TOTAL {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "表情库过大，请先分批删除".into()));
+    }
+    let mut items = Vec::new();
+    for m in &metas {
+        let p = sticker_file_path(&data_dir, m);
+        let bytes = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(_) => continue, // 文件缺失：跳过（不中断导出）
+        };
+        let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        items.push(serde_json::json!({
+            "content_hash": m.content_hash,
+            "ext": m.ext,
+            "bytes": m.bytes,
+            "first_seen": m.first_seen,
+            "use_count": m.use_count,
+            "data_b64": data_b64,
+        }));
+    }
+    let body = serde_json::json!({ "exported_at": crate::chat::memory::now_secs(), "count": total, "items": items }).to_string();
+    Ok(axum::response::Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"yuwo-stickers.json\"")
+        .body(axum::body::Body::from(body))
+        .unwrap())
+}
+
+/// POST /api/stickers/import {"items":[{ext, data_b64}]}：items ≤500、单项解码 ≤5MB、
+/// ext ∈ png/jpg/gif/webp、base64 可解码 → sha256 → 复用 sticker_insert（hash 已存在 → skip）。
+/// 不校验图片 magic（信任本地文件，与收集器同口径）。
+#[derive(serde::Deserialize)]
+struct StickerImportBody {
+    items: Vec<serde_json::Value>,
+}
+
+async fn stickers_import(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<StickerImportBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    const MAX_ONE: usize = 5 * 1024 * 1024;
+    if body.items.len() > 500 {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "items 超过 500 项".into()));
+    }
+    let data_dir = state.cfg.read().await.data_dir.clone();
+    let dir = std::path::Path::new(&data_dir).join("stickers");
+    let now = crate::chat::memory::now_secs();
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    for it in &body.items {
+        let ext = it["ext"].as_str().unwrap_or("").trim().to_string().to_ascii_lowercase();
+        let data_b64 = it["data_b64"].as_str().unwrap_or("");
+        if !matches!(ext.as_str(), "png" | "jpg" | "gif" | "webp") {
+            return Err((axum::http::StatusCode::BAD_REQUEST, format!("ext 非法: {ext}")));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data_b64)
+            .map_err(|_| (axum::http::StatusCode::BAD_REQUEST, "data_b64 非法".into()))?;
+        if bytes.len() > MAX_ONE {
+            return Err((axum::http::StatusCode::BAD_REQUEST, "单项超过 5MB".into()));
+        }
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&bytes);
+        let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        // 落盘（幂等）
+        std::fs::create_dir_all(&dir).ok();
+        let path = dir.join(format!("{hash}.{ext}"));
+        if !path.exists() {
+            let _ = std::fs::write(&path, &bytes);
+        }
+        if state.store.sticker_insert(&hash, &ext, bytes.len() as i64, "import", "import", now) {
+            imported += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "imported": imported, "skipped": skipped })))
 }
 
 /// GET /api/stickers/{hash}/raw：图片字节。
@@ -1304,6 +1487,9 @@ mod tests {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
         sticker_collect_enabled: true,
         };
         let modules = crate::modules::ModuleRegistry::new(
@@ -1618,6 +1804,139 @@ mod tests {
         assert_eq!(resp.status(), 200);
         assert_eq!(state.store.sticker_count(), 0);
         assert!(!sdir.join(format!("{hash}.png")).exists());
+    }
+
+    /// 预置一张表情（repo + 落盘）并返回其 hash。
+    async fn seed_sticker(state: &std::sync::Arc<AppState>, hash: &str, ext: &str, content: &[u8]) {
+        state.store.sticker_insert(hash, ext, content.len() as i64, "c2c:U1", "U1", 1);
+        let data_dir = state.cfg.read().await.data_dir.clone();
+        let sdir = std::path::Path::new(&data_dir).join("stickers");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(sdir.join(format!("{hash}.{ext}")), content).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stickers_batch_delete() {
+        // GATE-S3：3 张删 2 → count 1 且对应文件已删；含非法 hash → 400
+        let state = test_state().await;
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        let h3 = "c".repeat(64);
+        seed_sticker(&state, &h1, "png", b"x1").await;
+        seed_sticker(&state, &h2, "png", b"x2").await;
+        seed_sticker(&state, &h3, "png", b"x3").await;
+        assert_eq!(state.store.sticker_count(), 3);
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // 删 2 张
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/stickers/delete_batch"))
+            .json(&serde_json::json!({ "hashes": [h1, h2] }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["deleted"], 2);
+        assert_eq!(state.store.sticker_count(), 1);
+        let data_dir = state.cfg.read().await.data_dir.clone();
+        let sdir = std::path::Path::new(&data_dir).join("stickers");
+        assert!(!sdir.join(format!("{h1}.png")).exists(), "文件应随删除移除");
+        assert!(!sdir.join(format!("{h2}.png")).exists());
+        assert!(sdir.join(format!("{h3}.png")).exists(), "未删的保留");
+        // 含非法 hash → 400
+        let resp = client
+            .post(format!("{base}/api/stickers/delete_batch"))
+            .json(&serde_json::json!({ "hashes": ["NOTAHASH", h3] }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // 空数组 → 400
+        let resp = client
+            .post(format!("{base}/api/stickers/delete_batch"))
+            .json(&serde_json::json!({ "hashes": [] }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn stickers_export_import_roundtrip() {
+        // GATE-S3：2 张 → export（附件头 + data_b64 可解码）→ 全删 → import → count 2
+        // → 再次 import 同批 → imported 0 skipped 2（hash 去重）
+        use base64::Engine as _;
+        let state = test_state().await;
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        seed_sticker(&state, &h1, "png", b"img1").await;
+        seed_sticker(&state, &h2, "gif", b"img2").await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // export
+        let resp = reqwest::get(format!("{base}/api/stickers/export")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers().get("content-disposition").map(|v| v.to_str().unwrap().contains("attachment; filename=\"yuwo-stickers.json\"")).unwrap_or(false), "导出应带附件头");
+        let exp: serde_json::Value = resp.json().await.unwrap();
+        let exp_items = exp["items"].as_array().unwrap();
+        assert_eq!(exp_items.len(), 2);
+        let mut decoded_by_hash = std::collections::HashMap::new();
+        for it in exp_items {
+            let b64 = it["data_b64"].as_str().unwrap();
+            let decoded = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+            decoded_by_hash.insert(it["content_hash"].as_str().unwrap().to_string(), decoded);
+        }
+        assert_eq!(decoded_by_hash.get(h1.as_str()).unwrap(), b"img1");
+        // 全删
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/stickers/delete_batch"))
+            .json(&serde_json::json!({ "hashes": [h1, h2] }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["deleted"], 2);
+        assert_eq!(state.store.sticker_count(), 0);
+        // import（用导出的 items）
+        let import_body = serde_json::json!({ "items": exp["items"].as_array().unwrap() });
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/stickers/import"))
+            .json(&import_body)
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["imported"], 2);
+        assert_eq!(r["skipped"], 0);
+        assert_eq!(state.store.sticker_count(), 2);
+        // 再次 import 同批 → 全部 skip（hash 去重）
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/stickers/import"))
+            .json(&import_body)
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["imported"], 0);
+        assert_eq!(r["skipped"], 2);
+        assert_eq!(state.store.sticker_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn stickers_import_bounds() {
+        // GATE-S3：非法 ext / 单项超限 / 501 项 → 400
+        use base64::Engine as _;
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"x");
+        // 非法 ext
+        let resp = client
+            .post(format!("{base}/api/stickers/import"))
+            .json(&serde_json::json!({ "items": [ { "ext": "exe", "data_b64": b64 } ] }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // 单项超限（5MB+1）
+        let big = vec![0u8; 5 * 1024 * 1024 + 1];
+        let big64 = base64::engine::general_purpose::STANDARD.encode(&big);
+        let resp = client
+            .post(format!("{base}/api/stickers/import"))
+            .json(&serde_json::json!({ "items": [ { "ext": "png", "data_b64": big64 } ] }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // 501 项
+        let items: Vec<serde_json::Value> = (0..501).map(|_| serde_json::json!({ "ext": "png", "data_b64": b64 })).collect();
+        let resp = client
+            .post(format!("{base}/api/stickers/import"))
+            .json(&serde_json::json!({ "items": items }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
     }
 
     #[test]
@@ -1999,15 +2318,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_quiet_fields_roundtrip_and_400() {
+        // GATE-S2：quiet 三字段 PUT/GET 回读一致；非法 HH:MM（quiet_start/quiet_end）→ 400（防静默失效）
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // 合法 HH:MM 回读
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "quiet_enabled": true, "quiet_start": "22:30", "quiet_end": "05:15" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["quiet_enabled"], true);
+        assert_eq!(r["quiet_start"], "22:30");
+        assert_eq!(r["quiet_end"], "05:15");
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["quiet_enabled"], true);
+        assert_eq!(body["quiet_start"], "22:30");
+        assert_eq!(body["quiet_end"], "05:15");
+        // 非法 quiet_start → 400
+        let resp = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "quiet_start": "25:00" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "quiet_start 非法应 400");
+        let resp = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "quiet_start": "9:00" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "一位小时 HH:MM 非法应 400");
+        // 非法 quiet_end → 400
+        let resp = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "quiet_end": "07:60" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "quiet_end 非法应 400");
+        // 400 后 quiet 字段不应被部分写入（拒绝发生在写 repo 之前）
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["quiet_start"], "22:30", "非法请求不得部分写入 quiet_start");
+    }
+
+    #[tokio::test]
     async fn templates_endpoints_list_save_reset_bounds() {
         // GATE-R2：list 全 24 项默认 modified=false；PUT 自定义 → modified=true 且 GET 反映；PUT 空串 → 回默认；未知 key / 501 字 → 400
         let state = test_state().await;
         let base = serve(Arc::clone(&state)).await;
         let client = reqwest::Client::new();
-        // list：24 项、全默认、modified 全 false
+        // list：28 项、全默认、modified 全 false
         let body: serde_json::Value = reqwest::get(format!("{base}/api/templates")).await.unwrap().json().await.unwrap();
         let items = body["items"].as_array().unwrap();
-        assert_eq!(items.len(), 24, "注册表 24 项");
+        assert_eq!(items.len(), 28, "注册表 28 项");
         let keys: Vec<&str> = items.iter().map(|x| x["key"].as_str().unwrap()).collect();
         assert!(keys.contains(&"tpl.mod.remind") && keys.contains(&"tpl.help") && keys.contains(&"tpl.meme.list"));
         assert!(items.iter().all(|x| x["modified"] == false), "未自定义应全 modified=false");
@@ -2031,6 +2386,15 @@ mod tests {
         // 未知 key → 400
         let resp = client.put(format!("{base}/api/templates"))
             .json(&serde_json::json!({ "key": "tpl.nope", "value": "x" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // R-c2：缺 value 字段 → 400（显式空串仍是合法重置，上面已验证）
+        let resp = client.put(format!("{base}/api/templates"))
+            .json(&serde_json::json!({ "key": "tpl.help" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        let resp = client.put(format!("{base}/api/templates"))
+            .json(&serde_json::json!({ "key": "tpl.help", "value": null }))
             .send().await.unwrap();
         assert_eq!(resp.status(), 400);
         // 501 字 → 400

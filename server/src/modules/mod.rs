@@ -100,9 +100,9 @@ impl BuiltinModule {
             "/help" => Some(CommandAction::Text(texts.help.clone())),
             "/sing" => {
                 if arg.is_empty() {
-                    Some(CommandAction::Text("用法：/sing 主题——我给你念唱一段".into()))
+                    Some(CommandAction::Text(texts.sing_usage.clone()))
                 } else if arg.chars().count() > 50 {
-                    Some(CommandAction::Text("主题有点长，精简一点".into()))
+                    Some(CommandAction::Text(texts.sing_toolong.clone()))
                 } else {
                     Some(CommandAction::Sing(arg.to_string()))
                 }
@@ -125,10 +125,10 @@ impl BuiltinModule {
                     Some(CommandAction::Speak(arg.to_string()))
                 }
             }
-            "/ping" => Some(CommandAction::Text("pong".into())),
+            "/ping" => Some(CommandAction::Text(texts.ping.clone())),
             "/echo" => {
                 if arg.is_empty() {
-                    Some(CommandAction::Text("用法：/echo 内容".into()))
+                    Some(CommandAction::Text(texts.echo_usage.clone()))
                 } else {
                     Some(CommandAction::Text(arg.to_string()))
                 }

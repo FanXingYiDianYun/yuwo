@@ -1,6 +1,6 @@
 //! 预设文案系统（R 轮）：全部不走 LLM 的固定回复模板化。
 //!
-//! 24 站点注册表：默认值 = 现常量逐字一致（核心约束：未自定义时一切输出与现状零漂移）。
+//! 28 站点注册表：默认值 = 现常量逐字一致（核心约束：未自定义时一切输出与现状零漂移）。
 //! kv 键即 "tpl.xxx"，经 ConfigRepo 无 cfg. 前缀的 get_raw/set_raw/delete_raw 存取，
 //! 与既有 cfg.* 配置完全隔离（严禁混入 put_config 的 repo_pairs）。
 //! 占位符仅 {count}（表情库张数）与 {minutes}（禁言分钟数）两个注册项，render 为字面替换纯函数
@@ -8,7 +8,7 @@
 
 use crate::store::ConfigRepo;
 
-/// 24 项注册表：(key, 面板标签, 默认文本)。顺序即面板展示顺序。
+/// 28 项注册表：(key, 面板标签, 默认文本)。顺序即面板展示顺序。
 pub const DEFAULTS: &[(&str, &str, &str)] = &[
     ("tpl.help", "/help 菜单", "可用命令：\n/help 查看命令\n/ping 测试连通\n/echo 内容 原样回复\n/meme 随机发一张表情\n/about 关于鱼窝\n/remember 内容 记住一件事\n/voice 内容 语音念出来\n/draw 提示词 画一张图\n/sing 主题 围绕主题念唱一段歌词"),
     ("tpl.unknown", "未知命令提示", "未知命令，发送 /help 查看可用命令"),
@@ -34,9 +34,13 @@ pub const DEFAULTS: &[(&str, &str, &str)] = &[
     ("tpl.mod.remind", "违禁词提醒", "请注意言辞，该内容包含违禁词。"),
     ("tpl.mod.mute", "违禁词禁言", "请注意言辞，你已被禁言 {minutes} 分钟。"),
     ("tpl.mod.mutefail", "禁言失败", "请注意言辞（禁言执行失败，请联系管理员检查机器人权限）。"),
+    ("tpl.echo.usage", "/echo 用法", "用法：/echo 内容"),
+    ("tpl.sing.usage", "/sing 用法", "用法：/sing 主题——我给你念唱一段"),
+    ("tpl.sing.toolong", "/sing 超长", "主题有点长，精简一点"),
+    ("tpl.ping", "/ping 回复", "pong"),
 ];
 
-/// 全部 24 个 key。
+/// 全部 28 个 key。
 pub fn all_keys() -> Vec<&'static str> {
     DEFAULTS.iter().map(|(k, _, _)| *k).collect()
 }
@@ -82,7 +86,7 @@ pub struct TemplateItem {
     pub modified: bool,
 }
 
-/// 全量 24 项（value = 生效值，modified 按 value≠default 判定）。
+/// 全量 28 项（value = 生效值，modified 按 value≠default 判定）。
 pub fn list(repo: &ConfigRepo) -> Vec<TemplateItem> {
     all_keys()
         .iter()
@@ -118,8 +122,9 @@ pub fn set(repo: &ConfigRepo, key: &str, value: &str) -> Result<(), String> {
 }
 
 /// 命令模块文案包（ModuleRegistry 每次命令短路现读，不缓存）。
-/// 说明：任务书 4.1 列 8 字段，但注册表含 tpl.voice.usage / tpl.voice.toolong；为使面板自定义这两项生效，
-/// 扩为 10 字段（偏差已报告：不扩则注册表两项成死配置，违背"全部不走 LLM 的固定回复可自定义"目标）。
+/// 14 字段：注册表 28 项中"由命令分支消费"的文案。说明：R 轮 4.1 列 8 字段，但注册表含
+/// tpl.voice.usage/toolong（为使面板自定义生效扩为 10）；S 轮再追加 /echo、/sing 用法/超长、/ping
+/// 共 4 项 → 14 字段（偏差已报告：不扩则注册表对应项成死配置，违背"全部不走 LLM 的固定回复可自定义"目标）。
 pub struct CommandTexts {
     pub help: String,
     pub unknown: String,
@@ -127,6 +132,10 @@ pub struct CommandTexts {
     pub draw_toolong: String,
     pub voice_usage: String,
     pub voice_toolong: String,
+    pub echo_usage: String,
+    pub sing_usage: String,
+    pub sing_toolong: String,
+    pub ping: String,
     pub meme_list_tpl: String,
     pub meme_empty: String,
     pub about: String,
@@ -144,6 +153,10 @@ impl CommandTexts {
             draw_toolong: default_of("tpl.draw.toolong").unwrap().to_string(),
             voice_usage: default_of("tpl.voice.usage").unwrap().to_string(),
             voice_toolong: default_of("tpl.voice.toolong").unwrap().to_string(),
+            echo_usage: default_of("tpl.echo.usage").unwrap().to_string(),
+            sing_usage: default_of("tpl.sing.usage").unwrap().to_string(),
+            sing_toolong: default_of("tpl.sing.toolong").unwrap().to_string(),
+            ping: default_of("tpl.ping").unwrap().to_string(),
             meme_list_tpl: default_of("tpl.meme.list").unwrap().to_string(),
             meme_empty: default_of("tpl.meme.empty").unwrap().to_string(),
             about: default_of("tpl.about").unwrap().to_string(),
@@ -160,6 +173,10 @@ impl CommandTexts {
             draw_toolong: effective(repo, "tpl.draw.toolong"),
             voice_usage: effective(repo, "tpl.voice.usage"),
             voice_toolong: effective(repo, "tpl.voice.toolong"),
+            echo_usage: effective(repo, "tpl.echo.usage"),
+            sing_usage: effective(repo, "tpl.sing.usage"),
+            sing_toolong: effective(repo, "tpl.sing.toolong"),
+            ping: effective(repo, "tpl.ping"),
             meme_list_tpl: effective(repo, "tpl.meme.list"),
             meme_empty: effective(repo, "tpl.meme.empty"),
             about: effective(repo, "tpl.about"),
@@ -181,7 +198,7 @@ mod tests {
 
     #[test]
     fn defaults_shape_is_complete() {
-        assert_eq!(DEFAULTS.len(), 24, "注册表恰 24 项");
+        assert_eq!(DEFAULTS.len(), 28, "注册表恰 28 项");
         let keys: Vec<&str> = DEFAULTS.iter().map(|(k, _, _)| *k).collect();
         let mut set = std::collections::HashSet::new();
         for k in &keys {
@@ -193,7 +210,7 @@ mod tests {
             assert!(label_of(k).is_some());
         }
         assert!(default_of("tpl.nope").is_none());
-        assert_eq!(all_keys().len(), 24);
+        assert_eq!(all_keys().len(), 28);
     }
 
     #[test]
@@ -245,7 +262,7 @@ mod tests {
     fn list_reports_modified() {
         let repo = tmp_repo("list");
         let items = list(&repo);
-        assert_eq!(items.len(), 24);
+        assert_eq!(items.len(), 28);
         assert!(items.iter().all(|i| !i.modified && i.value == i.default));
         repo.set_raw("tpl.mod.remind", "自定义提醒").unwrap();
         let items = list(&repo);

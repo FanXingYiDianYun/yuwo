@@ -120,6 +120,31 @@ impl Hub {
             return;
         }
 
+        // 1.6) 群聊安静时段（对外静默，移植 1.3.0）：仅主人可唤醒。
+        // 非主人群消息在收集之前即被静默（不回复/不收集/不触发关键词与违禁词处置）。
+        {
+            let cfg = self.state.cfg.read().await.clone();
+            let is_group = matches!(chat, ChatId::Group(_));
+            let in_window = crate::chat::quiet::quiet_active(
+                &cfg.quiet_start,
+                &cfg.quiet_end,
+                crate::chat::quiet::now_local_minutes(),
+            );
+            if is_group && cfg.quiet_enabled && in_window && sender_openid != cfg.owner_openid {
+                tracing::info!("安静时段：群内非主人消息静默 chat_id={chat} sender={sender_openid}");
+                self.state
+                    .push_access_log(AccessLogEntry {
+                        t: chrono::Local::now().to_rfc3339(),
+                        decision: "deny".to_string(),
+                        chat_id: chat.to_string(),
+                        sender: sender_openid.clone(),
+                        reason: "安静时段（仅主人可唤醒）".to_string(),
+                    })
+                    .await;
+                return;
+            }
+        }
+
         // 2.5) 表情收集：仅在权限闸与总开关之后执行——未授权用户与停机状态的图片一律不收集。
         // 置于空文本检查之前以覆盖纯图片消息。
         if self.state.cfg.read().await.sticker_collect_enabled {
@@ -722,6 +747,9 @@ mod tests {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
         sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(
@@ -880,6 +908,9 @@ mod tests {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -989,6 +1020,9 @@ mod tests {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1103,6 +1137,9 @@ mod tests {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1216,6 +1253,9 @@ mod tests {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1470,6 +1510,9 @@ mod tests {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
             sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
@@ -1692,6 +1735,9 @@ mod tests {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -3365,6 +3411,117 @@ mod tests {
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
         let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
         assert!(log.contains("[sing]") && (log.contains("\"trial\":true") || log.contains("\"trial\": true")), "chatlog 应含 trial [sing]: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 安静时段群测公共装配：make_draw_state（LLM/files mock）+ 群白名单 G1 + 当前时间全天静默窗口
+    /// （start==end → quiet_active 恒 true，跨天/任意时刻均确定性静默，避免 now=1439 溢出）。
+    /// 返回 (state, modules, sent, llm_seen, dir)。
+    async fn quiet_state(tag: &str) -> (
+        Arc<AppState>,
+        Arc<ModuleRegistry>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        std::path::PathBuf,
+    ) {
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-quiet-{tag}-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, sent) =
+            crate::chat::hub::tests::spawn_llm_and_send_mocks(
+                serde_json::json!({"memories":[],"person":[],"mood":{"valence":0.0,"energy":0.5}}),
+                "正常回复",
+                None,
+                false,
+            )
+            .await;
+        let (state, modules, _i, _s, _l) =
+            crate::chat::hub::tests::make_draw_state(dir.clone(), llm_base, send_base, "b64", sent.clone(), llm_seen.clone()).await;
+        {
+            let prev = state.cfg.read().await.clone();
+            let mut next = prev.clone();
+            next.allow_groups = "G1".into();
+            next.allow_private = "O".into();
+            state.apply_config(next, &prev).await;
+        }
+        // 当前时间全天静默窗口（start==end 显式语义；now_local_minutes 由调用侧注入，gate 内现读）
+        let now = crate::chat::quiet::now_local_minutes();
+        let s = format!("{:02}:{:02}", now / 60, now % 60);
+        state.cfg.write().await.quiet_enabled = true;
+        state.cfg.write().await.quiet_start = s.clone();
+        state.cfg.write().await.quiet_end = s;
+        (state, modules, sent, llm_seen, dir)
+    }
+
+    #[tokio::test]
+    async fn hub_quiet_group_nonowner_blocked() {
+        // GATE-S2：安静时段内群非 owner → LLM 0 / 发送 0 / 不收集 + 访问日志 deny(安静时段)
+        let (state, modules, sent, llm_seen, dir) = quiet_state("block").await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::group_tests::group_event("m1", "G1", "MEM1", "你好"));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(sent.lock().unwrap().len(), 0, "安静时段非主人不应发送");
+        assert_eq!(llm_seen.lock().unwrap().len(), 0, "安静时段非主人不应走 LLM");
+        assert_eq!(state.store.sticker_count(), 0, "安静时段非主人不应收集");
+        let log = state.access_log_snapshot().await;
+        assert!(log.iter().any(|e| e.decision == "deny" && e.reason.contains("安静时段")), "访问日志应记 deny(安静时段): {log:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_quiet_owner_exempt() {
+        // GATE-S2：同窗口 owner 群消息 → 放行正常 LLM 回复（owner 豁免在 gate 内完成）
+        let (state, modules, sent, llm_seen, dir) = quiet_state("owner").await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::group_tests::group_event("m1", "G1", "O", "你好"));
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        // owner 群消息：主对话 1 次 + 后台记忆提取 1 次（群消息也跑提取）；主对话按 system 含"鱼窝"判定
+        let main_calls = llm_seen.lock().unwrap().iter().filter(|b| {
+            b["messages"].as_array().unwrap().first().unwrap()["content"].as_str().unwrap().contains("鱼窝")
+        }).count();
+        assert_eq!(main_calls, 1, "owner 主对话应恰 1 次 LLM");
+        assert!(sent.lock().unwrap().iter().any(|x| x["content"] == "正常回复"), "owner 应正常回复");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_quiet_disabled_or_c2c() {
+        // GATE-S2：开关关 → 群非 owner 正常；开关开但 c2c 非群 → 正常（安静仅群聊）
+        let (state, modules, sent, llm_seen, dir) = quiet_state("off").await;
+        // 场景1：开关关 → 群非 owner 放行
+        state.cfg.write().await.quiet_enabled = false;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::group_tests::group_event("m1", "G1", "MEM1", "你好"));
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert!(llm_seen.lock().unwrap().iter().any(|b| {
+            b["messages"].as_array().unwrap().first().unwrap()["content"].as_str().unwrap().contains("鱼窝")
+        }), "开关关时群非 owner 应正常走 LLM");
+
+        // 场景2：开关开但 c2c（非群）→ 不受安静时段影响
+        state.cfg.write().await.quiet_enabled = true;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m2", "你好"));
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert!(sent.lock().unwrap().iter().any(|x| x["content"] == "正常回复"), "c2c 不受安静时段影响");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

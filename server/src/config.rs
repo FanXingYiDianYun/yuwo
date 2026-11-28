@@ -58,6 +58,12 @@ pub struct Config {
     pub mute_duration_secs: i64,
     /// 同一成员两次禁言最小间隔秒（默认 300）
     pub mute_cooldown_secs: i64,
+    /// 群聊安静时段开关（默认 false；仅群聊生效，时段内非主人消息不回复/不收集/不触发处置）
+    pub quiet_enabled: bool,
+    /// 安静时段起始 HH:MM（默认 "23:00"）
+    pub quiet_start: String,
+    /// 安静时段结束 HH:MM（默认 "06:00"；可跨天）
+    pub quiet_end: String,
 }
 
 impl Config {
@@ -93,6 +99,9 @@ impl Config {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: std::env::var("YUWO_QUIET_ENABLED").ok().map(|v| v == "true").unwrap_or(false),
+            quiet_start: get("YUWO_QUIET_START").unwrap_or_else(|| "23:00".into()),
+            quiet_end: get("YUWO_QUIET_END").unwrap_or_else(|| "06:00".into()),
         }
     }
 
@@ -215,6 +224,25 @@ impl Config {
             .and_then(|v| v.trim().parse::<i64>().ok())
             .unwrap_or(300)
             .clamp(0, 86_400);
+        let quiet_enabled = match repo.get("quiet_enabled").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("YUWO_QUIET_ENABLED")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(false),
+        };
+        // 安静时段起止：repo > env > 默认；非法 HH:MM 由 put_config 在写入侧拦截（防静默失效）
+        let quiet_start = repo
+            .get("quiet_start")
+            .or_else(|| std::env::var("YUWO_QUIET_START").ok())
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "23:00".into());
+        let quiet_end = repo
+            .get("quiet_end")
+            .or_else(|| std::env::var("YUWO_QUIET_END").ok())
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "06:00".into());
         Config {
             app_id: pick("app_id", &env.app_id, ""),
             app_secret: pick("app_secret", &env.app_secret, ""),
@@ -242,6 +270,9 @@ impl Config {
             group_punish_mode,
             mute_duration_secs,
             mute_cooldown_secs,
+            quiet_enabled,
+            quiet_start,
+            quiet_end,
         }
     }
 
@@ -284,6 +315,9 @@ impl fmt::Debug for Config {
             .field("group_punish_mode", &self.group_punish_mode)
             .field("mute_duration_secs", &self.mute_duration_secs)
             .field("mute_cooldown_secs", &self.mute_cooldown_secs)
+            .field("quiet_enabled", &self.quiet_enabled)
+            .field("quiet_start", &self.quiet_start)
+            .field("quiet_end", &self.quiet_end)
             .finish()
     }
 }
@@ -292,7 +326,7 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {} }}",
+            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {}, quiet_enabled: {}, quiet_start: {}, quiet_end: {} }}",
             self.app_id,
             self.app_secret.len(),
             self.listen_addr,
@@ -318,7 +352,10 @@ impl fmt::Display for Config {
             self.forbidden_words.len(),
             self.group_punish_mode,
             self.mute_duration_secs,
-            self.mute_cooldown_secs
+            self.mute_cooldown_secs,
+            self.quiet_enabled,
+            self.quiet_start,
+            self.quiet_end
         )
     }
 }
@@ -356,6 +393,9 @@ mod tests {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
         };
         let s = format!("{cfg:?}");
         assert!(!s.contains("super-secret-value"), "debug 不应含明文 secret: {s}");
@@ -395,6 +435,9 @@ mod tests {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
         };
         assert!(!mk("", "k").has_credentials());
         assert!(mk("s", "k").has_credentials());
@@ -435,6 +478,9 @@ mod tests {
             group_punish_mode: "remind".into(),
             mute_duration_secs: 600,
             mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
         };
         // repo 为空：全部回退 env
         let c = Config::effective(&repo, &env);
