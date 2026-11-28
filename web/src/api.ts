@@ -43,6 +43,9 @@ export interface ConfigView {
   group_punish_mode: string
   mute_duration_secs: number
   mute_cooldown_secs: number
+  quiet_enabled: boolean
+  quiet_start: string
+  quiet_end: string
 }
 
 export interface ConfigPatch {
@@ -70,6 +73,9 @@ export interface ConfigPatch {
   group_punish_mode?: string
   mute_duration_secs?: number
   mute_cooldown_secs?: number
+  quiet_enabled?: boolean
+  quiet_start?: string
+  quiet_end?: string
 }
 
 export interface AccessLogEntry {
@@ -216,6 +222,26 @@ export function getStickers(limit?: number, offset?: number): Promise<{ total: n
 
 export function deleteSticker(hash: string): Promise<{ ok: boolean }> {
   return request<{ ok: boolean }>(`/stickers/${encodeURIComponent(hash)}`, { method: 'DELETE' })
+}
+
+export function deleteStickersBatch(hashes: string[]): Promise<{ ok: boolean; deleted: number }> {
+  return request<{ ok: boolean; deleted: number }>('/stickers/delete_batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hashes }),
+  })
+}
+
+export function importStickers(items: Array<{ ext: string; data_b64: string }>): Promise<{ ok: boolean; imported: number; skipped: number }> {
+  return request<{ ok: boolean; imported: number; skipped: number }>('/stickers/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items }),
+  })
+}
+
+export function stickersExportUrl(): string {
+  return '/api/stickers/export'
 }
 
 export function stickerRawUrl(hash: string): string {

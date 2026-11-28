@@ -1,7 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Image as ImageIcon } from 'lucide-vue-next'
-import { deleteSticker, getConfig, getStickers, putConfig, stickerRawUrl, type StickerMeta } from '../api'
+import {
+  deleteSticker,
+  deleteStickersBatch,
+  getConfig,
+  getStickers,
+  importStickers,
+  putConfig,
+  stickerRawUrl,
+  stickersExportUrl,
+  type StickerMeta,
+} from '../api'
 import { toast } from '../components/toast'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -14,7 +24,77 @@ const loading = ref(true)
 const collectOn = ref(true)
 const collectLoaded = ref(false)
 
+// 批量选择（表情管理 v2）
+const selected = ref<Set<string>>(new Set())
+const batchBusy = ref(false)
+const importBusy = ref(false)
+
 const hasMore = computed(() => items.value.length < total.value)
+const allSelected = computed(
+  () => items.value.length > 0 && items.value.every((m) => selected.value.has(m.content_hash)),
+)
+
+function toggleSelect(hash: string) {
+  const s = new Set(selected.value)
+  if (s.has(hash)) s.delete(hash)
+  else s.add(hash)
+  selected.value = s
+}
+
+function selectAllAll() {
+  selected.value = new Set(items.value.map((m) => m.content_hash))
+}
+
+function clearSelection() {
+  selected.value = new Set()
+}
+
+async function deleteSelected() {
+  if (selected.value.size === 0) return
+  if (!confirm(`确认删除所选 ${selected.value.size} 张表情？此操作不可恢复。`)) return
+  batchBusy.value = true
+  try {
+    const r = await deleteStickersBatch([...selected.value])
+    toast(`已删除 ${r.deleted} 张`)
+    clearSelection()
+    await load(true)
+  } catch { /* toast 已提示 */ } finally {
+    batchBusy.value = false
+  }
+}
+
+function doExport() {
+  window.open(stickersExportUrl(), '_blank')
+}
+
+const fileInput = ref<HTMLInputElement | null>(null)
+function triggerImport() {
+  fileInput.value?.click()
+}
+
+async function onImportFile(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  importBusy.value = true
+  try {
+    const text = await file.text()
+    const parsed = JSON.parse(text) as { items?: Array<{ ext?: string; data_b64?: string }> }
+    const rawItems = parsed.items ?? []
+    // 仅取导入需要的两字段（导出 JSON 还含 content_hash/bytes 等，后端忽略即可）
+    const itemsToImport = rawItems
+      .filter((x) => x.ext && x.data_b64)
+      .map((x) => ({ ext: x.ext as string, data_b64: x.data_b64 as string }))
+    const r = await importStickers(itemsToImport)
+    toast(`导入 ${r.imported} 张，跳过 ${r.skipped} 张`)
+    await load(true)
+  } catch {
+    toast('导入失败：请确认是导出的 JSON 文件', false)
+  } finally {
+    importBusy.value = false
+  }
+}
 
 async function load(reset = false) {
   loading.value = true
@@ -80,8 +160,29 @@ onMounted(() => {
           />
         </span>
       </div>
+
+      <div class="toolbar">
+        <label class="check-label">
+          <input type="checkbox" :checked="allSelected" :disabled="!items.length" @change="allSelected ? clearSelection() : selectAllAll()" />
+          <span>全选</span>
+        </label>
+        <span v-if="selected.size" class="sel-count">已选 {{ selected.size }}</span>
+        <button class="btn btn-danger-outline small" :disabled="!selected.size || batchBusy" @click="deleteSelected">删除所选</button>
+        <span class="toolbar-spacer"></span>
+        <button class="btn btn-secondary small" @click="doExport">导出</button>
+        <button class="btn btn-secondary small" :disabled="importBusy" @click="triggerImport">导入</button>
+        <input ref="fileInput" type="file" accept="application/json,.json" style="display: none" @change="onImportFile" />
+      </div>
+
       <div v-if="items.length" class="grid">
-        <div v-for="m in items" :key="m.content_hash" class="sticker-cell">
+        <div v-for="m in items" :key="m.content_hash" class="sticker-cell" :class="{ selected: selected.has(m.content_hash) }">
+          <input
+            type="checkbox"
+            class="cell-check"
+            :checked="selected.has(m.content_hash)"
+            @click.stop
+            @change="toggleSelect(m.content_hash)"
+          />
           <img :src="stickerRawUrl(m.content_hash)" alt="" />
           <div class="mask">
             <button class="btn btn-danger-outline small" @click="remove(m)">删除</button>
@@ -124,11 +225,39 @@ onMounted(() => {
   grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
   gap: 8px;
 }
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.toolbar-spacer { flex: 1; }
+.check-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-13);
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+.sel-count { font-size: var(--font-12); color: var(--text-2); }
 .sticker-cell {
   position: relative;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   overflow: hidden;
+}
+.sticker-cell.selected { border-color: var(--accent, #6ea8fe); }
+.cell-check {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 2;
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
 }
 .sticker-cell img {
   width: 100%;

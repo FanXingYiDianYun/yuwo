@@ -29,6 +29,18 @@ const saved = ref({ punishMode: 'remind', muteDuration: 600, muteCooldown: 300 }
 const forbiddenText = ref('')
 const savedForbidden = ref('')
 
+// 安静时段（对外静默）
+const quietEnabled = ref(false)
+const quietStart = ref('23:00')
+const quietEnd = ref('06:00')
+const savedQuiet = ref({ enabled: false, start: '23:00', end: '06:00' })
+const quietDirty = computed(
+  () =>
+    quietEnabled.value !== savedQuiet.value.enabled ||
+    quietStart.value !== savedQuiet.value.start ||
+    quietEnd.value !== savedQuiet.value.end,
+)
+
 // 卡3 关键词规则
 const rules = ref<KeywordRule[]>([])
 const rulesTotal = ref(0)
@@ -80,6 +92,10 @@ async function load() {
       muteCooldown: cfg.mute_cooldown_secs,
     }
     savedForbidden.value = cfg.forbidden_words
+    quietEnabled.value = cfg.quiet_enabled
+    quietStart.value = cfg.quiet_start
+    quietEnd.value = cfg.quiet_end
+    savedQuiet.value = { enabled: cfg.quiet_enabled, start: cfg.quiet_start, end: cfg.quiet_end }
     loaded.value = true
   } catch { /* toast 已提示 */ }
   await loadRules(true)
@@ -119,6 +135,30 @@ async function saveForbidden() {
     savedForbidden.value = forbiddenText.value
     toast('已保存')
   } catch { /* toast 已提示 */ }
+}
+
+async function saveQuiet() {
+  try {
+    await putConfig({
+      quiet_enabled: quietEnabled.value,
+      quiet_start: quietStart.value,
+      quiet_end: quietEnd.value,
+    })
+    savedQuiet.value = { enabled: quietEnabled.value, start: quietStart.value, end: quietEnd.value }
+    toast('已保存')
+  } catch { /* toast 已提示 */ }
+}
+
+async function toggleQuiet(v: boolean) {
+  const old = quietEnabled.value
+  quietEnabled.value = v
+  try {
+    await putConfig({ quiet_enabled: v })
+    savedQuiet.value.enabled = v
+    toast('已保存')
+  } catch {
+    quietEnabled.value = old
+  }
 }
 
 async function loadRules(reset = false) {
@@ -207,6 +247,30 @@ onMounted(load)
       </FormField>
       <div class="actions">
         <button class="btn btn-primary" :disabled="!dirty" @click="saveSettings">保存</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom: 12px">
+      <div class="card-title-row">
+        <div class="card-title">安静时段</div>
+        <span class="switch-wrap">
+          <span class="switch-label">对外静默</span>
+          <ToggleSwitch v-if="loaded" :model-value="quietEnabled" @update:model-value="toggleQuiet" />
+        </span>
+      </div>
+      <div class="hint" style="margin-bottom: 12px">
+        开启后，所选时间段内群里仅主人能唤醒机器人：非主人消息不回复、不收集、不触发关键词与违禁词处置。结束时间小于开始时间时自动按跨天处理（如 23:00 至 06:00）。
+      </div>
+      <div class="quiet-row">
+        <FormField label="开始时间">
+          <input v-model="quietStart" type="time" class="input" />
+        </FormField>
+        <FormField label="结束时间">
+          <input v-model="quietEnd" type="time" class="input" />
+        </FormField>
+      </div>
+      <div class="actions">
+        <button class="btn btn-primary" :disabled="!quietDirty" @click="saveQuiet">保存时段</button>
       </div>
     </div>
 
@@ -303,6 +367,7 @@ onMounted(load)
 .switch-label { font-size: var(--font-13); color: var(--text-2); }
 .hint { font-size: var(--font-13); color: var(--text-2); }
 .actions { display: flex; gap: 8px; margin-top: 6px; }
+.quiet-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .forbidden-input { min-height: 64px; }
 .add-row { display: flex; gap: 8px; margin-bottom: 14px; }
 .add-row .input { flex: 1; }
