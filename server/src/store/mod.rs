@@ -124,6 +124,24 @@ fn migrate(conn: &Connection) -> Result<(), anyhow::Error> {
              COMMIT;",
         )?;
     }
+    if version < 8 {
+        // U 轮：打标持久队列（后台 worker 串行消费；running 行启动时复位 pending = 崩溃恢复）
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS label_queue(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 hash TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'pending',
+                 attempts INTEGER NOT NULL DEFAULT 0,
+                 error TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_label_queue_status ON label_queue(status, id);
+             PRAGMA user_version = 8;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -139,6 +157,26 @@ pub struct StickerMeta {
     pub use_count: i64,
     /// T 轮：表情描述（vision 生成；空串 = 未标注）。
     pub description: String,
+}
+
+/// U 轮：打标任务（pop_next 出队形态）。
+#[derive(Debug, Clone)]
+pub struct LabelTask {
+    pub id: i64,
+    pub hash: String,
+    pub attempts: i64,
+}
+
+/// U 轮：打标队列行（面板列表）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LabelTaskRow {
+    pub id: i64,
+    pub hash: String,
+    pub status: String,
+    pub attempts: i64,
+    pub error: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 impl ConfigRepo {
@@ -253,6 +291,172 @@ impl ConfigRepo {
         conn.execute("DELETE FROM stickers WHERE content_hash = ?1", [hash])
             .map(|n| n > 0)
             .unwrap_or(false)
+    }
+
+    // ---------- U 轮：打标持久队列 ----------
+
+    /// 入队：同 hash 存在 pending/running 行 → false（去重）；否则插 pending 行。
+    pub fn label_enqueue(&self, hash: &str, now: i64) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM label_queue WHERE hash = ?1 AND status IN ('pending','running')",
+                [hash],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        if exists > 0 {
+            return false;
+        }
+        conn.execute(
+            "INSERT INTO label_queue(hash, status, attempts, error, created_at, updated_at)
+             VALUES(?1, 'pending', 0, '', ?2, ?2)",
+            [hash, &now.to_string()],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    /// 批量入队，返回 (queued, skipped)。
+    pub fn label_enqueue_many(&self, hashes: &[String], now: i64) -> (usize, usize) {
+        let mut queued = 0usize;
+        let mut skipped = 0usize;
+        for h in hashes {
+            if self.label_enqueue(h, now) {
+                queued += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        (queued, skipped)
+    }
+
+    /// 最旧 pending → 原子置 running 并返回（单 worker 无竞争，单事务保证语义）。
+    pub fn label_pop_next(&self, now: i64) -> Option<LabelTask> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        let task = conn
+            .query_row(
+                "SELECT id, hash, attempts FROM label_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1",
+                [],
+                |r| Ok(LabelTask { id: r.get(0)?, hash: r.get(1)?, attempts: r.get(2)? }),
+            )
+            .ok()?;
+        let updated = conn
+            .execute(
+                "UPDATE label_queue SET status = 'running', updated_at = ?2 WHERE id = ?1 AND status = 'pending'",
+                [task.id.to_string().as_str(), &now.to_string()],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        updated.then_some(task)
+    }
+
+    /// 完成（done；error 保留——done 行可能带「429 退避中」等重试痕迹）。
+    pub fn label_finish(&self, id: i64, now: i64) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "UPDATE label_queue SET status = 'done', updated_at = ?2 WHERE id = ?1",
+            [id.to_string().as_str(), now.to_string().as_str()],
+        );
+    }
+
+    /// 失败终态（attempts 不动——尝试计数只由退避重试路径增长；error 截断 200）。
+    pub fn label_fail(&self, id: i64, error: &str, now: i64) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let err: String = error.chars().take(200).collect();
+        let _ = conn.execute(
+            "UPDATE label_queue SET status = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
+            [id.to_string().as_str(), err.as_str(), now.to_string().as_str()],
+        );
+    }
+
+    /// 退避重入队（status 回 pending + attempts+1 + error 记录）。
+    pub fn label_requeue(&self, id: i64, error: &str, now: i64) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let msg: String = error.chars().take(200).collect();
+        let _ = conn.execute(
+            "UPDATE label_queue SET status = 'pending', attempts = attempts + 1, error = ?2, updated_at = ?3 WHERE id = ?1",
+            [id.to_string().as_str(), msg.as_str(), now.to_string().as_str()],
+        );
+    }
+
+    /// 启动复位：全部 running → pending（error 追加「服务重启复位」）。
+    pub fn label_reset_running(&self, now: i64) -> usize {
+        let Ok(conn) = self.conn.lock() else { return 0 };
+        conn.execute(
+            "UPDATE label_queue SET status = 'pending', error = error || '；服务重启复位', updated_at = ?1
+             WHERE status = 'running'",
+            [now.to_string().as_str()],
+        )
+        .unwrap_or(0)
+    }
+
+    /// 队列计数 (pending, running, failed, done)。
+    pub fn label_stats(&self) -> (i64, i64, i64, i64) {
+        let Ok(conn) = self.conn.lock() else { return (0, 0, 0, 0) };
+        let (mut p, mut r, mut f, mut d) = (0i64, 0i64, 0i64, 0i64);
+        if let Ok(mut stmt) = conn.prepare("SELECT status, COUNT(*) FROM label_queue GROUP BY status")
+            && let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+        {
+            for (s, n) in rows.flatten() {
+                match s.as_str() {
+                    "pending" => p = n,
+                    "running" => r = n,
+                    "failed" => f = n,
+                    "done" => d = n,
+                    _ => {}
+                }
+            }
+        }
+        (p, r, f, d)
+    }
+
+    /// 最近队列行（updated_at DESC）。
+    pub fn label_list_recent(&self, limit: usize) -> Vec<LabelTaskRow> {
+        let Ok(conn) = self.conn.lock() else { return vec![] };
+        let mut stmt = match conn.prepare(
+            "SELECT id, hash, status, attempts, error, created_at, updated_at
+             FROM label_queue ORDER BY updated_at DESC, id DESC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        let rows = stmt.query_map([limit.to_string()], |r| {
+            Ok(LabelTaskRow {
+                id: r.get(0)?,
+                hash: r.get(1)?,
+                status: r.get(2)?,
+                attempts: r.get(3)?,
+                error: r.get(4)?,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        });
+        rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// 全部 failed → pending（attempts 归 0、error 清空）。返回重排数量。
+    pub fn label_requeue_failed(&self, now: i64) -> usize {
+        let Ok(conn) = self.conn.lock() else { return 0 };
+        conn.execute(
+            "UPDATE label_queue SET status = 'pending', attempts = 0, error = '', updated_at = ?1
+             WHERE status = 'failed'",
+            [now.to_string().as_str()],
+        )
+        .unwrap_or(0)
+    }
+
+    /// 删除队列行（仅 pending/failed；running/done 返回 false）。
+    pub fn label_delete(&self, id: i64) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute(
+            "DELETE FROM label_queue WHERE id = ?1 AND status IN ('pending','failed')",
+            [id.to_string().as_str()],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
     }
 
     /// 使用计数 +1（面板展示留后续）。
@@ -922,6 +1126,14 @@ impl ConfigRepo {
         kv_set(&conn, key, value)
     }
 
+    /// 删除配置项（与 set 对称；cfg. 前缀内聚在此）。
+    pub fn delete(&self, key: &str) -> Result<(), anyhow::Error> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store 锁中毒"))?;
+        conn.execute("DELETE FROM kv WHERE key = ?1", [format!("cfg.{key}")])
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("kv 删除失败: {e}"))
+    }
+
     /// 无 cfg. 前缀删除原始 kv（模板重置）。
     pub fn delete_raw(&self, key: &str) -> Result<(), anyhow::Error> {
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store 锁中毒"))?;
@@ -959,7 +1171,7 @@ mod tests {
         // 幂等迁移
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, 8);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -996,7 +1208,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 7, "open 后应迁移至 v7");
+        assert_eq!(v, 8, "open 后应迁移至 v8");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1090,7 +1302,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 7, "open 后应迁移至 v7");
+        assert_eq!(v, 8, "open 后应迁移至 v8");
         // memories 表可写
         assert!(repo.memory_insert("x", "c2c:U", 1.0, 1, 3000));
         std::fs::remove_dir_all(&dir).ok();
@@ -1180,7 +1392,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 7, "v3 旧库应升级到 v7");
+        assert_eq!(v, 8, "v3 旧库应升级到 v8");
         // proactive_log 可写可查
         repo.proactive_insert("c2c:U1", "hello", "sent", 123);
         assert_eq!(repo.proactive_count("c2c:U1", 0, 1000), 1);
@@ -1206,7 +1418,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 7, "v4 旧库应升级到 v7");
+        assert_eq!(v, 8, "v4 旧库应升级到 v8");
         // person_memories 可写
         assert!(repo.person_insert("自称测试", "U1", 1.0, 123));
         assert_eq!(repo.person_count(), 1);
@@ -1305,7 +1517,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 7, "v5 旧库应升级到 v7");
+        assert_eq!(v, 8, "v5 旧库应升级到 v8");
         // 两张新表可写
         assert!(repo.keyword_insert("", "p", "r", 1) > 0);
         repo.violation_insert("c2c:U1", "U1", "w", "remind", 1);
@@ -1333,7 +1545,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 7, "v6 旧库应升级到 v7");
+            assert_eq!(v, 8, "v6 旧库应升级到 v8");
         }
         // 旧行 description 默认空串
         repo.sticker_insert("h1", "png", 10, "c2c:U1", "U1", 1);
@@ -1407,6 +1619,105 @@ mod tests {
         // action/sender 不匹配 → false
         assert!(!repo.violation_in_cooldown("U1", "remind", 600, 300, 1000));
         assert!(!repo.violation_in_cooldown("U9", "mute", 600, 300, 1000));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_v7_to_v8_creates_label_queue() {
+        // 手工建 v7 库（无 label_queue 表）→ open 升级 v8 → 队列可写
+        let dir = std::env::temp_dir().join(format!("yuwo-mig78-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("yuwo.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE stickers(content_hash TEXT PRIMARY KEY, ext TEXT NOT NULL, bytes INTEGER NOT NULL, chat_id TEXT NOT NULL, sender TEXT NOT NULL, first_seen INTEGER NOT NULL, use_count INTEGER NOT NULL DEFAULT 0, description TEXT NOT NULL DEFAULT '');
+                 CREATE TABLE keyword_rules(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL DEFAULT '', pattern TEXT NOT NULL, reply TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
+                 CREATE TABLE violation_log(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, sender TEXT NOT NULL, matched TEXT NOT NULL, action TEXT NOT NULL, acted_at INTEGER NOT NULL);
+                 PRAGMA user_version = 7;",
+            ).unwrap();
+        }
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        {
+            let conn = open(dir.to_str().unwrap()).unwrap();
+            let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(v, 8, "v7 旧库应升级到 v8");
+        }
+        // 队列表可写
+        assert!(repo.label_enqueue("h1", 100));
+        assert_eq!(repo.label_stats().0, 1, "1 条 pending");
+        repo.label_finish(repo.label_pop_next(101).unwrap().id, 102);
+        assert_eq!(repo.label_stats().3, 1, "1 条 done");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn label_queue_crud_and_dedup() {
+        let dir = std::env::temp_dir().join(format!("yuwo-labelq-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+
+        // enqueue 去重：同 hash pending 未消费 → 二次 false
+        assert!(repo.label_enqueue("aaa", 100));
+        assert!(!repo.label_enqueue("aaa", 101), "同 hash 已有 pending → false");
+
+        // enqueue_many 聚合（aaa 重复 skip；bbb 新入队）
+        let (q, s) = repo.label_enqueue_many(&["aaa".into(), "bbb".into(), "aaa".into()], 102);
+        assert_eq!((q, s), (1, 2), "bbb 入队、aaa 两条 skip");
+
+        // pop_next 原子：最旧 pending 先出；pop 后再 pop 跳过该行
+        let t1 = repo.label_pop_next(110).expect("应出队 aaa");
+        assert_eq!(t1.hash, "aaa");
+        assert_eq!(t1.attempts, 0);
+        let t2 = repo.label_pop_next(111).expect("第二次应出 bbb");
+        assert_eq!(t2.hash, "bbb");
+        assert!(repo.label_pop_next(112).is_none(), "队空 → None");
+
+        // finish → done（aaa 被 pop 后置 running，finish 后 done；bbb 仍 running——两次 pop 各占一行）
+        repo.label_finish(t1.id, 120);
+        let (p, r, f, d) = repo.label_stats();
+        assert_eq!((p, r, f, d), (0, 1, 0, 1), "bbb running、aaa done、无 pending");
+
+        // requeue：attempts+1 + error 记录 + 回 pending
+        repo.label_requeue(t2.id, "429 退避中", 130);
+        let rows = repo.label_list_recent(10);
+        let bbb = rows.iter().find(|x| x.hash == "bbb").unwrap();
+        assert_eq!(bbb.status, "pending");
+        assert_eq!(bbb.attempts, 1);
+        assert_eq!(bbb.error, "429 退避中");
+
+        // fail：error 截断 200（attempts 不动——只由退避重试路径增长）
+        repo.label_fail(t2.id, &"长".repeat(300), 140);
+        let rows = repo.label_list_recent(10);
+        let bbb = rows.iter().find(|x| x.hash == "bbb").unwrap();
+        assert_eq!(bbb.status, "failed");
+        assert_eq!(bbb.attempts, 1, "fail 终态不计尝试（尝试数只由退避路径增长）");
+        assert_eq!(bbb.error.chars().count(), 200, "error 截断 200");
+
+        // requeue_failed：attempts 归 0、error 清空
+        assert_eq!(repo.label_requeue_failed(150), 1);
+        let rows = repo.label_list_recent(10);
+        let bbb = rows.iter().find(|x| x.hash == "bbb").unwrap();
+        assert_eq!((bbb.status.as_str(), bbb.attempts, bbb.error.as_str()), ("pending", 0, ""));
+
+        // delete 限 pending/failed：done 的 aaa 不可删、pending 的 bbb 可删
+        let aaa_id = rows.iter().find(|x| x.hash == "aaa").unwrap().id;
+        assert!(!repo.label_delete(aaa_id), "done 行不可删");
+        assert!(repo.label_delete(t2.id), "pending 行可删");
+        assert!(!repo.label_delete(t2.id), "已删再删 → false");
+
+        // reset_running：手工插 running 行 → 复位 pending + error 追加
+        let conn = open(dir.to_str().unwrap()).unwrap();
+        conn.execute(
+            "INSERT INTO label_queue(hash, status, attempts, error, created_at, updated_at) VALUES('ccc','running',1,'x',200,200)",
+            [],
+        ).unwrap();
+        assert_eq!(repo.label_reset_running(210), 1);
+        let rows = repo.label_list_recent(10);
+        let ccc = rows.iter().find(|x| x.hash == "ccc").unwrap();
+        assert_eq!(ccc.status, "pending");
+        assert!(ccc.error.contains("服务重启复位"), "error 应追加复位标记: {}", ccc.error);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

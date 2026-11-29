@@ -192,7 +192,12 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/stickers/delete_batch", axum::routing::post(stickers_delete_batch))
         .route("/api/stickers/export", get(stickers_export))
         .route("/api/stickers/import", axum::routing::post(stickers_import))
-        .route("/api/stickers/describe_missing", axum::routing::post(sticker_describe_missing))
+        // U 轮：打标队列（同步 describe_missing 移除——T-c1）；{hash}/describe 同步端点保留（API 锚点，UI 走队列）
+        .route("/api/stickers/label_queue", axum::routing::post(sticker_label_queue_post).get(sticker_label_queue_get))
+        .route("/api/stickers/label_queue/retry_failed", axum::routing::post(sticker_label_retry_failed))
+        .route("/api/stickers/label_queue/{id}", axum::routing::delete(sticker_label_queue_delete))
+        .route("/api/stickers/label_prompt", get(get_label_prompt).put(put_label_prompt))
+        .route("/api/stickers/{hash}/description", axum::routing::put(sticker_put_description))
         .route("/api/stickers/{hash}/describe", axum::routing::post(sticker_describe))
         .route("/api/memories", get(list_memories).post(add_memory))
         .route("/api/memory/{id}", axum::routing::delete(delete_memory))
@@ -1259,41 +1264,10 @@ async fn stickers_import(
     Ok(Json(serde_json::json!({ "ok": true, "imported": imported, "skipped": skipped })))
 }
 
-/// 单张表情描述（面板"描述"按钮）：读文件 → vision 端点裁决（binding 现读现裁决，不写 cfg）→
-/// 多模态调用 → 消毒 → 写库。未绑定视觉模型 → 明确引导错误；vision 失败 → {ok:false, error}。
-async fn describe_one_sticker(state: &std::sync::Arc<AppState>, hash: &str) -> Result<String, (axum::http::StatusCode, String)> {
-    use base64::Engine as _;
-    let meta = state.store.sticker_get(hash).ok_or((axum::http::StatusCode::NOT_FOUND, "表情不存在".into()))?;
-    let data_dir = state.cfg.read().await.data_dir.clone();
-    let p = std::path::Path::new(&data_dir).join("stickers").join(format!("{}.{}", meta.content_hash, meta.ext));
-    let bytes = std::fs::read(&p).map_err(|_| (axum::http::StatusCode::NOT_FOUND, "表情文件缺失".into()))?;
-    // vision 端点裁决：binding 未配置 → 明确引导 400（严禁静默回落非视觉模型硬试）；
-    // 已绑定但供应商被删（未命中）→ resolve 回落 llm（显式设计，describe 失败错误信息如实）
-    let cfg = state.cfg.read().await.clone();
-    let providers = state.store.providers_get();
-    let binding = state.store.get("providers.binding.vision").unwrap_or_default();
-    if binding.trim().is_empty() {
-        return Err((axum::http::StatusCode::BAD_REQUEST, "未绑定视觉模型，请在模型页绑定".into()));
-    }
-    let binding_model = state.store.get("providers.binding.vision_model").unwrap_or_default();
-    let ep = crate::chat::vision::resolve_vision_endpoint(&cfg, &providers, Some(binding.as_str()), &binding_model);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .expect("vision client");
-    let raw = crate::chat::vision::describe_image(&http, &ep, &b64, &meta.ext)
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let desc = crate::chat::vision::sanitize_description(&raw);
-    if desc.is_empty() {
-        return Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, "描述为空，请重试".into()));
-    }
-    state.store.sticker_set_description(hash, &desc);
-    Ok(desc)
-}
+/// 单张表情描述（U 轮迁移：实现居 chat/labeler.rs，web 与 worker 共用单一来源）。
+use crate::chat::labeler::describe_one_sticker;
 
-/// POST /api/stickers/{hash}/describe：生成并保存单张表情描述。
+/// POST /api/stickers/{hash}/describe：生成并保存单张表情描述（T 轮锚点保留；UI 已改走队列）。
 async fn sticker_describe(
     State(state): State<std::sync::Arc<AppState>>,
     axum::extract::Path(hash): axum::extract::Path<String>,
@@ -1305,22 +1279,120 @@ async fn sticker_describe(
     Ok(Json(serde_json::json!({ "ok": true, "description": desc })))
 }
 
-/// POST /api/stickers/describe_missing：未描述表情取前 10 → 逐张生成（任一失败继续，计数 failed）。
-async fn sticker_describe_missing(
+/// POST /api/stickers/label_queue：多选入队 / 全部未标注入队（cap 500）。
+async fn sticker_label_queue_post(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let now = crate::chat::memory::now_secs();
+    // 模式 2：missing=true → 全部未标注入队（cap 500，防误触发全库天量账单）
+    if body["missing"].as_bool() == Some(true) {
+        let (_, all) = state.store.sticker_list(i64::MAX as usize, 0);
+        let hashes: Vec<String> = all
+            .iter()
+            .filter(|m| m.description.trim().is_empty())
+            .take(500)
+            .map(|m| m.content_hash.clone())
+            .collect();
+        let (queued, skipped) = state.store.label_enqueue_many(&hashes, now);
+        return Ok(Json(serde_json::json!({ "ok": true, "queued": queued, "skipped": skipped })));
+    }
+    // 模式 1：hashes 数组（1..=200 全 valid_hash）
+    let hashes: Vec<String> = match body["hashes"].as_array() {
+        Some(a) => a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+        None => return Err((axum::http::StatusCode::BAD_REQUEST, "缺少 hashes 数组".into())),
+    };
+    if hashes.is_empty() || hashes.len() > 200 {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "hashes 需 1~200 个".into()));
+    }
+    if hashes.iter().any(|h| !valid_hash(h)) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "含非法 hash".into()));
+    }
+    let (queued, skipped) = state.store.label_enqueue_many(&hashes, now);
+    Ok(Json(serde_json::json!({ "ok": true, "queued": queued, "skipped": skipped })))
+}
+
+/// GET /api/stickers/label_queue：状态聚合 + 最近 50 条。
+async fn sticker_label_queue_get(
     State(state): State<std::sync::Arc<AppState>>,
 ) -> Json<serde_json::Value> {
-    // 取全部 → 过滤未标注 → 前 10（批量 ≤10，防 vision 端点账单突刺；无自动全库描述）
-    let (_, all) = state.store.sticker_list(i64::MAX as usize, 0);
-    let pending: Vec<String> = all.iter().filter(|m| m.description.trim().is_empty()).take(10).map(|m| m.content_hash.clone()).collect();
-    let mut described = 0usize;
-    let mut failed = 0usize;
-    for h in &pending {
-        match describe_one_sticker(&state, h).await {
-            Ok(_) => described += 1,
-            Err(_) => failed += 1,
-        }
+    let (pending, running, failed, done) = state.store.label_stats();
+    Json(serde_json::json!({
+        "ok": true,
+        "pending": pending,
+        "running": running,
+        "failed": failed,
+        "done": done,
+        "items": state.store.label_list_recent(50),
+    }))
+}
+
+/// POST /api/stickers/label_queue/retry_failed：全部 failed → pending。
+async fn sticker_label_retry_failed(
+    State(state): State<std::sync::Arc<AppState>>,
+) -> Json<serde_json::Value> {
+    let n = state.store.label_requeue_failed(crate::chat::memory::now_secs());
+    Json(serde_json::json!({ "ok": true, "requeued": n }))
+}
+
+/// DELETE /api/stickers/label_queue/{id}：仅 pending/failed 可删。
+async fn sticker_label_queue_delete(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    if state.store.label_delete(id) {
+        Ok(Json(serde_json::json!({ "ok": true })))
+    } else {
+        Err((axum::http::StatusCode::BAD_REQUEST, "仅待打标/失败可删".into()))
     }
-    Json(serde_json::json!({ "ok": true, "described": described, "failed": failed, "pending": pending.len() }))
+}
+
+/// PUT /api/stickers/{hash}/description：人工编辑描述（同过消毒——投毒面不区分人工/模型；空串 = 清除标注）。
+async fn sticker_put_description(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(hash): axum::extract::Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    if !crate::web::valid_hash(&hash) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "hash 格式非法".into()));
+    }
+    let raw = body["description"].as_str().unwrap_or_default();
+    let desc = crate::chat::vision::sanitize_description(raw);
+    if !state.store.sticker_set_description(&hash, &desc) {
+        return Err((axum::http::StatusCode::NOT_FOUND, "表情不存在".into()));
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "description": desc })))
+}
+
+/// GET /api/stickers/label_prompt：生效提示词 + 默认值 + modified。
+async fn get_label_prompt(
+    State(state): State<std::sync::Arc<AppState>>,
+) -> Json<serde_json::Value> {
+    let default = crate::chat::vision::DEFAULT_LABEL_PROMPT;
+    let stored = state.store.get("sticker_label_prompt").unwrap_or_default();
+    let modified = !stored.trim().is_empty();
+    let prompt = if stored.trim().is_empty() { default.to_string() } else { stored };
+    Json(serde_json::json!({ "prompt": prompt, "default": default, "modified": modified }))
+}
+
+/// PUT /api/stickers/label_prompt：trim 空 = 重置（删 kv）；1..=2000 字 → 写 kv（即时生效，worker 每次现读）。
+async fn put_label_prompt(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let raw = body["prompt"].as_str().unwrap_or("").trim();
+    if raw.is_empty() {
+        // 重置 = 删 kv（回默认）
+        let _ = state.store.delete("sticker_label_prompt");
+    } else if raw.chars().count() > 2000 {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "提示词需 1~2000 字".into()));
+    } else {
+        let _ = state.store.set("sticker_label_prompt", raw);
+    }
+    let stored = state.store.get("sticker_label_prompt").unwrap_or_default();
+    let modified = !stored.trim().is_empty();
+    let prompt = if stored.trim().is_empty() { crate::chat::vision::DEFAULT_LABEL_PROMPT.to_string() } else { stored };
+    Ok(Json(serde_json::json!({ "prompt": prompt, "default": crate::chat::vision::DEFAULT_LABEL_PROMPT, "modified": modified })))
 }
 
 /// GET /api/stickers/{hash}/raw：图片字节。
@@ -2775,14 +2847,17 @@ mod tests {
             assert_eq!(b["model"], "vm1", "binding_model 空 → 供应商 models 首项");
             assert_eq!(b["max_tokens"], 100);
         }
-        // 3) describe_missing 批量 ≤10 取未标注前 10：剩 h2 未标注
-        let r: serde_json::Value = client
+        // 3) describe_missing 已移除（U-T-c1）：批量打标走 label_queue 队列（worker 测试覆盖）；
+        // 此处断言旧端点 405（路径在 bindings 语义下不再挂 POST handler），同步 describe 端点仍可用（对 h2 单张打标成功）
+        let resp = client
             .post(format!("{base}/api/stickers/describe_missing"))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 405, "describe_missing 已移除（T-c1）");
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/stickers/{h2}/describe"))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(r["ok"], true);
-        assert_eq!(r["described"], 1);
-        assert_eq!(r["failed"], 0);
-        assert_eq!(r["pending"], 1);
+        assert_eq!(r["description"], "猫咪 卖萌1结尾");
         assert_eq!(state.store.sticker_get(&h2).unwrap().description, "猫咪 卖萌1结尾");
         // 4) 失败路径：vision 端点 500 → 500 错误串（含 HTTP 500）且不写库
         let state2 = test_state().await;
@@ -2857,5 +2932,296 @@ mod tests {
         assert_eq!(r["sticker_catalog_enabled"], false);
         let cfg: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
         assert_eq!(cfg["sticker_catalog_enabled"], false);
+    }
+
+    // ---------- U 轮：打标队列 worker 与 API ----------
+
+    /// 可编程 vision mock：按调用次数返回（次数 → desc_or_status 序列，末项之后重复末项）。
+    /// items 元素：Ok(描述串) 或 Err(status_code)。
+    async fn spawn_vision_mock_seq(script: Vec<Result<String, u16>>) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen2 = Arc::clone(&seen);
+        let script = Arc::new(std::sync::Mutex::new(script));
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen2);
+                let script = Arc::clone(&script);
+                async move {
+                    // 按调用序前进：第 n 次请求取 script[n]，超出脚本长度 → 复用末项
+                    let item = {
+                        let call = {
+                            let mut s = seen.lock().unwrap();
+                            s.push(body);
+                            s.len() - 1
+                        };
+                        let q = script.lock().unwrap();
+                        q.get(call).or_else(|| q.last()).unwrap_or(&Err(500)).clone()
+                    };
+                    match item {
+                        Ok(d) => axum::response::IntoResponse::into_response(
+                            Json(serde_json::json!({ "choices": [ { "message": { "content": d } } ] })),
+                        ),
+                        Err(code) => (
+                            axum::http::StatusCode::from_u16(code).unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+                            Json(serde_json::json!({ "error": { "message": "rate limited" } })),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// 为 state 绑定 vision 供应商（指向给定 base）。
+    fn bind_vision(state: &std::sync::Arc<AppState>, base: &str, id: &str) {
+        state.store.providers_set(&[
+            serde_json::json!({"id":id,"name":id,"base_url":base,"api_key":"VK","context_window":0,"vision":true,"supports_image_gen":false,"models":["vm1"]}),
+        ]);
+        let _ = state.store.set("providers.binding.vision", id);
+    }
+
+    /// GATE-U2：enqueue 2 张未标注 → worker → 两行 done、description 落库、sticker_catalog 含新标注。
+    #[tokio::test]
+    async fn worker_processes_queue() {
+        let state = test_state().await;
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        seed_sticker(&state, &h1, "png", b"imgA").await;
+        seed_sticker(&state, &h2, "gif", b"imgB").await;
+        let (vbase, _seen) = spawn_vision_mock("描述甲").await;
+        bind_vision(&state, &vbase, "pvis");
+        let (q, s) = state.store.label_enqueue_many(&[h1.clone(), h2.clone()], crate::chat::memory::now_secs());
+        assert_eq!((q, s), (2, 0));
+        // worker 短参后台消费
+        let st = Arc::clone(&state);
+        tokio::spawn(async move { crate::chat::labeler::run_label_worker_with(st, 10, 10).await });
+        // 轮询 ≤5s 断言两行 done + 描述落库 + 目录吸收
+        let mut ok = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let (p, r, f, d) = state.store.label_stats();
+            if (p, r, f) == (0, 0, 0) && d == 2 {
+                ok = true;
+                break;
+            }
+        }
+        assert!(ok, "5s 内两行应 done");
+        assert_eq!(state.store.sticker_get(&h1).unwrap().description, "描述甲");
+        assert_eq!(state.store.sticker_get(&h2).unwrap().description, "描述甲");
+        let cat = state.store.sticker_catalog(10);
+        assert_eq!(cat.len(), 2, "目录应吸收新标注");
+    }
+
+    /// GATE-U2：mock 前 2 次 429 后成功 → 最终 done、attempts==2、error 含"429"。
+    #[tokio::test]
+    async fn worker_rate_limit_backoff() {
+        let state = test_state().await;
+        let h1 = "a".repeat(64);
+        seed_sticker(&state, &h1, "png", b"imgA").await;
+        let (vbase, _seen) = spawn_vision_mock_seq(vec![Err(429), Err(429), Ok("退避后成功".into())]).await;
+        bind_vision(&state, &vbase, "pvis");
+        state.store.label_enqueue(&h1, crate::chat::memory::now_secs());
+        let st = std::sync::Arc::clone(&state);
+        tokio::spawn(async move { crate::chat::labeler::run_label_worker_with(st, 10, 10).await });
+        let mut done = false;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let rows = state.store.label_list_recent(10);
+            if rows.iter().any(|x| x.hash == h1 && x.status == "done") {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "退避后应完成");
+        let rows = state.store.label_list_recent(10);
+        let row = rows.iter().find(|x| x.hash == h1).unwrap();
+        assert_eq!(row.status, "done");
+        assert_eq!(row.attempts, 2, "429 两次重排 attempts 应 +1+1");
+        assert!(row.error.contains("429"), "error 应含 429 痕迹: {}", row.error);
+        assert_eq!(state.store.sticker_get(&h1).unwrap().description, "退避后成功");
+        // abort: 终止（返回 ! 的 worker 不可能结束——abort 杀掉即可）
+        // worker 在测试进程退出时随之销毁
+    }
+
+    /// GATE-U2：未绑定 → 立即 failed、error 含"未绑定"、attempts 不增（无重试）、不触网。
+    #[tokio::test]
+    async fn worker_unbound_fails_no_retry() {
+        let state = test_state().await;
+        let h1 = "a".repeat(64);
+        seed_sticker(&state, &h1, "png", b"imgA").await;
+        let (_vbase, seen) = spawn_vision_mock("不应被调用").await;
+        // 不绑定 vision（binding 空）——但把供应商放着，确认 0 请求
+        state.store.label_enqueue(&h1, crate::chat::memory::now_secs());
+        let st = Arc::clone(&state);
+        tokio::spawn(async move { crate::chat::labeler::run_label_worker_with(st, 10, 10).await });
+        let mut failed = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let rows = state.store.label_list_recent(10);
+            if rows.iter().any(|x| x.hash == h1 && x.status == "failed") {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "未绑定应立即 failed");
+        let rows = state.store.label_list_recent(10);
+        let row = rows.iter().find(|x| x.hash == h1).unwrap();
+        assert!(row.error.contains("未绑定"), "error 应含未绑定: {}", row.error);
+        assert_eq!(row.attempts, 0, "未绑定不应重试（不触发退避）");
+        assert_eq!(seen.lock().unwrap().len(), 0, "未绑定不得触网");
+    }
+
+    /// GATE-U2：手工插 running 行 → 起 worker → 复位并完成（崩溃恢复）。
+    #[tokio::test]
+    async fn worker_reset_running_on_start() {
+        let state = test_state().await;
+        let h1 = "a".repeat(64);
+        seed_sticker(&state, &h1, "png", b"imgA").await;
+        let (vbase, _seen) = spawn_vision_mock("重启后打标").await;
+        bind_vision(&state, &vbase, "pvis");
+        state.store.label_enqueue(&h1, crate::chat::memory::now_secs());
+        {
+            let conn = rusqlite::Connection::open(
+                std::path::Path::new(&state.cfg.read().await.data_dir).join("yuwo.db"),
+            ).unwrap();
+            let _: i64 = conn.execute("UPDATE label_queue SET status='running' WHERE hash=?1", [h1.as_str()]).map(|_| 0).unwrap_or(0);
+        }
+        let st = Arc::clone(&state);
+        tokio::spawn(async move { crate::chat::labeler::run_label_worker_with(st, 10, 10).await });
+        let mut done = false;
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let rows = state.store.label_list_recent(10);
+            if rows.iter().any(|x| x.hash == h1 && x.status == "done") {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "running 行应被复位并完成");
+        assert_eq!(state.store.sticker_get(&h1).unwrap().description, "重启后打标");
+    }
+
+    /// GATE-U2：恒 429 → 5 次后 failed、error 含"5 次"。
+    #[tokio::test]
+    async fn worker_max_attempts() {
+        let state = test_state().await;
+        let h1 = "a".repeat(64);
+        seed_sticker(&state, &h1, "png", b"imgA").await;
+        let (vbase, seen) = spawn_vision_mock_seq(vec![Err(429)]).await;
+        bind_vision(&state, &vbase, "pvis429");
+        state.store.label_enqueue(&h1, crate::chat::memory::now_secs());
+        let st = std::sync::Arc::clone(&state);
+        tokio::spawn(async move { crate::chat::labeler::run_label_worker_with(st, 10, 10).await });
+        let mut failed = false;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let rows = state.store.label_list_recent(10);
+            if rows.iter().any(|x| x.hash == h1 && x.status == "failed") {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "恒 429 应 5 次后 failed");
+        let rows = state.store.label_list_recent(10);
+        let row = rows.iter().find(|x| x.hash == h1).unwrap();
+        assert_eq!(row.attempts, 4, "4 次退避重排各 +1；终态 fail 不计尝试");
+        assert!(row.error.contains("5 次"), "error 应含放弃语义: {}", row.error);
+        assert!(seen.lock().unwrap().len() >= 5, "应至少 5 次 vision 调用（4 次重排 + 1 次终败）");
+    }
+
+    /// GATE-U3：label_queue API — hashes 模式 + missing 模式 + 校验 400 + 状态聚合 + retry_failed + delete 限 pending/failed
+    /// + description 端点（消毒落库/清空/非法 hash）+ label_prompt 三态。
+    #[tokio::test]
+    async fn label_queue_api_and_description_and_prompt() {
+        let state = test_state().await;
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        seed_sticker(&state, &h1, "png", b"imgA").await;
+        seed_sticker(&state, &h2, "png", b"imgB").await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // 校验：空数组/超量/非法 hash → 400
+        let resp = client.post(format!("{base}/api/stickers/label_queue"))
+            .json(&serde_json::json!({ "hashes": [] })).send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        let hashes201: Vec<String> = (0..201).map(|i| format!("{i:064}")).collect();
+        let resp = client.post(format!("{base}/api/stickers/label_queue"))
+            .json(&serde_json::json!({ "hashes": hashes201 })).send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        let resp = client.post(format!("{base}/api/stickers/label_queue"))
+            .json(&serde_json::json!({ "hashes": ["NOTAHASH"] })).send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // hashes 模式：入队 2 张
+        let r: serde_json::Value = client.post(format!("{base}/api/stickers/label_queue"))
+            .json(&serde_json::json!({ "hashes": [h1, h2] })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["queued"], 2);
+        assert_eq!(r["skipped"], 0);
+        // 同 hash 再入队 → skipped（去重）
+        let r: serde_json::Value = client.post(format!("{base}/api/stickers/label_queue"))
+            .json(&serde_json::json!({ "hashes": [h1] })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["queued"], 0);
+        assert_eq!(r["skipped"], 1);
+        // GET 队列状态
+        let q: serde_json::Value = reqwest::get(format!("{base}/api/stickers/label_queue")).await.unwrap().json().await.unwrap();
+        assert_eq!(q["pending"], 2);
+        let items = q["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[0]["hash"].as_str().unwrap().len() == 64);
+        // delete：取一个 pending id 删除
+        let id0 = items[0]["id"].as_i64().unwrap();
+        let r: serde_json::Value = client.delete(format!("{base}/api/stickers/label_queue/{id0}"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let q: serde_json::Value = reqwest::get(format!("{base}/api/stickers/label_queue")).await.unwrap().json().await.unwrap();
+        assert_eq!(q["pending"], 1);
+        // missing 模式：h2 已在队列（skipped=1），先把描述写上再清空验证
+        // description 端点：消毒落库（投毒标记剥离）
+        let r: serde_json::Value = client.put(format!("{base}/api/stickers/{h1}/description"))
+            .json(&serde_json::json!({ "description": "人工  [[表情:1]]描述" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["description"], "人工 1描述", "人工输入应同过消毒（标记剥离+空格压缩）");
+        // 清空 = 清除标注
+        let r: serde_json::Value = client.put(format!("{base}/api/stickers/{h2}/description"))
+            .json(&serde_json::json!({ "description": "" })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["description"], "");
+        assert_eq!(state.store.sticker_get(&h2).unwrap().description, "", "空串 = 清除标注");
+        // 非法 hash → 400
+        let resp = client.put(format!("{base}/api/stickers/NOTAHASH/description"))
+            .json(&serde_json::json!({ "description": "x" })).send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // missing 模式：h2 未标注 → 入队 1（h1 无行）；再跑一次 → skipped=1（已在队列）
+        let r: serde_json::Value = client.post(format!("{base}/api/stickers/label_queue"))
+            .json(&serde_json::json!({ "missing": true })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["queued"], 1, "仅 h2 未标注且不在队列");
+        let r: serde_json::Value = client.post(format!("{base}/api/stickers/label_queue"))
+            .json(&serde_json::json!({ "missing": true })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["queued"], 0);
+        assert_eq!(r["skipped"], 1, "已 pending 的不重复入队");
+        // label_prompt：默认 → PUT 自定义 → 回读 modified；2001 字 → 400；空 = 重置
+        let p: serde_json::Value = reqwest::get(format!("{base}/api/stickers/label_prompt")).await.unwrap().json().await.unwrap();
+        assert_eq!(p["modified"], false);
+        assert_eq!(p["prompt"], p["default"], "默认时 prompt == default");
+        let long = "字".repeat(2001);
+        let resp = client.put(format!("{base}/api/stickers/label_prompt"))
+            .json(&serde_json::json!({ "prompt": long })).send().await.unwrap();
+        assert_eq!(resp.status(), 400, "2001 字应 400");
+        let p: serde_json::Value = client.put(format!("{base}/api/stickers/label_prompt"))
+            .json(&serde_json::json!({ "prompt": "侧重描述表情包的情绪强度与使用场景" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(p["prompt"], "侧重描述表情包的情绪强度与使用场景");
+        assert_eq!(p["modified"], true);
+        // 重置（空串）→ 回默认
+        let p: serde_json::Value = client.put(format!("{base}/api/stickers/label_prompt"))
+            .json(&serde_json::json!({ "prompt": "  " })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(p["modified"], false);
+        assert_eq!(p["prompt"], p["default"], "重置后应回默认");
     }
 }

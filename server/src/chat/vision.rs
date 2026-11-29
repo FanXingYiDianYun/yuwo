@@ -59,14 +59,26 @@ pub fn resolve_vision_endpoint(
 #[error("视觉识别失败: {0}")]
 pub struct VisionError(String);
 
+/// 打标系统提示词默认值（U 轮：提为常量，内容与 T 轮逐字一致；面板可自定义覆盖）。
+pub const DEFAULT_LABEL_PROMPT: &str =
+    "你是表情包描述助手。用一句不超过 30 字的中文描述这张表情包的典型使用场景与情绪。只输出描述本身。";
+
+/// 429 单点判定：错误串含 "HTTP 429"（VisionError Display 形态 "视觉识别失败: HTTP 429: ..."）。
+/// 接受 &str 形态——labeler 持有的是 describe_one_sticker 返回的错误串（同 Display 形态），单点判定在此。
+pub fn is_rate_limited(err: &str) -> bool {
+    err.contains("HTTP 429")
+}
+
 /// 多模态描述：POST {base}/v1/chat/completions，user content 为数组
 /// [text 指令, image_url(data URI)]；60s 超时；响应取 choices[0].message.content。
 /// image_b64 为裸 base64（不带 data: 前缀），ext 小写（png/jpg/gif/webp）。
+/// system_prompt 为打标系统提示词（默认 DEFAULT_LABEL_PROMPT，面板可自定义）。
 pub async fn describe_image(
     http: &reqwest::Client,
     ep: &VisionEndpoint,
     image_b64: &str,
     ext: &str,
+    system_prompt: &str,
 ) -> Result<String, VisionError> {
     let base = ep.base_url.trim_end_matches('/');
     // base 以 /v1 结尾直拼，否则补 /v1（与 LlmClient 同约定）
@@ -79,7 +91,7 @@ pub async fn describe_image(
         "model": ep.model,
         "max_tokens": 100,
         "messages": [
-            { "role": "system", "content": "你是表情包描述助手。用一句不超过 30 字的中文描述这张表情包的典型使用场景与情绪。只输出描述本身。" },
+            { "role": "system", "content": system_prompt },
             {
                 "role": "user",
                 "content": [

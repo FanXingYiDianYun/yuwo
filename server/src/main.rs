@@ -102,6 +102,9 @@ async fn async_main(env_cfg: config::Config) {
     let hub = chat::hub::Hub::new(Arc::clone(&state), Arc::clone(&modules));
     tokio::spawn(async move { hub.run(events_rx).await });
 
+    // 打标 worker（U 轮）：持久队列串行消费（启动时 running 复位 pending）
+    tokio::spawn(chat::labeler::run_label_worker(Arc::clone(&state)));
+
     // HTTP 面板（静态目录锚定：env 优先，其次 current_exe 上溯，最后相对 cwd）
     let web_dist = web::resolve_web_dir(std::env::var("YUWO_WEB_DIR").ok().as_deref());
     let app = web::router(Arc::clone(&state), web_dist);
