@@ -435,6 +435,7 @@ mod tests {
             quiet_enabled: false,
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
         }
     }
 
@@ -504,8 +505,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let store = crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         store.providers_set(&[provider_row("prov-llm", "http://prov", "KEY_PROV", &["prov-model"])]);
-        store.set("providers.binding.llm", "prov-llm");
-        store.set("providers.binding.llm_model", "prov-model");
+        let _ = store.set("providers.binding.llm", "prov-llm");
+        let _ = store.set("providers.binding.llm_model", "prov-model");
         let mut cfg = cfg_of("http://llm", "KEY_LLM", "old-model", "");
         apply_llm_binding(&mut cfg, &store);
         assert_eq!(cfg.llm_base_url, "http://prov");
@@ -519,7 +520,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("yuwo-apply-llm-miss-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         let store = crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap();
-        store.set("providers.binding.llm", "gone");
+        let _ = store.set("providers.binding.llm", "gone");
         let mut cfg = cfg_of("http://llm", "KEY_LLM", "old-model", "");
         apply_llm_binding(&mut cfg, &store);
         assert_eq!(cfg.llm_base_url, "http://llm");

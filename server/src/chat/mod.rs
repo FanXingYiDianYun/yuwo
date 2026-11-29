@@ -11,3 +11,4 @@ pub mod replies;
 pub mod reply_window;
 pub mod session;
 pub mod tts;
+pub mod vision;

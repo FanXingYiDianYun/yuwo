@@ -64,6 +64,8 @@ pub struct Config {
     pub quiet_start: String,
     /// 安静时段结束 HH:MM（默认 "06:00"；可跨天）
     pub quiet_end: String,
+    /// 表情包目录注入总开关（默认 true；关则 system 不注入目录，[[表情:N]] 标记仍剥离防泄漏）
+    pub sticker_catalog_enabled: bool,
 }
 
 impl Config {
@@ -102,6 +104,10 @@ impl Config {
             quiet_enabled: std::env::var("YUWO_QUIET_ENABLED").ok().map(|v| v == "true").unwrap_or(false),
             quiet_start: get("YUWO_QUIET_START").unwrap_or_else(|| "23:00".into()),
             quiet_end: get("YUWO_QUIET_END").unwrap_or_else(|| "06:00".into()),
+            sticker_catalog_enabled: std::env::var("YUWO_STICKER_CATALOG_ENABLED")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(true),
         }
     }
 
@@ -243,6 +249,15 @@ impl Config {
             .or_else(|| std::env::var("YUWO_QUIET_END").ok())
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "06:00".into());
+        // T 轮：表情包目录注入总开关（默认 true）
+        let sticker_catalog_enabled = match repo.get("sticker_catalog_enabled").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("YUWO_STICKER_CATALOG_ENABLED")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(true),
+        };
         Config {
             app_id: pick("app_id", &env.app_id, ""),
             app_secret: pick("app_secret", &env.app_secret, ""),
@@ -273,6 +288,7 @@ impl Config {
             quiet_enabled,
             quiet_start,
             quiet_end,
+            sticker_catalog_enabled,
         }
     }
 
@@ -318,6 +334,7 @@ impl fmt::Debug for Config {
             .field("quiet_enabled", &self.quiet_enabled)
             .field("quiet_start", &self.quiet_start)
             .field("quiet_end", &self.quiet_end)
+            .field("sticker_catalog_enabled", &self.sticker_catalog_enabled)
             .finish()
     }
 }
@@ -326,7 +343,7 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {}, quiet_enabled: {}, quiet_start: {}, quiet_end: {} }}",
+            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {}, quiet_enabled: {}, quiet_start: {}, quiet_end: {}, sticker_catalog_enabled: {} }}",
             self.app_id,
             self.app_secret.len(),
             self.listen_addr,
@@ -355,7 +372,8 @@ impl fmt::Display for Config {
             self.mute_cooldown_secs,
             self.quiet_enabled,
             self.quiet_start,
-            self.quiet_end
+            self.quiet_end,
+            self.sticker_catalog_enabled
         )
     }
 }
@@ -396,6 +414,7 @@ mod tests {
             quiet_enabled: false,
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
         };
         let s = format!("{cfg:?}");
         assert!(!s.contains("super-secret-value"), "debug 不应含明文 secret: {s}");
@@ -438,6 +457,7 @@ mod tests {
             quiet_enabled: false,
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
         };
         assert!(!mk("", "k").has_credentials());
         assert!(mk("s", "k").has_credentials());
@@ -481,6 +501,7 @@ mod tests {
             quiet_enabled: false,
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
         };
         // repo 为空：全部回退 env
         let c = Config::effective(&repo, &env);

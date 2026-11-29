@@ -143,13 +143,32 @@ mod tests {
     }
 
     #[test]
+    fn default_persona_has_rhythm_and_not_overwrite_existing() {
+        // T 轮：默认人格卡含聊天节奏段（||| 分隔语义）；既有用户人格文件不被 seed 覆盖
+        assert!(DEFAULT_PERSONA.contains("|||"), "默认人格卡应含聊天节奏段（||| 分隔）: {DEFAULT_PERSONA}");
+        let dir = temp_dir("rhythm");
+        let store = PolicyStore::new(&dir);
+        store.ensure_seeded();
+        assert_eq!(std::fs::read_to_string(store.persona_path()).unwrap(), DEFAULT_PERSONA);
+        // 老用户既有文件：手动改成旧版（无节奏段）→ ensure_seeded 不得覆盖
+        store.write_persona("旧版人格（无节奏段）").unwrap();
+        store.ensure_seeded();
+        assert_eq!(
+            std::fs::read_to_string(store.persona_path()).unwrap(),
+            "旧版人格（无节奏段）",
+            "既有 persona 文件不被 seed 覆盖（老用户需手动追加节奏段，README 已注明）"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn read_falls_back_to_default_when_missing() {
         let dir = temp_dir("fallback");
         let store = PolicyStore::new(&dir);
         // 未 seed：文件缺失 → 回退默认 + warn
         assert_eq!(store.read_persona(), DEFAULT_PERSONA);
         assert_eq!(store.read_boundary(), DEFAULT_BOUNDARY);
-        assert_eq!(store.read_cleaning().leak_guard, true);
+        assert!(store.read_cleaning().leak_guard);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -213,7 +213,7 @@ impl Hub {
         };
         let _permit = self.llm_permits.acquire().await;
 
-        // 7) 组装 messages：system = 心情行 → 会话记忆块 → 人物记忆块 → 人格 → 行为边界（边界最后=最高遵从显著性）
+        // 7) 组装 messages：system = 心情行 → 会话记忆块 → 人物记忆块 → 表情包目录 → 人格 → 行为边界（边界最后=最高遵从显著性）
         let persona = self.state.policies.read_persona();
         let boundary = self.state.policies.read_boundary();
         let (mv, me) = self.state.get_mood().await;
@@ -227,8 +227,25 @@ impl Hub {
             memory_block.push_str(&injects.join("\n\n"));
         }
         let person_block = self.state.memory.inject_person_context(&sender_openid).await;
+        // T 轮：表情包目录注入（仅已标注表情；开关关或无已标注 → 空串，system 与旧逐字一致）
+        let catalog: Vec<(String, String)> = if self.state.cfg.read().await.sticker_catalog_enabled {
+            self.state.store.sticker_catalog(30)
+        } else {
+            Vec::new()
+        };
+        let sticker_block = if catalog.is_empty() {
+            String::new()
+        } else {
+            let mut b = String::from(
+                "可用的表情包目录（如想发表情包，可在回复文本中写 [[表情:编号]]，至多一张；没有合适的就不要写）：",
+            );
+            for (i, (_hash, desc)) in catalog.iter().enumerate() {
+                b.push_str(&format!("\n{}. {}", i + 1, desc));
+            }
+            b
+        };
         let recent = session.recent(12).await;
-        let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: build_system(&persona, &boundary, &mood_text, &memory_block, &person_block) }];
+        let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: build_system(&persona, &boundary, &mood_text, &memory_block, &person_block, &sticker_block) }];
         for m in recent {
             messages.push(ChatTurn {
                 role: match m.role {
@@ -256,19 +273,66 @@ impl Hub {
         let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
         let cleaned = self.state.policies.read_cleaning().apply(&reply_text, &secrets);
 
+        // T) 表情标记解析（清洗之后、拆条之前）：取第一个 N，剥离全部标记（无目录时防泄漏）
+        let (marker_num, marker_stripped) = extract_sticker_marker(&cleaned);
+
         // 9) 拆条 → 逐条被动回复（试运行：只记录不发送；发送统一走 send_reply）
-        let bubbles = parse_reply(&cleaned);
-        let reply_full = cleaned.clone();
+        let bubbles = parse_reply(&marker_stripped);
+        let reply_full = marker_stripped.clone();
         let trial = self.state.trial_enabled();
         if trial {
             tracing::info!("[试运行] 拦截 {} 条气泡", bubbles.len());
         }
         let sent_count = if trial { 0 } else { self.send_reply(&chat, &bubbles).await };
 
+        // T) 表情发送：第 N 项目录表情（与文字共用窗口预算；trial 跳过；窗口不足跳过表情不报错）
+        let mut sticker_sent = false;
+        if !trial
+            && let Some(n) = marker_num
+            && n >= 1
+            && n <= catalog.len() as u32
+            && sent_count < 5
+        {
+            let hash = catalog[(n - 1) as usize].0.clone();
+            if let Some(meta) = self.state.store.sticker_get(&hash) {
+                let data_dir = self.state.cfg.read().await.data_dir.clone();
+                let file_name = format!("{}.{}", meta.content_hash, meta.ext);
+                let path = std::path::Path::new(&data_dir).join("stickers").join(&file_name);
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        if let Some((msg_id, seq)) = self.state.windows.acquire(&chat).await {
+                            match crate::api::media::upload_media(&self.state.rest, &chat, 1, &bytes, &file_name).await
+                                {
+                                Ok(file_info) => match crate::api::media::send_media(&self.state.rest, &chat, &file_info, &msg_id, seq).await {
+                                    Ok(_) => {
+                                        self.state.store.sticker_bump_use(&meta.content_hash);
+                                        self.state.stats.set(|s| s.messages_sent += 1);
+                                        sticker_sent = true;
+                                    }
+                                    Err(e) => tracing::warn!("表情发送失败（文字已送达，不降级）: {e}"),
+                                },
+                                Err(e) => tracing::warn!("表情上传失败: {e}"),
+                            }
+                        } else {
+                            tracing::warn!("被动回复窗口耗尽，跳过表情");
+                        }
+                    }
+                    Err(e) => tracing::warn!("表情文件读取失败: {e}"),
+                }
+            } else {
+                tracing::warn!("表情标记指向不存在项，丢弃");
+            }
+        }
+
         // 16) 试运行或发送成功：记 assistant 历史；chatlog 标记 trial
         if trial || sent_count > 0 {
+            // history 存剥离标记后全文（模型下轮不见过期索引）；chatlog 若发了表情追加 [sticker]
+            let mut log_line = reply_full.clone();
+            if sticker_sent {
+                log_line.push_str("\n[sticker]");
+            }
             session.push_history(ChatMessage { role: Role::Assistant, content: reply_full.clone() }).await;
-            self.state.chatlog.record_trial(&chat.to_string(), "yuwo", "assistant", &reply_full, trial).await;
+            self.state.chatlog.record_trial(&chat.to_string(), "yuwo", "assistant", &log_line, trial).await;
         }
 
         // 17) 后台提取记忆 + 更新心情（fire-and-forget；试运行不跑；开关可关）
@@ -679,11 +743,15 @@ impl Hub {
         }
     }
 
-    /// 发送拆条气泡（LLM 路径与命令路径共用）：循环 acquire 窗口→发送→200ms→失败 break。
+    /// 发送拆条气泡（LLM 路径与命令路径共用）：循环 acquire 窗口→发送→气泡间随机延迟→失败 break。
     /// 返回成功条数；messages_sent 在此计数。trial 判断由调用方负责。
+    /// 人质感（T 轮）：仅气泡之间插 300..=1200ms 随机延迟（最后一个气泡后不睡）；单气泡零延迟。
     async fn send_reply(&self, chat: &ChatId, bubbles: &[String]) -> usize {
         let mut sent = 0;
         for (i, bubble) in bubbles.iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(bubble_delay_ms(now_entropy()))).await;
+            }
             let Some((window_msg_id, seq)) = self.state.windows.acquire(chat).await else {
                 tracing::warn!("被动回复窗口耗尽/过期，停止余下气泡（{} 条未发）", bubbles.len() - i);
                 break;
@@ -699,10 +767,34 @@ impl Hub {
             }
             sent += 1;
             self.state.stats.set(|s| s.messages_sent += 1);
-            tokio::time::sleep(Duration::from_millis(200)).await;
         }
         sent
     }
+}
+
+/// 人质感（T 轮）：气泡间隔 300..=1200ms（纯函数，seed 由调用方注入；300 + seed%901）。
+pub(crate) fn bubble_delay_ms(seed: u32) -> u64 {
+    300 + (seed % 901) as u64
+}
+
+/// 延迟随机源（SystemTime 亚秒纳秒；纯函数拿不到时钟，由调用方注入）。
+fn now_entropy() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0)
+}
+
+/// 表情标记解析（T 轮）：取第一个 `[[表情:N]]` 的 N，并从全文剥离全部标记（无目录时防泄漏）。
+/// 返回 (first_n, 剥离后文本)。N 的目录有效性由调用方校验（越界丢弃）。
+pub(crate) fn extract_sticker_marker(text: &str) -> (Option<u32>, String) {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"\[\[表情:(\d{1,3})\]\]").unwrap());
+    let first = re
+        .captures(text)
+        .and_then(|c| c[1].parse::<u32>().ok());
+    let stripped = re.replace_all(text, "").to_string();
+    (first, stripped)
 }
 
 #[cfg(test)]
@@ -750,6 +842,7 @@ mod tests {
             quiet_enabled: false,
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
         sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(
@@ -911,6 +1004,7 @@ mod tests {
             quiet_enabled: false,
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1023,6 +1117,7 @@ mod tests {
             quiet_enabled: false,
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1064,7 +1159,7 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
 
         let sends = sent.lock().unwrap();
-        assert!(sends.len() >= 1, "应至少发送 1 条气泡");
+        assert!(!sends.is_empty(), "应至少发送 1 条气泡");
         assert_eq!(sends[0]["content"], "呱呱来啦", "发送内容应为清洗后文本");
         assert_eq!(sends[0]["msg_seq"], 1);
         assert_eq!(sends[0]["msg_id"], "m1");
@@ -1140,6 +1235,7 @@ mod tests {
             quiet_enabled: false,
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1256,6 +1352,7 @@ mod tests {
             quiet_enabled: false,
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1513,6 +1610,7 @@ mod tests {
             quiet_enabled: false,
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
             sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
@@ -1610,7 +1708,7 @@ mod tests {
 
     /// 语音/提取 e2e 公共装配：mock LLM（按 system 内容分流：含"记忆提取器"→提取 JSON；
     /// 含"歌词作者"且 lyric 有预设 → 预设歌词（lyric_fail 时返回 500 模拟生成失败）；否则对话文本）
-    /// + mock 发送端（记录 POST）。返回 (llm_base, send_base, llm_seen, sent)。
+    /// mock 发送端（记录 POST）。返回 (llm_base, send_base, llm_seen, sent)。
     /// lyric 参数为 Q 轮翻唱测试扩展（既有用法一律传 None，语义零漂移）。
     pub(crate) async fn spawn_llm_and_send_mocks(
         extract_json: serde_json::Value,
@@ -1738,6 +1836,7 @@ mod tests {
             quiet_enabled: false,
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -2402,7 +2501,7 @@ mod tests {
         );
         // 回复正常发送
         let sends = sent.lock().unwrap();
-        assert!(sends.len() >= 1);
+        assert!(!sends.is_empty());
         assert_eq!(sends[0]["content"], "听到啦，你说：你好呀");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2742,7 +2841,7 @@ mod tests {
         let sends = sent.lock().unwrap();
         assert_eq!(sends.len(), 1);
         assert_eq!(sends[0]["content"], "这是 LLM 回复", "模块关 → 走 LLM");
-        assert!(llm_seen.lock().unwrap().len() >= 1, "LLM 应被调用（含提取）");
+        assert!(!llm_seen.lock().unwrap().is_empty(), "LLM 应被调用（含提取）");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2976,7 +3075,7 @@ mod tests {
             serde_json::json!({"id":"prov-llm","name":"LLM","base_url":"http://llm-prov","api_key":"KEY_LLM","context_window":0,"vision":false,"supports_image_gen":false,"models":[]}),
             serde_json::json!({"id":"prov-img","name":"IMG","base_url": state.cfg.read().await.image_gen_base_url,"api_key":"KEY_IMG","context_window":0,"vision":false,"supports_image_gen":true,"models":["img-model-x"]}),
         ]);
-        state.store.set("providers.binding.image", "prov-img");
+        let _ = state.store.set("providers.binding.image", "prov-img");
         // cfg.image_gen_base_url 必须为空（binding 是唯一真相；N 轮曾把 base 写进 cfg——O-F1 修复后不再写）
         let (tx, rx) = broadcast::channel(8);
         let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
@@ -3172,7 +3271,6 @@ mod tests {
         let llm_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
         let llm_seen2 = Arc::clone(&llm_seen);
         let lyric = lyric.map(str::to_string);
-        let lyric_fail = lyric_fail;
         let llm_app = Router::new().route(
             "/v1/chat/completions",
             post(move |Json(body): Json<serde_json::Value>| {
@@ -3524,6 +3622,296 @@ mod tests {
         assert!(sent.lock().unwrap().iter().any(|x| x["content"] == "正常回复"), "c2c 不受安静时段影响");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// 表情标记 e2e 公共装配：LLM mock（主对话回 `reply`，提取器回空 JSON）+ files+messages 合并 mock
+    /// + 可选预置已描述表情（写盘 + 入库 + 设描述）。返回 (state, modules, files, sent, llm_seen, dir)。
+    #[allow(clippy::type_complexity)]
+    async fn spawn_marker_mocks(
+        tag: &str,
+        reply: &str,
+        catalog_disabled: bool,
+        stickers: &[(/*hash*/ &str, /*ext*/ &str, /*desc*/ &str, /*bytes*/ Vec<u8>)],
+    ) -> (
+        Arc<AppState>,
+        Arc<ModuleRegistry>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        std::path::PathBuf,
+    ) {
+        use axum::routing::post;
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-marker-{tag}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let reply = reply.to_string();
+
+        // LLM mock：主对话回 reply；记忆提取器回空 JSON
+        let llm_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let llm_seen2 = Arc::clone(&llm_seen);
+        let reply2 = reply.clone();
+        let llm_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&llm_seen2);
+                let reply = reply2.clone();
+                async move {
+                    let sys = body["messages"]
+                        .as_array()
+                        .and_then(|m| m.first())
+                        .and_then(|s| s["content"].as_str())
+                        .unwrap_or("");
+                    seen.lock().unwrap().push(body.clone());
+                    if sys.contains("记忆提取器") {
+                        return Json(serde_json::json!({ "choices": [{ "message": { "content": "{\"memories\":[],\"person\":[],\"mood\":{\"valence\":0.0,\"energy\":0.5}}" } }] }));
+                    }
+                    Json(serde_json::json!({ "choices": [{ "message": { "content": reply } }] }))
+                }
+            }),
+        );
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(llm_listener, llm_app).await.unwrap() });
+
+        // files + messages 合并 mock
+        let files_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let files_seen2 = Arc::clone(&files_seen);
+        let files_app = Router::new().route(
+            "/v2/users/{openid}/files",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&files_seen2);
+                async move {
+                    seen.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "file_info": "MKI1", "file_uuid": "k1", "ttl": 3600 }))
+                }
+            }),
+        );
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sent2 = Arc::clone(&sent);
+        let send_app = Router::new().route(
+            "/v2/users/{openid}/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sent = Arc::clone(&sent2);
+                async move {
+                    sent.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "id": "x" }))
+                }
+            }),
+        );
+        let combined = Router::new().merge(files_app).merge(send_app);
+        let send_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let send_addr = send_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(send_listener, combined).await.unwrap() });
+
+        let (state, modules) =
+            test_state_full(dir.clone(), format!("http://{llm_addr}"), format!("http://{send_addr}"), false, None).await;
+
+        // 预置已描述表情：写盘 + 入库 + 设描述
+        if !stickers.is_empty() {
+            let sdir = dir.join("stickers");
+            std::fs::create_dir_all(&sdir).ok();
+            let now = crate::chat::memory::now_secs();
+            for (i, (hash, ext, desc, bytes)) in stickers.iter().enumerate() {
+                let _ = std::fs::write(sdir.join(format!("{hash}.{ext}")), bytes);
+                state.store.sticker_insert(hash, ext, bytes.len() as i64, "c2c:O", "O", now + i as i64);
+                if !desc.is_empty() {
+                    state.store.sticker_set_description(hash, desc);
+                }
+            }
+            if catalog_disabled {
+                state.cfg.write().await.sticker_catalog_enabled = false;
+            }
+        }
+        (state, modules, files_seen, sent, llm_seen, dir)
+    }
+
+    #[tokio::test]
+    async fn hub_sticker_marker_e2e() {
+        // 5.4：3 张表情（h2 已描述）→ LLM 回 "好呀[[表情:2]]"
+        //   → 发 1 条文本"好呀"（无标记）+ 1 条 msg_type=7（file_data 解码==第 2 张文件字节）；
+        //     history 不含 [[表情；chatlog 含 [sticker]；use_count 第二张 +1；窗口 seq 连续（文本 1、表情 2）
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        let h3 = "c".repeat(64);
+        let b2 = b"CAT-BYTES-2".to_vec();
+        let stickers = [
+            (h1.as_str(), "png", "一只猫", b"CAT-BYTES-1".to_vec()),
+            (h2.as_str(), "gif", "一只狗", b2.clone()),
+            (h3.as_str(), "webp", "", b"CAT-BYTES-3".to_vec()),
+        ];
+        // 目录按 first_seen DESC：h2(now+1) 排第 1 → [[表情:1]] 命中 h2（h3 无描述被滤除）
+        let (state, modules, files, sent, _llm_seen, dir) =
+            spawn_marker_mocks("e2e", "好呀[[表情:1]]", false, &stickers).await;
+        let use_before = state.store.sticker_get(&h2).unwrap().use_count;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "发个表情包"));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+
+        // 文本：仅 1 条，content == "好呀"（标记已剥离）
+        let text_msgs: Vec<_> = sent.lock().unwrap()
+            .iter().filter(|b| b["msg_type"].as_i64() != Some(7)).cloned().collect();
+        assert_eq!(text_msgs.len(), 1, "应发 1 条文本");
+        assert_eq!(text_msgs[0]["content"], "好呀", "标记应剥离: {}", text_msgs[0]["content"]);
+
+        // 表情：1 条 msg_type=7，file_info 透传，file_data 解码 == 第 2 张文件字节
+        use base64::Engine as _;
+        let media_msgs: Vec<_> = sent.lock().unwrap()
+            .iter().filter(|b| b["msg_type"].as_i64() == Some(7)).cloned().collect();
+        assert_eq!(media_msgs.len(), 1, "应发 1 条表情");
+        // 独立作用域释放锁（后续有 await，守卫不得跨 await 点）
+        {
+            let files = files.lock().unwrap();
+            assert_eq!(files.len(), 1, "应上传 1 次");
+            assert_eq!(files[0]["file_type"], 1, "表情走图片上传 file_type=1");
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(files[0]["file_data"].as_str().unwrap()).unwrap();
+            assert_eq!(decoded, b2, "上传字节应==第 2 张表情文件");
+        }
+        // 窗口 seq 连续：文本 seq=1、表情 seq=2（同一被动窗口 msg_id=m1）
+        let text_seq = text_msgs[0]["msg_seq"].as_u64().unwrap();
+        let media_seq = media_msgs[0]["msg_seq"].as_u64().unwrap();
+        assert_eq!(text_seq, 1, "文本应取窗口第 1 个 seq");
+        assert_eq!(media_seq, 2, "表情应取窗口第 2 个 seq");
+
+        // use_count 第二张 +1
+        assert_eq!(state.store.sticker_get(&h2).unwrap().use_count, use_before + 1, "命中表情的 use_count 应 +1");
+
+        // history 不含标记；chatlog 含 [sticker]
+        let sess = state.sessions.get_or_create(&ChatId::C2c("O".into())).await;
+        let hist = sess.recent(10).await;
+        let assistant_lines: Vec<&str> = hist.iter().filter(|m| m.role == Role::Assistant).map(|m| m.content.as_str()).collect();
+        assert!(assistant_lines.iter().all(|l| !l.contains("[[表情")), "history 应存剥离后文本: {assistant_lines:?}");
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(log.contains("[sticker]"), "chatlog 应含 [sticker] 后缀: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_sticker_marker_invalid_dropped() {
+        // 5.4：LLM 回 "嗯[[表情:99]]"（越界）→ 文本"嗯"、无表情发送、无 panic
+        let h1 = "a".repeat(64);
+        let stickers = [(h1.as_str(), "png", "一只猫", b"X1".to_vec())];
+        let (state, modules, files, sent, _llm_seen, dir) =
+            spawn_marker_mocks("invalid", "嗯[[表情:99]]", false, &stickers).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "来表情"));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        let media_msgs: Vec<_> = sent.lock().unwrap()
+            .iter().filter(|b| b["msg_type"].as_i64() == Some(7)).cloned().collect();
+        assert!(media_msgs.is_empty(), "越界标记不应发表情");
+        let files = files.lock().unwrap();
+        assert!(files.is_empty(), "越界标记不应上传");
+        let text_msgs: Vec<_> = sent.lock().unwrap()
+            .iter().filter(|b| b["msg_type"].as_i64() != Some(7)).cloned().collect();
+        assert_eq!(text_msgs.len(), 1);
+        assert_eq!(text_msgs[0]["content"], "嗯", "标记应剥离: {}", text_msgs[0]["content"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_sticker_no_catalog_strips_leak() {
+        // 5.4：无已描述表情 → system 不含"表情包目录"；恶意 LLM 回 "哈[[表情:1]]" → 发"哈"（标记剥离防泄漏）、无表情
+        let h1 = "a".repeat(64);
+        // 仅入库不描述 → 目录为空（sticker_catalog 过滤 description != ''）
+        let stickers = [(h1.as_str(), "png", "", b"X1".to_vec())];
+        let (state, modules, files, sent, llm_seen, dir) =
+            spawn_marker_mocks("nocat", "哈[[表情:1]]", false, &stickers).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "哈哈"));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        // system 不含目录
+        let main_call = llm_seen.lock().unwrap().iter().find(|b| {
+            b["messages"].as_array().unwrap().first().unwrap()["content"].as_str().unwrap().contains("鱼窝")
+        }).cloned().unwrap();
+        assert!(!main_call["messages"][0]["content"].as_str().unwrap().contains("表情包目录"), "无已描述表情时 system 不应含目录");
+        // 标记剥离、无表情
+        let media_msgs: Vec<_> = sent.lock().unwrap().iter().filter(|b| b["msg_type"].as_i64() == Some(7)).cloned().collect();
+        assert!(media_msgs.is_empty(), "无目录时标记应被剥离，不发表情");
+        assert!(files.lock().unwrap().is_empty());
+        let text_msgs: Vec<_> = sent.lock().unwrap().iter().filter(|b| b["msg_type"].as_i64() != Some(7)).cloned().collect();
+        assert_eq!(text_msgs[0]["content"], "哈", "标记应剥离防泄漏: {}", text_msgs[0]["content"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_sticker_catalog_disabled() {
+        // 5.4：sticker_catalog_enabled=false → system 不含目录、标记剥离、无表情（防泄漏语义同无目录）
+        let h1 = "a".repeat(64);
+        let stickers = [(h1.as_str(), "png", "一只猫", b"X1".to_vec())];
+        let (state, modules, files, sent, llm_seen, dir) =
+            spawn_marker_mocks("disabled", "哈[[表情:1]]", true, &stickers).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "来表情"));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        let main_call = llm_seen.lock().unwrap().iter().find(|b| {
+            b["messages"].as_array().unwrap().first().unwrap()["content"].as_str().unwrap().contains("鱼窝")
+        }).cloned().unwrap();
+        assert!(!main_call["messages"][0]["content"].as_str().unwrap().contains("表情包目录"), "开关关时 system 不应含目录");
+        let media_msgs: Vec<_> = sent.lock().unwrap().iter().filter(|b| b["msg_type"].as_i64() == Some(7)).cloned().collect();
+        assert!(media_msgs.is_empty(), "开关关时标记应被剥离，不发表情");
+        assert!(files.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_sticker_catalog_order_in_system() {
+        // 5.4：预置已描述表情 + 人物记忆 → 主对话 system 中：人物记忆 < 表情包目录 < 人格（顺序断言）
+        let h1 = "a".repeat(64);
+        let stickers = [(h1.as_str(), "png", "一只猫", b"X1".to_vec())];
+        let (state, modules, _files, _sent, llm_seen, dir) =
+            spawn_marker_mocks("order", "好呀", false, &stickers).await;
+        // 人物记忆块（注入 system 的"关于当前用户的记忆"标记）
+        state.store.person_insert("主人自称大肥鱼", "O", 1.0, crate::chat::memory::now_secs());
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "聊天"));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        let main_call = llm_seen.lock().unwrap().iter().find(|b| {
+            b["messages"].as_array().unwrap().first().unwrap()["content"].as_str().unwrap().contains("鱼窝")
+        }).cloned().expect("应有主对话调用");
+        let sys = main_call["messages"][0]["content"].as_str().unwrap().to_string();
+        let person_i = sys.find("关于当前用户的记忆").expect("system 应含人物记忆块");
+        let sticker_i = sys.find("表情包目录").expect("system 应含表情包目录");
+        let persona_i = sys.find("鱼窝").expect("system 应含人格");
+        assert!(person_i < sticker_i, "目录应在人物记忆之后: {sys}");
+        assert!(sticker_i < persona_i, "目录应在人格之前: {sys}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bubble_delay_ms_range() {
+        // 5.3：bubble_delay_ms 采样恒在 300..=1200（纯函数 300 + seed%901）
+        for seed in [0u32, 1, 7, 899, 900, 123456, u32::MAX] {
+            let d = super::bubble_delay_ms(seed);
+            assert!((300..=1200).contains(&d), "seed={seed} → {d} 越界");
+        }
+        assert_eq!(super::bubble_delay_ms(0), 300);
+        assert_eq!(super::bubble_delay_ms(900), 1200);
+    }
 }
 
 /// 关键词匹配纯函数：id 升序第一个 enabled 且 text.contains(pattern)；空 pattern 跳过。
@@ -3618,7 +4006,7 @@ mod group_tests {
         tokio::time::sleep(Duration::from_millis(1200)).await;
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
-        assert!(llm_seen.lock().unwrap().len() >= 1, "无命中应走 LLM");
+        assert!(!llm_seen.lock().unwrap().is_empty(), "无命中应走 LLM");
         let sends = sent.lock().unwrap();
         assert!(sends.iter().any(|x| x["content"] == "正常回复"));
         std::fs::remove_dir_all(&dir).ok();
@@ -3766,7 +4154,7 @@ mod group_tests {
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
         assert_eq!(state.store.violation_list(10, 0).0, 0, "owner 豁免不应记违规");
-        assert!(llm_seen.lock().unwrap().len() >= 1, "owner 应走正常 LLM");
+        assert!(!llm_seen.lock().unwrap().is_empty(), "owner 应走正常 LLM");
         assert!(sent.lock().unwrap().iter().any(|x| x["content"] == "主人说什么都对"));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -3995,7 +4383,7 @@ mod group_tests {
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
         assert_eq!(state.store.violation_list(10, 0).0, 0, "关闭后不应记违规");
-        assert!(llm_seen.lock().unwrap().len() >= 1, "关闭后应走 LLM");
+        assert!(!llm_seen.lock().unwrap().is_empty(), "关闭后应走 LLM");
         assert!(sent.lock().unwrap().iter().any(|x| x["content"] == "正常回复"));
         std::fs::remove_dir_all(&dir).ok();
     }

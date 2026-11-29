@@ -59,6 +59,7 @@ pub struct ConfigView {
     pub quiet_enabled: bool,
     pub quiet_start: String,
     pub quiet_end: String,
+    pub sticker_catalog_enabled: bool,
 }
 
 /// PUT /api/config 请求体（各字段均可选）。
@@ -118,6 +119,8 @@ pub struct ConfigPatch {
     pub quiet_start: Option<String>,
     #[serde(default)]
     pub quiet_end: Option<String>,
+    #[serde(default)]
+    pub sticker_catalog_enabled: Option<bool>,
 }
 
 /// 静态目录锚定（F-G4）：
@@ -189,6 +192,8 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/stickers/delete_batch", axum::routing::post(stickers_delete_batch))
         .route("/api/stickers/export", get(stickers_export))
         .route("/api/stickers/import", axum::routing::post(stickers_import))
+        .route("/api/stickers/describe_missing", axum::routing::post(sticker_describe_missing))
+        .route("/api/stickers/{hash}/describe", axum::routing::post(sticker_describe))
         .route("/api/memories", get(list_memories).post(add_memory))
         .route("/api/memory/{id}", axum::routing::delete(delete_memory))
         .route("/api/mood", get(get_mood).put(put_mood))
@@ -315,6 +320,7 @@ fn config_view(cfg: &crate::config::Config) -> ConfigView {
         quiet_enabled: cfg.quiet_enabled,
         quiet_start: cfg.quiet_start.clone(),
         quiet_end: cfg.quiet_end.clone(),
+        sticker_catalog_enabled: cfg.sticker_catalog_enabled,
     }
 }
 
@@ -439,9 +445,13 @@ async fn put_config(
         }
         next.quiet_end = v.trim().to_string();
     }
+    // T 轮：表情包目录注入开关（布尔直写）
+    if let Some(v) = patch.sticker_catalog_enabled {
+        next.sticker_catalog_enabled = v;
+    }
 
     // 写 repo（secret 写入本地 SQLite，与 .env 同级风险，可接受）
-    let repo_pairs: [(&str, String); 27] = [
+    let repo_pairs: [(&str, String); 28] = [
         ("app_id", next.app_id.clone()),
         ("app_secret", next.app_secret.clone()),
         ("llm_base_url", next.llm_base_url.clone()),
@@ -469,6 +479,7 @@ async fn put_config(
         ("quiet_enabled", next.quiet_enabled.to_string()),
         ("quiet_start", next.quiet_start.clone()),
         ("quiet_end", next.quiet_end.clone()),
+        ("sticker_catalog_enabled", next.sticker_catalog_enabled.to_string()),
     ];
     for (k, v) in &repo_pairs {
         if let Err(e) = state.store.set(k, v) {
@@ -736,8 +747,10 @@ async fn get_bindings(State(state): State<std::sync::Arc<AppState>>) -> Json<ser
         "llm": state.store.get("providers.binding.llm").unwrap_or_default(),
         "image": state.store.get("providers.binding.image").unwrap_or_default(),
         "tts": "builtin-edge-tts",
+        "vision": state.store.get("providers.binding.vision").unwrap_or_default(),
         "llm_model": state.store.get("providers.binding.llm_model").unwrap_or_default(),
         "image_model": state.store.get("providers.binding.image_model").unwrap_or_default(),
+        "vision_model": state.store.get("providers.binding.vision_model").unwrap_or_default(),
     }))
 }
 
@@ -748,7 +761,8 @@ async fn put_bindings(
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     let list = state.store.providers_get();
     let has = |id: &str| list.iter().any(|p| p["id"].as_str() == Some(id)) || id == "builtin-edge-tts";
-    for key in ["llm", "image"] {
+    // llm/image/vision 供应商 id：非空校验存在；空串 = 解绑（清除 kv）
+    for key in ["llm", "image", "vision"] {
         if let Some(id) = body[key].as_str() {
             let id = id.trim();
             if !id.is_empty() && !has(id) {
@@ -757,8 +771,8 @@ async fn put_bindings(
             let _ = state.store.set(&format!("providers.binding.{key}"), id);
         }
     }
-    // 具体模型名：与绑定一并落 kv（面板“模型名”下拉的选中值）
-    for key in ["llm_model", "image_model"] {
+    // 具体模型名：与绑定一并落 kv（面板"模型名"下拉的选中值）
+    for key in ["llm_model", "image_model", "vision_model"] {
         if let Some(m) = body[key].as_str() {
             let _ = state.store.set(&format!("providers.binding.{key}"), m.trim());
         }
@@ -924,7 +938,7 @@ async fn list_violations(
     Json(serde_json::json!({ "total": total, "items": items }))
 }
 
-/// GET /api/templates：预设文案全量 24 项（key/label/value=生效值/default/modified）。
+/// GET /api/templates：预设文案全量 28 项（key/label/value=生效值/default/modified）。
 async fn list_templates(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
     let items = crate::chat::replies::list(&state.store);
     Json(serde_json::json!({ "items": items }))
@@ -1245,6 +1259,70 @@ async fn stickers_import(
     Ok(Json(serde_json::json!({ "ok": true, "imported": imported, "skipped": skipped })))
 }
 
+/// 单张表情描述（面板"描述"按钮）：读文件 → vision 端点裁决（binding 现读现裁决，不写 cfg）→
+/// 多模态调用 → 消毒 → 写库。未绑定视觉模型 → 明确引导错误；vision 失败 → {ok:false, error}。
+async fn describe_one_sticker(state: &std::sync::Arc<AppState>, hash: &str) -> Result<String, (axum::http::StatusCode, String)> {
+    use base64::Engine as _;
+    let meta = state.store.sticker_get(hash).ok_or((axum::http::StatusCode::NOT_FOUND, "表情不存在".into()))?;
+    let data_dir = state.cfg.read().await.data_dir.clone();
+    let p = std::path::Path::new(&data_dir).join("stickers").join(format!("{}.{}", meta.content_hash, meta.ext));
+    let bytes = std::fs::read(&p).map_err(|_| (axum::http::StatusCode::NOT_FOUND, "表情文件缺失".into()))?;
+    // vision 端点裁决：binding 未配置 → 明确引导 400（严禁静默回落非视觉模型硬试）；
+    // 已绑定但供应商被删（未命中）→ resolve 回落 llm（显式设计，describe 失败错误信息如实）
+    let cfg = state.cfg.read().await.clone();
+    let providers = state.store.providers_get();
+    let binding = state.store.get("providers.binding.vision").unwrap_or_default();
+    if binding.trim().is_empty() {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "未绑定视觉模型，请在模型页绑定".into()));
+    }
+    let binding_model = state.store.get("providers.binding.vision_model").unwrap_or_default();
+    let ep = crate::chat::vision::resolve_vision_endpoint(&cfg, &providers, Some(binding.as_str()), &binding_model);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .expect("vision client");
+    let raw = crate::chat::vision::describe_image(&http, &ep, &b64, &meta.ext)
+        .await
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let desc = crate::chat::vision::sanitize_description(&raw);
+    if desc.is_empty() {
+        return Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, "描述为空，请重试".into()));
+    }
+    state.store.sticker_set_description(hash, &desc);
+    Ok(desc)
+}
+
+/// POST /api/stickers/{hash}/describe：生成并保存单张表情描述。
+async fn sticker_describe(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(hash): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    if !crate::web::valid_hash(&hash) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "hash 格式非法".into()));
+    }
+    let desc = describe_one_sticker(&state, &hash).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "description": desc })))
+}
+
+/// POST /api/stickers/describe_missing：未描述表情取前 10 → 逐张生成（任一失败继续，计数 failed）。
+async fn sticker_describe_missing(
+    State(state): State<std::sync::Arc<AppState>>,
+) -> Json<serde_json::Value> {
+    // 取全部 → 过滤未标注 → 前 10（批量 ≤10，防 vision 端点账单突刺；无自动全库描述）
+    let (_, all) = state.store.sticker_list(i64::MAX as usize, 0);
+    let pending: Vec<String> = all.iter().filter(|m| m.description.trim().is_empty()).take(10).map(|m| m.content_hash.clone()).collect();
+    let mut described = 0usize;
+    let mut failed = 0usize;
+    for h in &pending {
+        match describe_one_sticker(&state, h).await {
+            Ok(_) => described += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    Json(serde_json::json!({ "ok": true, "described": described, "failed": failed, "pending": pending.len() }))
+}
+
 /// GET /api/stickers/{hash}/raw：图片字节。
 async fn sticker_raw(
     State(state): State<std::sync::Arc<AppState>>,
@@ -1490,6 +1568,7 @@ mod tests {
             quiet_enabled: false,
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
         sticker_collect_enabled: true,
         };
         let modules = crate::modules::ModuleRegistry::new(
@@ -1586,7 +1665,7 @@ mod tests {
         assert_eq!(r["owner_openid"], "OWNER1");
         assert_eq!(r["master_enabled"], true);
         assert_eq!(r["trial_mode"], false);
-        assert_eq!(state.master_enabled(), true);
+        assert!(state.master_enabled());
         assert_eq!(state.access.read().await.owner_openid.as_deref(), Some("OWNER1"));
 
         // 回读一致
@@ -1607,7 +1686,7 @@ mod tests {
             .json(&serde_json::json!({ "app_secret": "NEWSEC" }))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(r["has_app_secret"], true);
-        assert_eq!(state.needs_restart(), true);
+        assert!(state.needs_restart());
         // GET 不回显
         let raw = serde_json::to_string(&r).unwrap();
         assert!(!raw.contains("NEWSEC"));
@@ -2355,7 +2434,7 @@ mod tests {
 
     #[tokio::test]
     async fn templates_endpoints_list_save_reset_bounds() {
-        // GATE-R2：list 全 24 项默认 modified=false；PUT 自定义 → modified=true 且 GET 反映；PUT 空串 → 回默认；未知 key / 501 字 → 400
+        // GATE-R2：list 全 28 项默认 modified=false；PUT 自定义 → modified=true 且 GET 反映；PUT 空串 → 回默认；未知 key / 501 字 → 400
         let state = test_state().await;
         let base = serve(Arc::clone(&state)).await;
         let client = reqwest::Client::new();
@@ -2619,5 +2698,164 @@ mod tests {
         let items = body["items"].as_array().unwrap();
         let imp1 = items.iter().find(|x| x["id"] == "imp1").unwrap();
         assert_eq!(imp1["api_key"], "KEY_IMP", "导出应含明文 key（迁移必需）");
+    }
+
+    /// mock vision 端点：/v1/chat/completions 返回可编程描述文本，记录收到的 body。
+    async fn spawn_vision_mock(desc: &str) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen2 = Arc::clone(&seen);
+        let desc = desc.to_string();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen2);
+                let desc = desc.clone();
+                async move {
+                    seen.lock().unwrap().push(body);
+                    Json(serde_json::json!({ "choices": [ { "message": { "content": desc } } ] }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// GATE-T：describe 成功路径 — mock vision 端点断言 data URI 可解码回文件字节、system 含"表情包"；
+    /// 未绑定 → 400 明确引导（mock 收 0 请求）；vision 失败 → {ok:false, error}。
+    #[tokio::test]
+    async fn sticker_describe_three_paths() {
+        use base64::Engine as _;
+        let state = test_state().await;
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        seed_sticker(&state, &h1, "png", b"imgA").await;
+        seed_sticker(&state, &h2, "gif", b"imgB").await;
+        // 双空格 + 目录投毒标记 → 消毒后应为 "猫咪 卖萌1结尾"（压缩空格、剥离标记）
+        let (vbase, seen) = spawn_vision_mock("猫咪  卖萌[[表情:1]]结尾").await;
+        let state = Arc::clone(&state);
+        let base = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+        // 1) 未绑定 → 400 明确引导，且未触网
+        let resp = client
+            .post(format!("{base}/api/stickers/{h1}/describe"))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        let t = resp.text().await.unwrap();
+        assert!(t.contains("未绑定视觉模型"), "{t}");
+        assert_eq!(seen.lock().unwrap().len(), 0, "未绑定不得触网");
+        // 2) 绑定 vision 供应商 → 成功：mock body data URI 解码 == 文件字节 + system 含"表情包" + 描述已消毒落库
+        state.store.providers_set(&[
+            serde_json::json!({"id":"pvis","name":"VIS","base_url":vbase,"api_key":"VK","context_window":0,"vision":true,"supports_image_gen":false,"models":["vm1"]}),
+        ]);
+        let r: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "vision": "pvis" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/stickers/{h1}/describe"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["description"], "猫咪 卖萌1结尾", "描述应消毒（标记剥离+空格压缩+换行折叠）");
+        assert_eq!(state.store.sticker_get(&h1).unwrap().description, "猫咪 卖萌1结尾", "描述应落库");
+        // 断言块独立作用域：MutexGuard 在此 drop（后续 describe_missing 会再次触发 mock 取锁，持锁跨步会自死锁）
+        {
+            let bodies = seen.lock().unwrap();
+            assert_eq!(bodies.len(), 1, "绑定后仅 1 次 vision 调用");
+            let b = &bodies[0];
+            let content = b["messages"][1]["content"].as_array().unwrap();
+            let img = content.iter().find(|x| x["type"] == "image_url").unwrap();
+            let url = img["image_url"]["url"].as_str().unwrap();
+            assert!(url.starts_with("data:image/png;base64,"), "应为 png data URI: {url}");
+            let b64_part = &url.as_bytes()[b"data:image/png;base64,".len()..];
+            let decoded = base64::engine::general_purpose::STANDARD.decode(b64_part).unwrap();
+            assert_eq!(decoded, b"imgA", "data URI 解码应等于文件字节");
+            assert!(b["messages"][0]["content"].as_str().unwrap().contains("表情包"), "system 应含表情包指令");
+            assert_eq!(b["model"], "vm1", "binding_model 空 → 供应商 models 首项");
+            assert_eq!(b["max_tokens"], 100);
+        }
+        // 3) describe_missing 批量 ≤10 取未标注前 10：剩 h2 未标注
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/stickers/describe_missing"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["described"], 1);
+        assert_eq!(r["failed"], 0);
+        assert_eq!(r["pending"], 1);
+        assert_eq!(state.store.sticker_get(&h2).unwrap().description, "猫咪 卖萌1结尾");
+        // 4) 失败路径：vision 端点 500 → 500 错误串（含 HTTP 500）且不写库
+        let state2 = test_state().await;
+        let h3 = "c".repeat(64);
+        seed_sticker(&state2, &h3, "png", b"imgC").await;
+        let dead_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let dead_app = Router::new()
+            .route("/v1/chat/completions", axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let ds = Arc::clone(&dead_seen);
+                async move {
+                    ds.lock().unwrap().push(body);
+                    (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "boom" })))
+                }
+            }));
+        let dl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daddr = dl.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(dl, dead_app).await.unwrap() });
+        state2.store.providers_set(&[
+            serde_json::json!({"id":"pdead","name":"DEAD","base_url":format!("http://{daddr}"),"api_key":"k","context_window":0,"vision":true,"supports_image_gen":false,"models":["dm"]}),
+        ]);
+        let base2 = serve(state2.clone()).await;
+        let _: serde_json::Value = client.put(format!("{base2}/api/providers/bindings"))
+            .json(&serde_json::json!({ "vision": "pdead" }))
+            .send().await.unwrap().json().await.unwrap();
+        let resp = client
+            .post(format!("{base2}/api/stickers/{h3}/describe"))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 500, "vision 失败应 500");
+        let t = resp.text().await.unwrap();
+        assert!(t.contains("HTTP 500"), "错误串应含 HTTP 500: {t}");
+        assert_eq!(state2.store.sticker_get(&h3).unwrap().description, "", "失败不得写库");
+    }
+
+    /// GATE-T：vision 绑定/解绑回读 + catalog_enabled PUT/GET 回读。
+    #[tokio::test]
+    async fn vision_bindings_roundtrip_and_catalog_flag() {
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // 默认：未绑定
+        let b: serde_json::Value = reqwest::get(format!("{base}/api/providers/bindings")).await.unwrap().json().await.unwrap();
+        assert_eq!(b["vision"], "");
+        assert_eq!(b["vision_model"], "");
+        // 供应商（vision 标注，models 两项）
+        state.store.providers_set(&[
+            serde_json::json!({"id":"pvis","name":"VIS","base_url":"http://vis","api_key":"VK","context_window":0,"vision":true,"supports_image_gen":false,"models":["vm1","vm2"]}),
+        ]);
+        // 绑定 + 指定模型 → 回读一致
+        let _: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "vision": "pvis", "vision_model": "vm2" }))
+            .send().await.unwrap().json().await.unwrap();
+        let b: serde_json::Value = reqwest::get(format!("{base}/api/providers/bindings")).await.unwrap().json().await.unwrap();
+        assert_eq!(b["vision"], "pvis");
+        assert_eq!(b["vision_model"], "vm2");
+        // 绑定不存在 id → 400
+        let resp = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "vision": "no-such" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "vision 绑定不存在 id 应 400");
+        // 解绑（空串）→ 回读空串
+        let _: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "vision": "" }))
+            .send().await.unwrap().json().await.unwrap();
+        let b: serde_json::Value = reqwest::get(format!("{base}/api/providers/bindings")).await.unwrap().json().await.unwrap();
+        assert_eq!(b["vision"], "");
+        // catalog_enabled 默认 true（test_state）→ PUT false → 回读
+        let cfg: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(cfg["sticker_catalog_enabled"], true, "默认应开启");
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "sticker_catalog_enabled": false }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["sticker_catalog_enabled"], false);
+        let cfg: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(cfg["sticker_catalog_enabled"], false);
     }
 }

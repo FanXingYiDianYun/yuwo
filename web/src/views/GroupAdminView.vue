@@ -59,7 +59,6 @@ const violationsLoading = ref(true)
 const dirty = computed(
   () =>
     !loaded.value ||
-    adminEnabled.value !== (saved.value.punishMode !== '__never__' && adminEnabled.value) ||
     punishMode.value !== saved.value.punishMode ||
     muteDuration.value !== saved.value.muteDuration ||
     muteCooldown.value !== saved.value.muteCooldown ||

@@ -115,6 +115,15 @@ fn migrate(conn: &Connection) -> Result<(), anyhow::Error> {
              COMMIT;",
         )?;
     }
+    if version < 7 {
+        // T 轮：表情描述（vision 生成；目录注入与 [[表情:N]] 标记用）
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE stickers ADD COLUMN description TEXT NOT NULL DEFAULT '';
+             PRAGMA user_version = 7;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -128,6 +137,8 @@ pub struct StickerMeta {
     pub sender: String,
     pub first_seen: i64,
     pub use_count: i64,
+    /// T 轮：表情描述（vision 生成；空串 = 未标注）。
+    pub description: String,
 }
 
 impl ConfigRepo {
@@ -162,7 +173,7 @@ impl ConfigRepo {
             .query_row("SELECT COUNT(*) FROM stickers", [], |r| r.get(0))
             .unwrap_or(0);
         let mut stmt = match conn.prepare(
-            "SELECT content_hash, ext, bytes, chat_id, sender, first_seen, use_count
+            "SELECT content_hash, ext, bytes, chat_id, sender, first_seen, use_count, description
              FROM stickers ORDER BY first_seen DESC LIMIT ?1 OFFSET ?2",
         ) {
             Ok(s) => s,
@@ -177,6 +188,7 @@ impl ConfigRepo {
                 sender: r.get(4)?,
                 first_seen: r.get(5)?,
                 use_count: r.get(6)?,
+                description: r.get(7)?,
             })
         });
         let items = rows.map(|rows| rows.flatten().collect()).unwrap_or_default();
@@ -187,7 +199,7 @@ impl ConfigRepo {
     pub fn sticker_get(&self, hash: &str) -> Option<StickerMeta> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
-            "SELECT content_hash, ext, bytes, chat_id, sender, first_seen, use_count
+            "SELECT content_hash, ext, bytes, chat_id, sender, first_seen, use_count, description
              FROM stickers WHERE content_hash = ?1",
             [hash],
             |r| {
@@ -199,10 +211,40 @@ impl ConfigRepo {
                     sender: r.get(4)?,
                     first_seen: r.get(5)?,
                     use_count: r.get(6)?,
+                    description: r.get(7)?,
                 })
             },
         )
         .ok()
+    }
+
+    /// 写入表情描述（vision 生成；空串 = 清空）。返回是否更新到行。
+    pub fn sticker_set_description(&self, hash: &str, desc: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute(
+            "UPDATE stickers SET description = ?2 WHERE content_hash = ?1",
+            [hash, desc],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    /// 表情目录（仅已标注：description != ''；按 use_count 降序、first_seen 降序；limit 上限）。
+    /// 返回 (hash, description)。
+    pub fn sticker_catalog(&self, limit: usize) -> Vec<(String, String)> {
+        let Ok(conn) = self.conn.lock() else { return vec![] };
+        let mut stmt = match conn.prepare(
+            "SELECT content_hash, description FROM stickers
+             WHERE description != ''
+             ORDER BY use_count DESC, first_seen DESC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        let rows = stmt.query_map([limit.to_string()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        });
+        rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
     /// 删除；返回是否删除了行。
@@ -234,7 +276,7 @@ impl ConfigRepo {
     pub fn sticker_random(&self) -> Option<StickerMeta> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
-            "SELECT content_hash, ext, bytes, chat_id, sender, first_seen, use_count
+            "SELECT content_hash, ext, bytes, chat_id, sender, first_seen, use_count, description
              FROM stickers ORDER BY RANDOM() LIMIT 1",
             [],
             |r| {
@@ -246,6 +288,7 @@ impl ConfigRepo {
                     sender: r.get(4)?,
                     first_seen: r.get(5)?,
                     use_count: r.get(6)?,
+                    description: r.get(7)?,
                 })
             },
         )
@@ -916,7 +959,7 @@ mod tests {
         // 幂等迁移
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, 7);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -953,7 +996,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, 7, "open 后应迁移至 v7");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1023,7 +1066,7 @@ mod tests {
         let (v, e, at) = repo.get_mood();
         assert_eq!((v, e, at), (0.6, 0.8, 12345));
         // 解析失败 → 该字段回 baseline（另一字段保持）
-        repo.set("mood.valence", "not-a-number");
+        let _ = repo.set("mood.valence", "not-a-number");
         let (v, e, _) = repo.get_mood();
         assert_eq!(v, crate::chat::mood::MOOD_BASELINE.0);
         assert_eq!(e, 0.8);
@@ -1047,7 +1090,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, 7, "open 后应迁移至 v7");
         // memories 表可写
         assert!(repo.memory_insert("x", "c2c:U", 1.0, 1, 3000));
         std::fs::remove_dir_all(&dir).ok();
@@ -1137,7 +1180,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6, "v3 旧库应升级到 v6");
+        assert_eq!(v, 7, "v3 旧库应升级到 v7");
         // proactive_log 可写可查
         repo.proactive_insert("c2c:U1", "hello", "sent", 123);
         assert_eq!(repo.proactive_count("c2c:U1", 0, 1000), 1);
@@ -1163,7 +1206,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6, "v4 旧库应升级到 v6");
+        assert_eq!(v, 7, "v4 旧库应升级到 v7");
         // person_memories 可写
         assert!(repo.person_insert("自称测试", "U1", 1.0, 123));
         assert_eq!(repo.person_count(), 1);
@@ -1262,11 +1305,58 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6, "v5 旧库应升级到 v6");
+        assert_eq!(v, 7, "v5 旧库应升级到 v7");
         // 两张新表可写
         assert!(repo.keyword_insert("", "p", "r", 1) > 0);
         repo.violation_insert("c2c:U1", "U1", "w", "remind", 1);
         assert_eq!(repo.person_count() + 1, 1); // person 表未受影响
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_v6_to_v7_adds_sticker_description() {
+        // 手工建 v6 库（stickers 无 description 列，keyword/violation 表已在）→ open 升级 v7 → 可读写描述
+        let dir = std::env::temp_dir().join(format!("yuwo-mig67-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("yuwo.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE stickers(content_hash TEXT PRIMARY KEY, ext TEXT NOT NULL, bytes INTEGER NOT NULL, chat_id TEXT NOT NULL, sender TEXT NOT NULL, first_seen INTEGER NOT NULL, use_count INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE keyword_rules(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL DEFAULT '', pattern TEXT NOT NULL, reply TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
+                 CREATE TABLE violation_log(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, sender TEXT NOT NULL, matched TEXT NOT NULL, action TEXT NOT NULL, acted_at INTEGER NOT NULL);
+                 PRAGMA user_version = 6;",
+            ).unwrap();
+        }
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        {
+            let conn = open(dir.to_str().unwrap()).unwrap();
+            let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(v, 7, "v6 旧库应升级到 v7");
+        }
+        // 旧行 description 默认空串
+        repo.sticker_insert("h1", "png", 10, "c2c:U1", "U1", 1);
+        assert_eq!(repo.sticker_get("h1").unwrap().description, "");
+        // 描述可读写
+        assert!(repo.sticker_set_description("h1", "一只猫"));
+        assert_eq!(repo.sticker_get("h1").unwrap().description, "一只猫");
+        // 目录仅含已标注：此时仅 h1 有描述
+        repo.sticker_insert("h2", "gif", 10, "c2c:U1", "U1", 2);
+        let cat = repo.sticker_catalog(10);
+        assert_eq!(cat.len(), 1, "未标注的 h2 不进目录");
+        assert_eq!(cat[0].0, "h1");
+        assert_eq!(cat[0].1, "一只猫");
+        repo.sticker_set_description("h2", "两只狗");
+        let cat = repo.sticker_catalog(10);
+        assert_eq!(cat.len(), 2);
+        assert_eq!(cat[0].0, "h2", "use_count 相同 → first_seen 降序（h2 first_seen=2）");
+        assert_eq!(cat[0].1, "两只狗");
+        // 排序：h2 使用次数高 → 仍排前
+        repo.sticker_bump_use("h2");
+        let cat = repo.sticker_catalog(10);
+        assert_eq!(cat[0].0, "h2", "use_count 高的应排前");
+        assert_eq!(cat.len(), 2);
         std::fs::remove_dir_all(&dir).ok();
     }
 

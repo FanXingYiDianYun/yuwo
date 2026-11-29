@@ -174,7 +174,16 @@ pub fn now_secs() -> i64 {
 }
 
 /// system 组装：[心情行, 会话记忆块, 人物记忆块, 人格, 行为边界] 顺序，非空段 "\n\n" 连接。
-pub fn build_system(persona: &str, boundary: &str, mood_line: &str, memory_block: &str, person_block: &str) -> String {
+/// 注入顺序（空段跳过，规则不变）：心情 → 会话记忆 → 人物记忆 → 表情包目录 → 人格 → 行为边界（边界最后=最高遵从显著性）。
+/// sticker_block（T 轮）：表情包目录（[[表情:N]] 标记用），置于人物记忆之后、人格之前。
+pub fn build_system(
+    persona: &str,
+    boundary: &str,
+    mood_line: &str,
+    memory_block: &str,
+    person_block: &str,
+    sticker_block: &str,
+) -> String {
     let mut parts: Vec<&str> = Vec::new();
     if !mood_line.trim().is_empty() {
         parts.push(mood_line.trim());
@@ -184,6 +193,9 @@ pub fn build_system(persona: &str, boundary: &str, mood_line: &str, memory_block
     }
     if !person_block.trim().is_empty() {
         parts.push(person_block.trim());
+    }
+    if !sticker_block.trim().is_empty() {
+        parts.push(sticker_block.trim());
     }
     if !persona.trim().is_empty() {
         parts.push(persona.trim());
@@ -204,30 +216,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn build_system_orders_mood_memory_person_sticker_persona_boundary() {
+        let sys = build_system("PERSONA", "BOUNDARY", "MOOD", "MEMORY", "PERSON", "STICKER");
+        let mood_i = sys.find("MOOD").unwrap();
+        let mem_i = sys.find("MEMORY").unwrap();
+        let person_i = sys.find("PERSON").unwrap();
+        let sticker_i = sys.find("STICKER").unwrap();
+        let persona_i = sys.find("PERSONA").unwrap();
+        let boundary_i = sys.find("BOUNDARY").unwrap();
+        // sticker 在 person 之后、persona 之前（T 轮注入顺序）
+        assert!(mood_i < mem_i && mem_i < person_i && person_i < sticker_i && sticker_i < persona_i && persona_i < boundary_i);
+    }
+
+    #[test]
     fn build_system_orders_mood_memory_person_persona_boundary() {
-        let sys = build_system("PERSONA", "BOUNDARY", "MOOD", "MEMORY", "PERSON");
+        let sys = build_system("PERSONA", "BOUNDARY", "MOOD", "MEMORY", "PERSON", "");
         let mood_i = sys.find("MOOD").unwrap();
         let mem_i = sys.find("MEMORY").unwrap();
         let person_i = sys.find("PERSON").unwrap();
         let persona_i = sys.find("PERSONA").unwrap();
         let boundary_i = sys.find("BOUNDARY").unwrap();
-        // person 在 memory 之后、persona 之前（GATE-L3）
+        // person 在 memory 之后、persona 之前（GATE-L3；空 sticker_block 不影响既有顺序）
         assert!(mood_i < mem_i && mem_i < person_i && person_i < persona_i && persona_i < boundary_i);
     }
 
     #[test]
     fn build_system_skips_empty_segments() {
-        assert_eq!(build_system("P", "", "", "", ""), "P");
-        assert_eq!(build_system("", "B", "", "", ""), "B");
-        assert_eq!(build_system("", "", "M", "", ""), "M");
-        assert_eq!(build_system("", "", "", "", "PP"), "PP");
-        assert_eq!(build_system("P", "B", "", "M", ""), "M\n\nP\n\nB"); // 会话记忆在人格前
-        assert_eq!(build_system("P", "B", "", "", "PP"), "PP\n\nP\n\nB"); // 人物记忆在人格前
-        assert_eq!(build_system("  ", "  ", "  ", "  ", "  "), "");
+        assert_eq!(build_system("P", "", "", "", "", ""), "P");
+        assert_eq!(build_system("", "B", "", "", "", ""), "B");
+        assert_eq!(build_system("", "", "M", "", "", ""), "M");
+        assert_eq!(build_system("", "", "", "", "PP", ""), "PP");
+        assert_eq!(build_system("P", "B", "", "M", "", ""), "M\n\nP\n\nB"); // 会话记忆在人格前
+        assert_eq!(build_system("P", "B", "", "", "PP", ""), "PP\n\nP\n\nB"); // 人物记忆在人格前
+        assert_eq!(build_system("P", "B", "", "M", "", "S"), "M\n\nS\n\nP\n\nB"); // 表情目录在人格前
+        assert_eq!(build_system("P", "B", "", "", "", "S"), "S\n\nP\n\nB");
+        assert_eq!(build_system("  ", "  ", "  ", "  ", "  ", "  "), "");
     }
 
     #[test]
     fn build_system_all_empty_is_empty() {
-        assert_eq!(build_system("", "", "", "", ""), "");
+        assert_eq!(build_system("", "", "", "", "", ""), "");
     }
 }
