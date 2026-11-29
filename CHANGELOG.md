@@ -12,6 +12,8 @@
 - Custom reply templates（预设文案系统：28 处不走 AI 的固定回复面板可自定义，支持占位符 {count}/{minutes}，留空恢复默认，默认值与内置常量逐字一致零漂移）
 - Group quiet hours（群聊安静时段：设定时间段内仅主人可唤醒，结束时间小于开始时间按跨天识别；非主人群消息不回复/不收集/不触发关键词与违禁词处置）
 - Sticker library management（表情管理 v2：多选批量删除、导出/导入（base64 内联 JSON，无 zip 新依赖）、hash 去重（重复导入自动跳过））
+- Sticker recognition & bot-picked stickers（表情识别：视觉供应商绑定与表情描述生成（面板单张/批量补全，至多 10 张/次，LLM 输出消毒防目录投毒）、带描述表情入 system 目录（至多 30 张）、机器人可经 [[表情:N]] 标记主动选一张表情发送（后端校验/剥离/连续发送）；Sticker description generation via bound vision provider (panel single/batch ≤10, sanitized LLM output), described stickers injected into system catalog (≤30), bot may pick one sticker per reply via [[表情:N]] markers (validated, stripped, sent)）
+- Human-like pacing（人质感：默认人格卡附加「聊天节奏」段（一次一至三条短消息）、多气泡回复间隔随机 300~1200ms（替代固定 200ms）；Persona default gains a pacing section (1–3 short bubbles per turn), inter-bubble delay randomized 300~1200ms replacing the fixed 200ms）
 
 ## [0.2.0-beta.1] - 2026-11-21
 

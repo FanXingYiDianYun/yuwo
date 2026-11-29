@@ -4,6 +4,8 @@ import { Image as ImageIcon } from 'lucide-vue-next'
 import {
   deleteSticker,
   deleteStickersBatch,
+  describeMissingStickers,
+  describeSticker,
   getConfig,
   getStickers,
   importStickers,
@@ -28,6 +30,9 @@ const collectLoaded = ref(false)
 const selected = ref<Set<string>>(new Set())
 const batchBusy = ref(false)
 const importBusy = ref(false)
+// 表情识别（T 轮）：单张描述 / 补全未标注
+const describingHash = ref('')
+const missingBusy = ref(false)
 
 const hasMore = computed(() => items.value.length < total.value)
 const allSelected = computed(
@@ -138,6 +143,34 @@ async function remove(m: StickerMeta) {
   } catch { /* toast 已提示 */ }
 }
 
+async function describe(m: StickerMeta) {
+  describingHash.value = m.content_hash
+  try {
+    const r = await describeSticker(m.content_hash)
+    if (r.ok && r.description) {
+      m.description = r.description
+      toast('已生成描述')
+    }
+  } catch { /* toast 已提示（未绑定视觉模型等） */ } finally {
+    describingHash.value = ''
+  }
+}
+
+async function describeMissing() {
+  missingBusy.value = true
+  try {
+    const r = await describeMissingStickers()
+    if (r.pending === 0) {
+      toast('没有未标注的表情')
+    } else {
+      toast(`已描述 ${r.described} 张，失败 ${r.failed} 张（本次处理 ${r.pending} 张）`, r.failed === 0)
+      await load(true)
+    }
+  } catch { /* toast 已提示 */ } finally {
+    missingBusy.value = false
+  }
+}
+
 onMounted(() => {
   load(true)
   loadCollectFlag()
@@ -168,6 +201,9 @@ onMounted(() => {
         </label>
         <span v-if="selected.size" class="sel-count">已选 {{ selected.size }}</span>
         <button class="btn btn-danger-outline small" :disabled="!selected.size || batchBusy" @click="deleteSelected">删除所选</button>
+        <button class="btn btn-secondary small" :disabled="missingBusy" @click="describeMissing">
+          {{ missingBusy ? '生成中…' : '补全未标注' }}
+        </button>
         <span class="toolbar-spacer"></span>
         <button class="btn btn-secondary small" @click="doExport">导出</button>
         <button class="btn btn-secondary small" :disabled="importBusy" @click="triggerImport">导入</button>
@@ -184,7 +220,11 @@ onMounted(() => {
             @change="toggleSelect(m.content_hash)"
           />
           <img :src="stickerRawUrl(m.content_hash)" alt="" />
+          <div class="sticker-desc" :title="m.description || ''">{{ m.description || '未标注' }}</div>
           <div class="mask">
+            <button class="btn btn-secondary small" :disabled="describingHash !== ''" @click="describe(m)">
+              {{ describingHash === m.content_hash ? '生成中…' : '描述' }}
+            </button>
             <button class="btn btn-danger-outline small" @click="remove(m)">删除</button>
           </div>
         </div>
@@ -204,6 +244,8 @@ onMounted(() => {
       <div class="card-title">说明</div>
       <div class="hint">
         表情库收集会话中的图片（≤5MB，png/jpg/gif/webp），仅存本地数据目录。发送 /meme 随机发一张，/meme list 查看数量。删除操作立即生效且不可恢复（可重新收集）。
+        「描述」按钮调用视觉模型为单张表情生成用途描述（需先在模型页绑定视觉供应商）；「补全未标注」批量处理未描述的表情（每次至多 10 张）。
+        带描述的表情会进入机器人回复时的表情目录，机器人可主动选择表情发送（配置页可关闭目录注入）。
       </div>
     </div>
   </div>
@@ -272,6 +314,22 @@ onMounted(() => {
   display: none;
   align-items: center;
   justify-content: center;
+  gap: 6px;
+}
+.sticker-desc {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 2px 6px;
+  font-size: var(--font-11, 11px);
+  line-height: 1.4;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
 }
 .sticker-cell:hover .mask { display: flex; }
 .small { padding: 4px 8px; font-size: var(--font-12); height: auto; }

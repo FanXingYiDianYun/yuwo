@@ -15,12 +15,14 @@ import { toast } from '../components/toast'
 import FormField from '../components/FormField.vue'
 
 const providers = ref<Provider[]>([])
-const bindings = ref<{ llm: string; image: string; tts: string; llm_model: string; image_model: string }>({
+const bindings = ref<{ llm: string; image: string; tts: string; vision: string; llm_model: string; image_model: string; vision_model: string }>({
   llm: '',
   image: '',
   tts: '',
+  vision: '',
   llm_model: '',
   image_model: '',
+  vision_model: '',
 })
 const loading = ref(true)
 const dirty = ref(false)
@@ -40,8 +42,10 @@ async function load() {
       llm: b.llm,
       image: b.image,
       tts: b.tts,
+      vision: b.vision ?? '',
       llm_model: b.llm_model ?? '',
       image_model: b.image_model ?? '',
+      vision_model: b.vision_model ?? '',
     }
     dirty.value = false
   } catch { /* toast 已提示 */ } finally {
@@ -87,8 +91,10 @@ async function saveBindings() {
     await putProviderBindings({
       llm: bindings.value.llm,
       image: bindings.value.image,
+      vision: bindings.value.vision,
       llm_model: bindings.value.llm_model,
       image_model: bindings.value.image_model,
+      vision_model: bindings.value.vision_model,
     })
     await load()
     toast('已保存')
@@ -111,6 +117,7 @@ function badgeOf(id: string): string[] {
   const badges: string[] = []
   if (bindings.value.llm === id) badges.push('对话')
   if (bindings.value.image === id) badges.push('生图')
+  if (bindings.value.vision === id) badges.push('识图')
   if (id === 'builtin-edge-tts') badges.push('语音')
   return badges
 }
@@ -155,6 +162,7 @@ async function onImportFile(e: Event) {
 
 const llmCandidates = computed(() => providers.value)
 const imageCandidates = computed(() => providers.value.filter((p) => p.supports_image_gen))
+const visionCandidates = computed(() => providers.value.filter((p) => p.vision))
 
 onMounted(load)
 </script>
@@ -230,7 +238,7 @@ onMounted(load)
     <div class="card" style="margin-bottom: 12px">
       <div class="card-title">模型绑定</div>
       <div class="hint" style="margin-bottom: 12px">
-        对话（LLM）与生图分别绑定到哪个供应商；TTS 固定使用内置 Edge TTS（微软免费端点，无需密钥）。
+        对话（LLM）、生图与识图（表情描述）分别绑定到哪个供应商；TTS 固定使用内置 Edge TTS（微软免费端点，无需密钥）。
       </div>
       <div class="bind-grid">
         <FormField label="对话供应商（LLM）">
@@ -255,6 +263,18 @@ onMounted(load)
           <select v-model="bindings.image_model" class="input" @change="touch">
             <option value="">（端点默认）</option>
             <option v-for="m in modelsOf(bindings.image)" :key="m" :value="m">{{ m }}</option>
+          </select>
+        </FormField>
+        <FormField label="视觉供应商（识图/表情描述）">
+          <select v-model="bindings.vision" class="input" @change="touch">
+            <option value="">（未绑定）</option>
+            <option v-for="p in visionCandidates" :key="p.id" :value="p.id">{{ p.name }}（{{ p.id }}）</option>
+          </select>
+        </FormField>
+        <FormField label="视觉模型名">
+          <select v-model="bindings.vision_model" class="input" @change="touch">
+            <option value="">（端点默认）</option>
+            <option v-for="m in modelsOf(bindings.vision)" :key="m" :value="m">{{ m }}</option>
           </select>
         </FormField>
         <FormField label="TTS">

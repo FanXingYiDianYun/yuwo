@@ -46,6 +46,7 @@ export interface ConfigView {
   quiet_enabled: boolean
   quiet_start: string
   quiet_end: string
+  sticker_catalog_enabled: boolean
 }
 
 export interface ConfigPatch {
@@ -76,6 +77,7 @@ export interface ConfigPatch {
   quiet_enabled?: boolean
   quiet_start?: string
   quiet_end?: string
+  sticker_catalog_enabled?: boolean
 }
 
 export interface AccessLogEntry {
@@ -213,6 +215,7 @@ export interface StickerMeta {
   sender: string
   first_seen: number
   use_count: number
+  description?: string
 }
 
 export function getStickers(limit?: number, offset?: number): Promise<{ total: number; items: StickerMeta[] }> {
@@ -246,6 +249,18 @@ export function stickersExportUrl(): string {
 
 export function stickerRawUrl(hash: string): string {
   return `/api/stickers/${encodeURIComponent(hash)}/raw`
+}
+
+export function describeSticker(hash: string): Promise<{ ok: boolean; description?: string }> {
+  return request<{ ok: boolean; description?: string }>(`/stickers/${encodeURIComponent(hash)}/describe`, {
+    method: 'POST',
+  })
+}
+
+export function describeMissingStickers(): Promise<{ ok: boolean; described: number; failed: number; pending: number }> {
+  return request<{ ok: boolean; described: number; failed: number; pending: number }>('/stickers/describe_missing', {
+    method: 'POST',
+  })
 }
 
 export interface MemoryItem {
@@ -400,8 +415,10 @@ export interface ProviderBindings {
   llm: string
   image: string
   tts: string
+  vision: string
   llm_model?: string
   image_model?: string
+  vision_model?: string
 }
 
 export function getProviders(): Promise<{ items: Provider[] }> {
@@ -420,7 +437,7 @@ export function getProviderBindings(): Promise<ProviderBindings> {
   return request<ProviderBindings>('/providers/bindings')
 }
 
-export function putProviderBindings(b: { llm?: string; image?: string; llm_model?: string; image_model?: string }): Promise<{ ok: boolean }> {
+export function putProviderBindings(b: { llm?: string; image?: string; vision?: string; llm_model?: string; image_model?: string; vision_model?: string }): Promise<{ ok: boolean }> {
   return request<{ ok: boolean }>('/providers/bindings', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
