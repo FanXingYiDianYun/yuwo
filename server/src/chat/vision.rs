@@ -192,6 +192,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
         }
     }
 

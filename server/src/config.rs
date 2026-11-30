@@ -66,6 +66,12 @@ pub struct Config {
     pub quiet_end: String,
     /// 表情包目录注入总开关（默认 true；关则 system 不注入目录，[[表情:N]] 标记仍剥离防泄漏）
     pub sticker_catalog_enabled: bool,
+    /// V 轮：收集/导入的新表情自动入打标队列（默认 false）
+    pub sticker_autolabel_enabled: bool,
+    /// V 轮：表情目录注入概率 0..=100（默认 100=恒注入零漂移；调低省目录 token 且更像真人偶尔不发）
+    pub sticker_catalog_probability: i64,
+    /// V 轮：打标 429 永不放弃（默认 false；true 时退避重试直到成功，不受 5 次上限约束）
+    pub sticker_label_retry_forever: bool,
 }
 
 impl Config {
@@ -108,6 +114,18 @@ impl Config {
                 .ok()
                 .map(|v| v == "true")
                 .unwrap_or(true),
+            sticker_autolabel_enabled: std::env::var("YUWO_STICKER_AUTOLABEL")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(false),
+            sticker_catalog_probability: std::env::var("YUWO_STICKER_CATALOG_PROB")
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(100),
+            sticker_label_retry_forever: std::env::var("YUWO_STICKER_LABEL_RETRY_FOREVER")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(false),
         }
     }
 
@@ -258,6 +276,31 @@ impl Config {
                 .map(|v| v == "true")
                 .unwrap_or(true),
         };
+        // V 轮：收集/导入自动入队（默认 false）
+        let sticker_autolabel_enabled = match repo.get("sticker_autolabel_enabled").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("YUWO_STICKER_AUTOLABEL")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(false),
+        };
+        // V 轮：目录注入概率（repo > env > 默认 100；非数字回退默认；clamp 0..=100）
+        let sticker_catalog_probability = repo
+            .get("sticker_catalog_probability")
+            .or_else(|| std::env::var("YUWO_STICKER_CATALOG_PROB").ok())
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(100)
+            .clamp(0, 100);
+        // V 轮：打标 429 永不放弃（默认 false）
+        let sticker_label_retry_forever = match repo.get("sticker_label_retry_forever").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("YUWO_STICKER_LABEL_RETRY_FOREVER")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(false),
+        };
         Config {
             app_id: pick("app_id", &env.app_id, ""),
             app_secret: pick("app_secret", &env.app_secret, ""),
@@ -289,6 +332,9 @@ impl Config {
             quiet_start,
             quiet_end,
             sticker_catalog_enabled,
+            sticker_autolabel_enabled,
+            sticker_catalog_probability,
+            sticker_label_retry_forever,
         }
     }
 
@@ -335,6 +381,9 @@ impl fmt::Debug for Config {
             .field("quiet_start", &self.quiet_start)
             .field("quiet_end", &self.quiet_end)
             .field("sticker_catalog_enabled", &self.sticker_catalog_enabled)
+            .field("sticker_autolabel_enabled", &self.sticker_autolabel_enabled)
+            .field("sticker_catalog_probability", &self.sticker_catalog_probability)
+            .field("sticker_label_retry_forever", &self.sticker_label_retry_forever)
             .finish()
     }
 }
@@ -343,7 +392,7 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {}, quiet_enabled: {}, quiet_start: {}, quiet_end: {}, sticker_catalog_enabled: {} }}",
+            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {}, quiet_enabled: {}, quiet_start: {}, quiet_end: {}, sticker_catalog_enabled: {}, sticker_autolabel_enabled: {}, sticker_catalog_probability: {}, sticker_label_retry_forever: {} }}",
             self.app_id,
             self.app_secret.len(),
             self.listen_addr,
@@ -373,7 +422,10 @@ impl fmt::Display for Config {
             self.quiet_enabled,
             self.quiet_start,
             self.quiet_end,
-            self.sticker_catalog_enabled
+            self.sticker_catalog_enabled,
+            self.sticker_autolabel_enabled,
+            self.sticker_catalog_probability,
+            self.sticker_label_retry_forever
         )
     }
 }
@@ -415,6 +467,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
         };
         let s = format!("{cfg:?}");
         assert!(!s.contains("super-secret-value"), "debug 不应含明文 secret: {s}");
@@ -458,6 +513,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
         };
         assert!(!mk("", "k").has_credentials());
         assert!(mk("s", "k").has_credentials());
@@ -502,6 +560,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
         };
         // repo 为空：全部回退 env
         let c = Config::effective(&repo, &env);
@@ -530,5 +591,73 @@ mod tests {
         let set = Config::parse_set(" a , b ,, c,");
         assert_eq!(set, HashSet::from(["a".into(), "b".into(), "c".into()]));
         assert!(Config::parse_set("").is_empty());
+    }
+
+    #[test]
+    fn effective_sticker_v_three_fields() {
+        // GATE-V6：三字段全链——repo 空回退默认、概率 clamp 0..=100、非数字回退 100、布尔仅认 true/false
+        let dir = std::env::temp_dir().join(format!("yuwo-eff-v3-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let env = Config {
+            app_id: "id".into(),
+            app_secret: "sec".into(),
+            listen_addr: String::new(),
+            data_dir: "./data".into(),
+            llm_base_url: String::new(),
+            llm_api_key: "key".into(),
+            llm_model: String::new(),
+            owner_openid: String::new(),
+            allow_groups: String::new(),
+            allow_private: String::new(),
+            master_enabled: false,
+            trial_mode: true,
+            memory_extract_enabled: true,
+            sticker_collect_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
+            group_admin_enabled: true,
+            forbidden_words: String::new(),
+            group_punish_mode: "remind".into(),
+            mute_duration_secs: 600,
+            mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
+        };
+        // repo 未写 → 默认（autolabel/retry_forever 默认 false；probability 默认 100）
+        let c = Config::effective(&repo, &env);
+        assert!(!c.sticker_autolabel_enabled);
+        assert_eq!(c.sticker_catalog_probability, 100);
+        assert!(!c.sticker_label_retry_forever);
+        // 布尔 repo 覆盖
+        repo.set("sticker_autolabel_enabled", "true").unwrap();
+        repo.set("sticker_label_retry_forever", "true").unwrap();
+        let c = Config::effective(&repo, &env);
+        assert!(c.sticker_autolabel_enabled);
+        assert!(c.sticker_label_retry_forever);
+        // 垃圾值 → 回退 false（不炸）
+        repo.set("sticker_autolabel_enabled", "yes").unwrap();
+        assert!(!Config::effective(&repo, &env).sticker_autolabel_enabled);
+        repo.set("sticker_autolabel_enabled", "false").unwrap();
+        // 概率：合法/越界 clamp/非数字回退
+        repo.set("sticker_catalog_probability", "42").unwrap();
+        assert_eq!(Config::effective(&repo, &env).sticker_catalog_probability, 42);
+        repo.set("sticker_catalog_probability", "150").unwrap();
+        assert_eq!(Config::effective(&repo, &env).sticker_catalog_probability, 100, "上越界 clamp 100");
+        repo.set("sticker_catalog_probability", "-5").unwrap();
+        assert_eq!(Config::effective(&repo, &env).sticker_catalog_probability, 0, "下越界 clamp 0");
+        repo.set("sticker_catalog_probability", "abc").unwrap();
+        assert_eq!(Config::effective(&repo, &env).sticker_catalog_probability, 100, "非数字回退 100");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -60,6 +60,9 @@ pub struct ConfigView {
     pub quiet_start: String,
     pub quiet_end: String,
     pub sticker_catalog_enabled: bool,
+    pub sticker_autolabel_enabled: bool,
+    pub sticker_catalog_probability: i64,
+    pub sticker_label_retry_forever: bool,
 }
 
 /// PUT /api/config 请求体（各字段均可选）。
@@ -121,6 +124,12 @@ pub struct ConfigPatch {
     pub quiet_end: Option<String>,
     #[serde(default)]
     pub sticker_catalog_enabled: Option<bool>,
+    #[serde(default)]
+    pub sticker_autolabel_enabled: Option<bool>,
+    #[serde(default)]
+    pub sticker_catalog_probability: Option<i64>,
+    #[serde(default)]
+    pub sticker_label_retry_forever: Option<bool>,
 }
 
 /// 静态目录锚定（F-G4）：
@@ -326,6 +335,9 @@ fn config_view(cfg: &crate::config::Config) -> ConfigView {
         quiet_start: cfg.quiet_start.clone(),
         quiet_end: cfg.quiet_end.clone(),
         sticker_catalog_enabled: cfg.sticker_catalog_enabled,
+        sticker_autolabel_enabled: cfg.sticker_autolabel_enabled,
+        sticker_catalog_probability: cfg.sticker_catalog_probability,
+        sticker_label_retry_forever: cfg.sticker_label_retry_forever,
     }
 }
 
@@ -454,9 +466,19 @@ async fn put_config(
     if let Some(v) = patch.sticker_catalog_enabled {
         next.sticker_catalog_enabled = v;
     }
+    // V 轮：三字段（布尔直写；概率 clamp 0..=100）
+    if let Some(v) = patch.sticker_autolabel_enabled {
+        next.sticker_autolabel_enabled = v;
+    }
+    if let Some(v) = patch.sticker_catalog_probability {
+        next.sticker_catalog_probability = v.clamp(0, 100);
+    }
+    if let Some(v) = patch.sticker_label_retry_forever {
+        next.sticker_label_retry_forever = v;
+    }
 
     // 写 repo（secret 写入本地 SQLite，与 .env 同级风险，可接受）
-    let repo_pairs: [(&str, String); 28] = [
+    let repo_pairs: [(&str, String); 31] = [
         ("app_id", next.app_id.clone()),
         ("app_secret", next.app_secret.clone()),
         ("llm_base_url", next.llm_base_url.clone()),
@@ -485,6 +507,9 @@ async fn put_config(
         ("quiet_start", next.quiet_start.clone()),
         ("quiet_end", next.quiet_end.clone()),
         ("sticker_catalog_enabled", next.sticker_catalog_enabled.to_string()),
+        ("sticker_autolabel_enabled", next.sticker_autolabel_enabled.to_string()),
+        ("sticker_catalog_probability", next.sticker_catalog_probability.to_string()),
+        ("sticker_label_retry_forever", next.sticker_label_retry_forever.to_string()),
     ];
     for (k, v) in &repo_pairs {
         if let Err(e) = state.store.set(k, v) {
@@ -516,7 +541,8 @@ async fn voice_test(
         return Json(serde_json::json!({ "ok": false, "error": "text 最长 200 字" }));
     }
     let cfg = state.cfg.read().await.clone();
-    match state.voice.synthesize(text, &cfg.voice_voice, &cfg.voice_rate).await {
+    // V 轮：面板测试即测实际路由（binding 空/builtin → Edge；第三方 → breezeblue）
+    match crate::chat::tts_route::synthesize_routed(&state, text, &cfg.voice_rate).await {
         Ok(bytes) => Json(serde_json::json!({ "ok": true, "bytes": bytes.len() })),
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
     }
@@ -684,6 +710,8 @@ async fn save_providers(
         let context_window = it["context_window"].as_i64().unwrap_or(0);
         let vision = it["vision"].as_bool().unwrap_or(false);
         let supports_image_gen = it["supports_image_gen"].as_bool().unwrap_or(false);
+        // V 轮：TTS 供应商标注（breezeblue 等第三方；内置行由 canonical 补种）
+        let supports_tts = it["supports_tts"].as_bool().unwrap_or(false);
         // 模型名列表：字符串数组（该供应商可用的模型，LLM 与生图模型都列在这里，绑定时报具体型号）
         let models: Vec<String> = it["models"]
             .as_array()
@@ -702,6 +730,7 @@ async fn save_providers(
                 "context_window": 0,
                 "vision": false,
                 "supports_image_gen": false,
+                "supports_tts": true,
                 "models": []
             });
             if !out.iter().any(|x| x["id"] == "builtin-edge-tts") {
@@ -726,6 +755,7 @@ async fn save_providers(
             "id": id, "name": name, "base_url": base_url, "api_key": api_key,
             "context_window": context_window, "vision": vision,
             "supports_image_gen": supports_image_gen,
+            "supports_tts": supports_tts,
             "models": models,
         }));
     }
@@ -739,6 +769,7 @@ async fn save_providers(
             "context_window": 0,
             "vision": false,
             "supports_image_gen": false,
+            "supports_tts": true,
             "models": []
         }));
     }
@@ -746,20 +777,23 @@ async fn save_providers(
     Ok(Json(serde_json::json!({ "ok": true, "items": out.len() })))
 }
 
-/// GET /api/providers/bindings：三类模型当前绑定的供应商 id。
+/// GET /api/providers/bindings：各功能当前绑定的供应商 id。
 async fn get_bindings(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    // V 轮：tts 空 kv 显示生效值 "builtin-edge-tts"（内置为默认路由）；tts_voice 返回原始值（空 = 用默认音色）
+    let tts = state.store.get("providers.binding.tts").unwrap_or_default();
     Json(serde_json::json!({
         "llm": state.store.get("providers.binding.llm").unwrap_or_default(),
         "image": state.store.get("providers.binding.image").unwrap_or_default(),
-        "tts": "builtin-edge-tts",
+        "tts": if tts.trim().is_empty() { "builtin-edge-tts".to_string() } else { tts },
         "vision": state.store.get("providers.binding.vision").unwrap_or_default(),
         "llm_model": state.store.get("providers.binding.llm_model").unwrap_or_default(),
         "image_model": state.store.get("providers.binding.image_model").unwrap_or_default(),
         "vision_model": state.store.get("providers.binding.vision_model").unwrap_or_default(),
+        "tts_voice": state.store.get("providers.binding.tts_voice").unwrap_or_default(),
     }))
 }
 
-/// PUT /api/providers/bindings：绑定 llm/image 供应商（tts 固定内置）。
+/// PUT /api/providers/bindings：绑定 llm/image/vision/tts 供应商。
 async fn put_bindings(
     State(state): State<std::sync::Arc<AppState>>,
     Json(body): Json<serde_json::Value>,
@@ -775,6 +809,22 @@ async fn put_bindings(
             }
             let _ = state.store.set(&format!("providers.binding.{key}"), id);
         }
+    }
+    // V 轮：tts 绑定（存在性校验同构：providers 中或 =="builtin-edge-tts"；空串 = 解绑回内置）。
+    // tts 变更不触发 cfg 重建（路由每次现读 binding kv，binding 是唯一真相）。
+    if let Some(id) = body["tts"].as_str() {
+        let id = id.trim();
+        let ok = id.is_empty()
+            || id == "builtin-edge-tts"
+            || list.iter().any(|p| p["id"].as_str() == Some(id) && p["supports_tts"].as_bool() == Some(true));
+        if !ok {
+            return Err((axum::http::StatusCode::BAD_REQUEST, format!("TTS 绑定的供应商不存在或未标注支持 TTS: {id}")));
+        }
+        let _ = state.store.set("providers.binding.tts", id);
+    }
+    // tts_voice：音色 id 自由文本（trim 落 kv；空 = 用默认音色 voc_22b2x26tw9sj，不做存在性校验）
+    if let Some(v) = body["tts_voice"].as_str() {
+        let _ = state.store.set("providers.binding.tts_voice", v.trim());
     }
     // 具体模型名：与绑定一并落 kv（面板"模型名"下拉的选中值）
     for key in ["llm_model", "image_model", "vision_model"] {
@@ -842,6 +892,13 @@ async fn test_provider(
             }));
         if !key.is_empty() {
             req = req.header("Authorization", format!("Bearer {key}"));
+        }
+        req.send().await.map(|r| r.status()).map_err(|e| e.to_string())
+    } else if p["supports_tts"].as_bool().unwrap_or(false) {
+        // V 轮：TTS 供应商探测（breezeblue 形态，T0 实测 GET /v1/voices 200）——鉴权头 xi-api-key（非 Bearer）
+        let mut req = http.get(format!("{base}/v1/voices"));
+        if !key.is_empty() {
+            req = req.header("xi-api-key", key.as_str());
         }
         req.send().await.map(|r| r.status()).map_err(|e| e.to_string())
     } else {
@@ -1232,6 +1289,8 @@ async fn stickers_import(
     let data_dir = state.cfg.read().await.data_dir.clone();
     let dir = std::path::Path::new(&data_dir).join("stickers");
     let now = crate::chat::memory::now_secs();
+    // V 轮：循环前读一次自动入队 flag
+    let autolabel = state.store.get("sticker_autolabel_enabled").as_deref() == Some("true");
     let mut imported = 0usize;
     let mut skipped = 0usize;
     for it in &body.items {
@@ -1255,8 +1314,12 @@ async fn stickers_import(
         if !path.exists() {
             let _ = std::fs::write(&path, &bytes);
         }
+        // 仅"新插入"项触发自动入队（重复导入 skipped 零动作；去重由队列保证）
         if state.store.sticker_insert(&hash, &ext, bytes.len() as i64, "import", "import", now) {
             imported += 1;
+            if autolabel {
+                state.store.label_enqueue(&hash, now);
+            }
         } else {
             skipped += 1;
         }
@@ -1641,6 +1704,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
         sticker_collect_enabled: true,
         };
         let modules = crate::modules::ModuleRegistry::new(
@@ -3223,5 +3289,231 @@ mod tests {
             .json(&serde_json::json!({ "prompt": "  " })).send().await.unwrap().json().await.unwrap();
         assert_eq!(p["modified"], false);
         assert_eq!(p["prompt"], p["default"], "重置后应回默认");
+    }
+
+    // ---------- V 轮：TTS 绑定/探测 + 自动入队 + config 三字段 + 永不放弃 ----------
+
+    #[tokio::test]
+    async fn bindings_tts_roundtrip_and_400() {
+        // GATE-V5：tts 绑定 exists+supports_tts → 回读；builtin/空 → 允许（空显示生效值 builtin）；
+        //   绑定不存在 id 或未标 supports_tts → 400；tts_voice 自由文本 trim 落 kv。
+        let state = test_state().await;
+        state.store.providers_set(&[
+            serde_json::json!({"id":"bz","name":"BZ","base_url":"http://bz","api_key":"K","context_window":0,"vision":false,"supports_image_gen":false,"supports_tts":true,"models":[]}),
+            serde_json::json!({"id":"notts","name":"NT","base_url":"http://notts","api_key":"K2","context_window":0,"vision":false,"supports_image_gen":false,"supports_tts":false,"models":[]}),
+        ]);
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // 默认空 kv → 生效值显示 builtin-edge-tts
+        let b: serde_json::Value = reqwest::get(format!("{base}/api/providers/bindings")).await.unwrap().json().await.unwrap();
+        assert_eq!(b["tts"], "builtin-edge-tts", "空 tts binding 应显示内置生效值");
+        assert_eq!(b["tts_voice"], "");
+        // 绑定 bz + 自定义音色（带空格应 trim）
+        let r: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "tts": "bz", "tts_voice": " voc_abc " }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let b: serde_json::Value = reqwest::get(format!("{base}/api/providers/bindings")).await.unwrap().json().await.unwrap();
+        assert_eq!(b["tts"], "bz");
+        assert_eq!(b["tts_voice"], "voc_abc", "音色应 trim 落 kv");
+        // 不存在 id → 400
+        let resp = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "tts": "ghost" })).send().await.unwrap();
+        assert_eq!(resp.status(), 400, "绑定不存在 tts id 应 400");
+        // 存在但未标 supports_tts → 400
+        let resp = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "tts": "notts" })).send().await.unwrap();
+        assert_eq!(resp.status(), 400, "未标注 supports_tts 应 400");
+        // 解绑（空串）→ 回读生效值 builtin；builtin id 显式绑定 → 允许
+        let _: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "tts": "" })).send().await.unwrap().json().await.unwrap();
+        let b: serde_json::Value = reqwest::get(format!("{base}/api/providers/bindings")).await.unwrap().json().await.unwrap();
+        assert_eq!(b["tts"], "builtin-edge-tts");
+        let r: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "tts": "builtin-edge-tts" })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "显式绑定 builtin id 应允许");
+    }
+
+    #[tokio::test]
+    async fn supports_tts_save_and_readback() {
+        // GATE-V5：providers 保存保留 supports_tts；GET 回读一致；省略 builtin 时补种 canonical supports_tts=true。
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        let r: serde_json::Value = client.post(format!("{base}/api/providers"))
+            .json(&serde_json::json!({ "items": [
+                {"id":"bz","name":"BZ","base_url":"http://bz","api_key":"K","context_window":0,"vision":false,"supports_image_gen":false,"supports_tts":true,"models":[]}
+            ]}))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let list: serde_json::Value = reqwest::get(format!("{base}/api/providers")).await.unwrap().json().await.unwrap();
+        let bz = list["items"].as_array().unwrap().iter().find(|p| p["id"] == "bz").unwrap().clone();
+        assert_eq!(bz["supports_tts"], true, "supports_tts 应保存回读");
+        assert!(bz.get("api_key").is_none(), "列表应脱敏 api_key");
+        // builtin 省略也应补种（supports_tts=true）
+        let builtin = list["items"].as_array().unwrap().iter().find(|p| p["id"] == "builtin-edge-tts").expect("应补种 builtin");
+        assert_eq!(builtin["supports_tts"], true);
+    }
+
+    #[tokio::test]
+    async fn test_provider_tts_ok_and_401() {
+        // GATE-V7：supports_tts 供应商探测走 GET /v1/voices + xi-api-key 头；ok 200 / 401 两形态。
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // mock voices：命中 xi-api-key=GOOD 且带 /v1/voices 路径 → 200；否则 401
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen2 = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/v1/voices",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let seen = Arc::clone(&seen2);
+                async move {
+                    let key = headers.get("xi-api-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                    seen.lock().unwrap().push(("/v1/voices".into(), key.clone()));
+                    if key == "GOOD" {
+                        return (axum::http::StatusCode::OK, r#"{"voices":[],"total":0}"#);
+                    }
+                    (axum::http::StatusCode::UNAUTHORIZED, r#"{"ok":false,"code":"AUTH_REQUIRED"}"#)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tts_base = format!("http://{addr}");
+        // 好 key → ok=true
+        state.store.providers_set(&[
+            serde_json::json!({"id":"bz","name":"BZ","base_url":tts_base,"api_key":"GOOD","context_window":0,"vision":false,"supports_image_gen":false,"supports_tts":true,"models":[]}),
+        ]);
+        let r: serde_json::Value = client.post(format!("{base}/api/providers/bz/test")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "voices 200 → ok: {r}");
+        assert!(r.get("latency_ms").is_some());
+        // 坏 key → 401 → ok=false error 含 HTTP 401
+        state.store.providers_set(&[
+            serde_json::json!({"id":"bz","name":"BZ","base_url":tts_base,"api_key":"BAD","context_window":0,"vision":false,"supports_image_gen":false,"supports_tts":true,"models":[]}),
+        ]);
+        let r: serde_json::Value = client.post(format!("{base}/api/providers/bz/test")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("401"), "应透传 HTTP 401: {r}");
+        // 探测确实命中 /v1/voices 且带头
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|(p, _)| p == "/v1/voices"), "应走 voices 探测");
+    }
+
+    #[tokio::test]
+    async fn import_autolabel_enqueues() {
+        // GATE-V3：autolabel=true → 仅"新插入"项入队（重复导入 skipped 零动作）；false → 不入队。
+        use base64::Engine as _;
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        state.store.set("sticker_autolabel_enabled", "true").unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"import-img-A");
+        let body = serde_json::json!({ "items": [ { "ext": "png", "data_b64": b64 } ] });
+        let r: serde_json::Value = client.post(format!("{base}/api/stickers/import")).json(&body).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["imported"], 1);
+        let (p, _r, _f, _d) = state.store.label_stats();
+        assert_eq!(p, 1, "自动入队 pending=1");
+        // 重复导入 → skipped=1 → 不新增队列（去重双保险）
+        let r: serde_json::Value = client.post(format!("{base}/api/stickers/import")).json(&body).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["skipped"], 1);
+        let (p, _, _, _) = state.store.label_stats();
+        assert_eq!(p, 1, "skipped 项不应再入队");
+    }
+
+    #[tokio::test]
+    async fn config_sticker_v_three_fields_roundtrip_and_clamp() {
+        // GATE-V6 API 面：PUT 三字段 → 回读；概率越界 clamp；hot apply 写 AppState.cfg。
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // 默认回读
+        let cfg: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(cfg["sticker_autolabel_enabled"], false);
+        assert_eq!(cfg["sticker_catalog_probability"], 100);
+        assert_eq!(cfg["sticker_label_retry_forever"], false);
+        // 写入合法值
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "sticker_autolabel_enabled": true, "sticker_catalog_probability": 42, "sticker_label_retry_forever": true }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["sticker_autolabel_enabled"], true);
+        assert_eq!(r["sticker_catalog_probability"], 42);
+        assert_eq!(r["sticker_label_retry_forever"], true);
+        // AppState 热更
+        let c = state.cfg.read().await.clone();
+        assert!(c.sticker_autolabel_enabled && c.sticker_label_retry_forever && c.sticker_catalog_probability == 42);
+        // 越界 clamp：150 → 100；-5 → 0
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "sticker_catalog_probability": 150 })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["sticker_catalog_probability"], 100, "上越界 clamp 100");
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "sticker_catalog_probability": -5 })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["sticker_catalog_probability"], 0, "下越界 clamp 0");
+        // repo 落库回读
+        assert_eq!(state.store.get("sticker_catalog_probability").as_deref(), Some("0"));
+    }
+
+    #[tokio::test]
+    async fn worker_retry_forever_never_fails() {
+        // GATE-V8：retry_forever=true + 恒 429 mock + 短退避 → 长期 pending（attempts 持续涨，不终态 failed）；
+        //   非 429（这里未绑定→引导错误）仍直接 failed（只豁免 429）。用 JoinHandle.abort 收掉无限 worker。
+        let state = test_state().await;
+        let h1 = "a".repeat(64);
+        seed_sticker(&state, &h1, "png", b"imgA").await;
+        let (vbase, seen) = spawn_vision_mock_seq(vec![Err(429)]).await;
+        bind_vision(&state, &vbase, "pvis");
+        state.store.label_enqueue(&h1, crate::chat::memory::now_secs());
+        // 开永不放弃
+        state.cfg.write().await.sticker_label_retry_forever = true;
+        let st = Arc::clone(&state);
+        let h = tokio::spawn(async move { crate::chat::labeler::run_label_worker_with(st, 5, 2).await });
+        // 轮询：给足时间冲过旧上限 5（每 2ms 级退避）
+        let mut attempts_high = false;
+        for _ in 0..80 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let rows = state.store.label_list_recent(10);
+            if let Some(row) = rows.iter().find(|x| x.hash == h1) {
+                assert_ne!(row.status, "failed", "forever=true 遇 429 不应终态 failed");
+                if row.attempts >= 6 {
+                    attempts_high = true;
+                    assert_eq!(row.status, "pending", "退避中应回 pending");
+                    break;
+                }
+            }
+        }
+        assert!(attempts_high, "应冲过旧上限 5 仍持续重试");
+        // 收掉无限 worker（! 返回类型 → 靠 abort 终止）
+        h.abort();
+        assert!(seen.lock().unwrap().len() >= 6, "至少 6 次 vision 调用");
+    }
+
+    #[tokio::test]
+    async fn worker_forever_only_exempts_429() {
+        // GATE-V8 对照：forever=true 但错误非 429（未绑定引导错误）→ 仍立即 failed、attempts=0（只豁免 429）。
+        let state = test_state().await;
+        let h1 = "a".repeat(64);
+        seed_sticker(&state, &h1, "png", b"imgA").await;
+        // 不绑定 vision（binding 空）→ describe 返回"未绑定"（非 429）
+        state.cfg.write().await.sticker_label_retry_forever = true;
+        state.store.label_enqueue(&h1, crate::chat::memory::now_secs());
+        let st = Arc::clone(&state);
+        let h = tokio::spawn(async move { crate::chat::labeler::run_label_worker_with(st, 5, 2).await });
+        let mut failed = false;
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let rows = state.store.label_list_recent(10);
+            if rows.iter().any(|x| x.hash == h1 && x.status == "failed") {
+                failed = true;
+                break;
+            }
+        }
+        h.abort();
+        assert!(failed, "非 429 错误应即便 forever=true 也立即 failed");
+        let rows = state.store.label_list_recent(10);
+        let row = rows.iter().find(|x| x.hash == h1).unwrap();
+        assert_eq!(row.attempts, 0, "非 429 不触发退避重试");
+        assert!(row.error.contains("未绑定"), "error 应为引导错误: {}", row.error);
     }
 }

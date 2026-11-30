@@ -381,10 +381,13 @@ impl ConfigRepo {
     }
 
     /// 启动复位：全部 running → pending（error 追加「服务重启复位」）。
+    /// V-a3：追加后统一截断 200 字符（SQLite substr 对 TEXT 按字符计，等价 error.chars().take(200)），
+    /// 防同一行经历多次重启后 "；服务重启复位" 反复累积无限增长。
     pub fn label_reset_running(&self, now: i64) -> usize {
         let Ok(conn) = self.conn.lock() else { return 0 };
         conn.execute(
-            "UPDATE label_queue SET status = 'pending', error = error || '；服务重启复位', updated_at = ?1
+            "UPDATE label_queue SET status = 'pending',
+                 error = substr(error || '；服务重启复位', 1, 200), updated_at = ?1
              WHERE status = 'running'",
             [now.to_string().as_str()],
         )
@@ -1718,6 +1721,36 @@ mod tests {
         let ccc = rows.iter().find(|x| x.hash == "ccc").unwrap();
         assert_eq!(ccc.status, "pending");
         assert!(ccc.error.contains("服务重启复位"), "error 应追加复位标记: {}", ccc.error);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn label_reset_running_appends_and_truncates_200() {
+        // V-a3：多次重启复位 → error 追加串恒截断 200 字符（SQLite substr 按字符计，中文不劈半）
+        let dir = std::env::temp_dir().join(format!("yuwo-resettrunc-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        repo.label_enqueue("h1", 100);
+        let t = repo.label_pop_next(101).unwrap();
+        assert_eq!(t.hash, "h1");
+        // 第一轮复位：error 空 → 追加串
+        assert_eq!(repo.label_reset_running(110), 1);
+        let rows = repo.label_list_recent(10);
+        let r = rows.iter().find(|x| x.hash == "h1").unwrap();
+        assert_eq!(r.status, "pending");
+        assert_eq!(r.error, "；服务重启复位");
+        // 预铺 195 字符长 error → 再置 running → 复位后仍 ≤200 且含复位标记
+        let conn = open(dir.to_str().unwrap()).unwrap();
+        conn.execute(
+            "UPDATE label_queue SET status='running', error=?1 WHERE hash='h1'",
+            [ "长".repeat(195) ],
+        ).unwrap();
+        assert_eq!(repo.label_reset_running(120), 1);
+        let rows = repo.label_list_recent(10);
+        let r = rows.iter().find(|x| x.hash == "h1").unwrap();
+        assert_eq!(r.error.chars().count(), 200, "追加后应截断 200 字符: {}", r.error.chars().count());
+        assert!(r.error.starts_with("长长长"), "前缀保留: {}", &r.error[..20.min(r.error.len())]);
+        drop(conn);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

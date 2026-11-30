@@ -105,7 +105,9 @@ pub async fn run_label_worker_with(state: std::sync::Arc<crate::state::AppState>
                 let attempts_next = task.attempts + 1;
                 // is_rate_limited 单点判定（错误串形态 "视觉识别失败: HTTP 429: ..."，与 VisionError Display 一致）
                 if crate::chat::vision::is_rate_limited(&err_msg) {
-                    if attempts_next < i64::from(LABEL_MAX_ATTEMPTS) {
+                    // V 轮：永不放弃开关（每次失败读一次；只豁免 429——非 429 仍直接 failed）
+                    let forever = state.cfg.read().await.sticker_label_retry_forever;
+                    if forever || attempts_next < i64::from(LABEL_MAX_ATTEMPTS) {
                         let delay = backoff_ms(backoff_base_ms, attempts_next as u32);
                         tracing::warn!(
                             "打标 429 退避：id={} hash={} 第 {} 次，等待 {delay}ms",

@@ -105,6 +105,7 @@ pub fn seed_builtin_provider(store: &crate::store::ConfigRepo) {
             "context_window": 0,
             "vision": false,
             "supports_image_gen": false,
+            "supports_tts": true,
             "models": []
         }),
     );
@@ -436,6 +437,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
         }
     }
 

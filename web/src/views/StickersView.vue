@@ -394,7 +394,7 @@ onUnmounted(() => {
           <span class="queue-hash" :title="row.hash">{{ row.hash.slice(0, 10) }}…</span>
           <span class="queue-status" :class="row.status">{{ row.status }}</span>
           <span class="queue-attempts">尝试 {{ row.attempts }}</span>
-          <span class="queue-err" :title="row.error">{{ row.error || '' }}</span>
+          <span class="queue-err" :title="row.status === 'done' ? '' : row.error">{{ row.status === 'done' ? '—' : (row.error || '') }}</span>
           <span class="queue-spacer"></span>
           <button
             v-if="row.status === 'pending' || row.status === 'failed'"
@@ -577,9 +577,6 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
   pointer-events: none;
-}
-.desc-edit {
-  display: none;
 }
 .sticker-cell:hover .mask { display: flex; }
 .modal-overlay {

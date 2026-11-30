@@ -121,6 +121,10 @@ async fn collect_one(
             chat.chars().take(20).collect::<String>(),
             bytes.len()
         );
+        // V 轮：自动入队（每次 collect 读一次 flag；去重由队列自身保证；新插入行 description 恒空）
+        if store.get("sticker_autolabel_enabled").as_deref() == Some("true") {
+            store.label_enqueue(&hash, crate::chat::memory::now_secs());
+        }
     } else {
         tracing::debug!("表情已存在（跳过）{}…", &hash[..12.min(hash.len())]);
     }

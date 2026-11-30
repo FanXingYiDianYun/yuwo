@@ -228,11 +228,18 @@ impl Hub {
         }
         let person_block = self.state.memory.inject_person_context(&sender_openid).await;
         // T 轮：表情包目录注入（仅已标注表情；开关关或无已标注 → 空串，system 与旧逐字一致）
-        let catalog: Vec<(String, String)> = if self.state.cfg.read().await.sticker_catalog_enabled {
-            self.state.store.sticker_catalog(30)
-        } else {
-            Vec::new()
+        // V 轮：叠加目录注入概率掷签（probability>=100 恒注入零漂移；调低则按 entropy 掷签，未注入时
+        // 目录为空 → 既有"无目录剥离标记"路径自然兜底，防泄漏语义零新增）
+        let (catalog_on, catalog_prob) = {
+            let c = self.state.cfg.read().await;
+            (c.sticker_catalog_enabled, c.sticker_catalog_probability)
         };
+        let catalog: Vec<(String, String)> =
+            if catalog_on && catalog_roll(catalog_prob, now_entropy()) {
+                self.state.store.sticker_catalog(30)
+            } else {
+                Vec::new()
+            };
         let sticker_block = if catalog.is_empty() {
             String::new()
         } else {
@@ -594,7 +601,8 @@ impl Hub {
         }
         let cfg = self.state.cfg.read().await.clone();
         let fail = crate::chat::replies::effective(&self.state.store, "tpl.voice.fail");
-        let bytes = match self.state.voice.synthesize(arg, &cfg.voice_voice, &cfg.voice_rate).await {
+        // V 轮：按绑定路由合成（binding 空/builtin → Edge 原路径零漂移；第三方 → breezeblue）
+        let bytes = match crate::chat::tts_route::synthesize_routed(&self.state, arg, &cfg.voice_rate).await {
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!("语音合成失败: {e}");
@@ -685,7 +693,8 @@ impl Hub {
         const RATES: [&str; 4] = ["+0%", "+10%", "-5%", "+15%"];
         for (i, line) in lines.iter().enumerate() {
             let rate = RATES[i % RATES.len()];
-            let bytes = match self.state.voice.synthesize(line, &cfg.voice_voice, rate).await {
+            // V 轮：按绑定路由（四档 rate 语义不变；breezeblue 下经 rate_to_speed 映射）
+            let bytes = match crate::chat::tts_route::synthesize_routed(&self.state, line, rate).await {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!("翻唱第 {i} 行合成失败，降级文本: {e}");
@@ -777,6 +786,11 @@ pub(crate) fn bubble_delay_ms(seed: u32) -> u64 {
     300 + (seed % 901) as u64
 }
 
+/// V 轮：表情目录注入概率掷签（纯函数；>=100 恒真=默认零漂移生命线，0 恒假）。
+pub(crate) fn catalog_roll(probability: i64, entropy: u32) -> bool {
+    probability >= 100 || (entropy % 100) < probability as u32
+}
+
 /// 延迟随机源（SystemTime 亚秒纳秒；纯函数拿不到时钟，由调用方注入）。
 fn now_entropy() -> u32 {
     std::time::SystemTime::now()
@@ -843,6 +857,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
         sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(
@@ -1005,6 +1022,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1118,6 +1138,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1236,6 +1259,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1353,6 +1379,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1611,6 +1640,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
             sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
@@ -1837,6 +1869,9 @@ mod tests {
             quiet_start: "23:00".into(),
             quiet_end: "06:00".into(),
             sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -3911,6 +3946,256 @@ mod tests {
         }
         assert_eq!(super::bubble_delay_ms(0), 300);
         assert_eq!(super::bubble_delay_ms(900), 1200);
+    }
+
+    // ---------- V 轮：目录注入概率 + TTS 多供应商路由 ----------
+
+    #[test]
+    fn catalog_roll_matrix() {
+        // GATE-V4：>=100 短路恒真（零漂移生命线：默认 100 与 U 轮行为逐位等价）；0 恒假；50 定点（entropy%100 < 50）
+        for e in [0u32, 1, 49, 50, 99, 100, 137, u32::MAX] {
+            assert!(super::catalog_roll(100, e), "probability=100 应恒真 entropy={e}");
+            assert!(!super::catalog_roll(0, e), "probability=0 应恒假 entropy={e}");
+        }
+        assert!(super::catalog_roll(50, 49), "49%100=49 < 50 → 命中");
+        assert!(!super::catalog_roll(50, 50), "50%100=50 !< 50 → 不命中");
+        assert!(super::catalog_roll(50, 137), "137%100=37 < 50 → 命中");
+        assert!(!super::catalog_roll(50, 150), "150%100=50 → 不命中");
+        // >100 恒真（面板/effective 双侧 clamp 0..=100，负数不可达——公式按任务书字面保留）
+        assert!(super::catalog_roll(120, 99));
+        assert!(!super::catalog_roll(1, 99), "probability=1 时仅 entropy%100==0 命中");
+        assert!(super::catalog_roll(1, 0));
+    }
+
+    /// V 轮 TTS e2e mock：捕获 POST /v1/text-to-speech/{vid} 的 vid/xi-api-key/query/body 四元组。
+    /// query 直接取原始 uri（含路径后 ? 串）——speed 位置以 T0 实测为准（query 非 body）。
+    async fn spawn_tts_capture() -> (String, Arc<std::sync::Mutex<Vec<(String, String, String, serde_json::Value)>>>) {
+        use axum::body::Bytes;
+        use axum::http::HeaderMap;
+        let cap = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String, serde_json::Value)>::new()));
+        let cap2 = Arc::clone(&cap);
+        let app = Router::new().route(
+            "/v1/text-to-speech/{voice_id}",
+            axum::routing::post(
+                move |vid: axum::extract::Path<String>,
+                      parts: axum::extract::OriginalUri,
+                      headers: HeaderMap,
+                      body: Bytes| {
+                    let cap = Arc::clone(&cap2);
+                    async move {
+                        let query = parts.0.query().unwrap_or("").to_string();
+                        let key = headers.get("xi-api-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                        cap.lock().unwrap().push((vid.0, key, query, json));
+                        ([(axum::http::header::CONTENT_TYPE, "audio/mpeg")], b"bz-mp3".to_vec())
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), cap)
+    }
+
+    /// 向 state 播种 breezeblue 形态供应商（supports_tts=true，指向给定 base）。
+    fn seed_bz_provider(state: &Arc<AppState>, id: &str, base: &str) {
+        state.store.providers_set(&[serde_json::json!({
+            "id": id, "name": "BZ", "base_url": base, "api_key": "BZKEY",
+            "context_window": 0, "vision": false, "supports_image_gen": false,
+            "supports_tts": true, "models": []
+        })]);
+    }
+
+    #[tokio::test]
+    async fn tts_route_e2e() {
+        // GATE-V1：binding tts=bz → /voice 走 breezeblue：mock 收 POST，
+        //   断言 vid=BZVOICE、xi-api-key 头、query 含 speed=1（T0 修正：+0% → 1.0 → "1" 在 query）、
+        //   body 仅 {text}（无 speed 键——422 教训）、语音条 file_type=3；
+        //   随后切回 builtin → 下一发 /voice 走 VoiceFakeSynth（binding 现读现裁决，不写 cfg）。
+        crate::logging::init();
+        let (tts_base, cap) = spawn_tts_capture().await;
+        let (send_base, files_seen, sent) = spawn_files_and_send_mocks().await;
+        let dir = std::env::temp_dir().join(format!("yuwo-ttsroute-e2e-{}", std::process::id()));
+        let fake = Arc::new(VoiceFakeSynth::new(false));
+        let (state, modules) =
+            test_state_full(dir.clone(), "http://127.0.0.1:1".into(), send_base, false, Some(Arc::clone(&fake) as _)).await;
+        seed_bz_provider(&state, "bz", &tts_base);
+        state.store.set("providers.binding.tts", "bz").unwrap();
+        state.store.set("providers.binding.tts_voice", "BZVOICE").unwrap();
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "/voice 你好呀鱼窝"));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        // 切回内置 → 第二发应走 Edge 假合成（不写 cfg，仅 binding kv）
+        state.store.set("providers.binding.tts", "").unwrap();
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m2", "/voice 第二发"));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        let calls = cap.lock().unwrap();
+        assert_eq!(calls.len(), 1, "仅第一发走第三方: {calls:?}");
+        assert_eq!(calls[0].0, "BZVOICE", "音色应取 binding.tts_voice");
+        assert_eq!(calls[0].1, "BZKEY", "应带 xi-api-key 头");
+        assert!(calls[0].2.contains("speed=1"), "query 应含 speed=1（T0：+0%→1.0）: {}", calls[0].2);
+        assert!(calls[0].2.contains("output_format=mp3"), "query 应含 output_format=mp3: {}", calls[0].2);
+        assert_eq!(calls[0].3, serde_json::json!({ "text": "你好呀鱼窝" }), "body 严格仅 text（speed 禁入 body）");
+        drop(calls);
+        // builtin 路径：fake 恰 1 次（第二发）
+        let fakes = fake.calls.lock().unwrap();
+        assert_eq!(fakes.len(), 1, "切回 builtin 后应走 VoiceFakeSynth");
+        assert_eq!(fakes[0].0, "第二发");
+        // 两发都应成语音条 file_type=3
+        let files = files_seen.lock().unwrap();
+        assert_eq!(files.len(), 2, "两发都应上传语音");
+        assert!(files.iter().all(|f| f["file_type"] == 3));
+        drop(files);
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 2);
+        assert!(sends.iter().all(|m| m["msg_type"] == 7));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn tts_route_sing_speeds() {
+        // GATE-V2：/sing 4 行歌词（RATES 四档 +0/+10/-5/+15）→ breezeblue mock query speed 依序 1/1.1/0.95/1.15
+        crate::logging::init();
+        let (tts_base, cap) = spawn_tts_capture().await;
+        // LLM mock：歌词作者 → 固定四行
+        let llm_app = Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                Json(serde_json::json!({ "choices": [{ "message": { "content": "一\n二\n三\n四" } }] }))
+            }),
+        );
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(llm_listener, llm_app).await.unwrap() });
+        let (send_base, files_seen, sent) = spawn_files_and_send_mocks().await;
+        let dir = std::env::temp_dir().join(format!("yuwo-ttssing-{}", std::process::id()));
+        let fake = Arc::new(VoiceFakeSynth::new(false));
+        let (state, modules) = test_state_full(
+            dir.clone(),
+            format!("http://{llm_addr}"),
+            send_base,
+            false,
+            Some(Arc::clone(&fake) as _),
+        )
+        .await;
+        seed_bz_provider(&state, "bz", &tts_base);
+        state.store.set("providers.binding.tts", "bz").unwrap();
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "/sing 一首歌"));
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+
+        let calls = cap.lock().unwrap();
+        assert_eq!(calls.len(), 4, "四行应四次合成: {calls:?}");
+        for (i, want) in ["1", "1.1", "0.95", "1.15"].iter().enumerate() {
+            assert_eq!(calls[i].2, format!("output_format=mp3&speed={want}"), "第 {} 行 query 语速映射", i + 1);
+        }
+        let texts: Vec<&str> = calls.iter().map(|c| c.3["text"].as_str().unwrap_or("")).collect();
+        assert_eq!(texts, vec!["一", "二", "三", "四"]);
+        drop(calls);
+        assert_eq!(fake.calls.lock().unwrap().len(), 0, "绑定第三方时不应走 Edge 路径");
+        assert_eq!(files_seen.lock().unwrap().len(), 4, "四行都应上传");
+        assert_eq!(sent.lock().unwrap().len(), 4);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn tts_route_unbound_provider_falls_back() {
+        // GATE-V1 边界：binding 指向不存在 id → 回落 VoiceFakeSynth（路由红线：内置永远可用）
+        crate::logging::init();
+        let (send_base, files_seen, _sent) = spawn_files_and_send_mocks().await;
+        let dir = std::env::temp_dir().join(format!("yuwo-ttsfallback-{}", std::process::id()));
+        let fake = Arc::new(VoiceFakeSynth::new(false));
+        let (state, modules) =
+            test_state_full(dir.clone(), "http://127.0.0.1:1".into(), send_base, false, Some(Arc::clone(&fake) as _)).await;
+        state.store.set("providers.binding.tts", "ghost-not-here").unwrap();
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "/voice 回落测试"));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(fake.calls.lock().unwrap().len(), 1, "幽灵 id 应回落内置");
+        assert_eq!(files_seen.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn collect_autolabel_enqueues() {
+        // GATE-V3：sticker_autolabel_enabled=true → owner 纯图收集后自动入队（pending=1）；
+        //   同图重发不重复入队（insert 冲突 → skipped 零动作）；flag=false 对照组不入队。
+        crate::logging::init();
+        let img_url = spawn_image_server().await;
+        // 开：收集 1 张 → 队列 pending 1；重复收集 → 仍 1（去重双保险：insert 冲突 + 队列 dedup）
+        let (state, modules) = test_state(Some("O"), false);
+        state.store.set("sticker_autolabel_enabled", "true").unwrap();
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        let _ = tx.send(image_event("m1", &img_url));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ = tx.send(image_event("m2", &img_url));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(state.store.sticker_count(), 1, "同图去重收集 1 张");
+        let (p, r, f, d) = state.store.label_stats();
+        assert_eq!((p, r, f, d), (1, 0, 0, 0), "自动入队且去重后 pending=1");
+        // 关（test_state 默认 false）：新数据目录收集 → 不入队
+        let (state2, modules2) = test_state(Some("O"), false);
+        assert_eq!(state2.store.get("sticker_autolabel_enabled").as_deref(), None, "默认未写入 kv");
+        let (tx2, rx2) = broadcast::channel(8);
+        let hub2 = Hub::new(Arc::clone(&state2), Arc::clone(&modules2));
+        let h2 = tokio::spawn(async move { hub2.run(rx2).await });
+        let _ = tx2.send(image_event("m1", &img_url));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(tx2);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h2).await;
+        assert_eq!(state2.store.sticker_count(), 1, "对照组仍应收集");
+        assert_eq!(state2.store.label_stats(), (0, 0, 0, 0), "flag 关闭不应入队");
+    }
+
+    #[tokio::test]
+    async fn hub_catalog_probability_zero() {
+        // GATE-V4 e2e：probability=0 + 已标注表情 + LLM 回 "好呀[[表情:1]]"
+        //   → system 不含"表情包目录"、标记剥离、无表情上传/发送（复用 spawn_marker_mocks，cfg 直改 probability）
+        let h1 = "a".repeat(64);
+        let stickers = [(h1.as_str(), "png", "一只猫", b"X1".to_vec())];
+        let (state, modules, files, sent, llm_seen, dir) =
+            spawn_marker_mocks("prob0", "好呀[[表情:1]]", false, &stickers).await;
+        state.cfg.write().await.sticker_catalog_probability = 0;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "来表情"));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        let main_call = llm_seen.lock().unwrap().iter().find(|b| {
+            b["messages"].as_array().unwrap().first().unwrap()["content"].as_str().unwrap().contains("鱼窝")
+        }).cloned().expect("应有主对话调用");
+        assert!(!main_call["messages"][0]["content"].as_str().unwrap().contains("表情包目录"), "probability=0 不应注入目录");
+        let media_msgs: Vec<_> = sent.lock().unwrap().iter().filter(|b| b["msg_type"].as_i64() == Some(7)).cloned().collect();
+        assert!(media_msgs.is_empty(), "无目录时标记应剥离、不发表情");
+        assert!(files.lock().unwrap().is_empty(), "不应上传表情文件");
+        let text_msgs: Vec<_> = sent.lock().unwrap().iter().filter(|b| b["msg_type"].as_i64() != Some(7)).cloned().collect();
+        assert_eq!(text_msgs[0]["content"], "好呀", "标记剥离后发正文");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
