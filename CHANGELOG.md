@@ -14,6 +14,11 @@
 - Sticker library management（表情管理 v2：多选批量删除、导出/导入（base64 内联 JSON，无 zip 新依赖）、hash 去重（重复导入自动跳过））
 - Sticker recognition & bot-picked stickers（表情识别：视觉供应商绑定与表情描述生成（面板单张/批量补全，至多 10 张/次，LLM 输出消毒防目录投毒）、带描述表情入 system 目录（至多 30 张）、机器人可经 [[表情:N]] 标记主动选一张表情发送（后端校验/剥离/连续发送）；Sticker description generation via bound vision provider (panel single/batch ≤10, sanitized LLM output), described stickers injected into system catalog (≤30), bot may pick one sticker per reply via [[表情:N]] markers (validated, stripped, sent)）
 - Human-like pacing（人质感：默认人格卡附加「聊天节奏」段（一次一至三条短消息）、多气泡回复间隔随机 300~1200ms（替代固定 200ms）；Persona default gains a pacing section (1–3 short bubbles per turn), inter-bubble delay randomized 300~1200ms replacing the fixed 200ms）
+- Background sticker labeling（表情打标后台化：SQLite v8 持久队列 label_queue、单 worker 串行消费（同一时刻至多 1 张）、429 二进制退避（2s 起步封顶 60s、连续 5 次放弃）、重启时 running 自动复位 pending（崩溃恢复）；队列面板（状态计数每 10s 轮询 + 最近 50 条明细 + 失败重排 + 待打标/失败行移除）、表情卡片「已标注」对号徽标、描述人工行内编辑（同过消毒，留空清除）、打标系统提示词面板可自定义（专用 kv sticker_label_prompt，worker 每次现读即时生效，留空恢复默认）；Background sticker labeling: SQLite v8 persistent label_queue, single serial worker with binary backoff on 429 (2s base, 60s cap, give up after 5), running tasks reset to pending on restart; queue panel (status counts polled every 10s + recent 50 rows + retry-failed + row removal), labeled badge on sticker cells, inline human description editing (sanitized, empty clears), customizable labeling system prompt (dedicated kv sticker_label_prompt, read live by worker, empty restores default）
+
+### Removed
+
+- Synchronous describe_missing endpoint（移除同步批量描述端点 POST /api/stickers/describe_missing（T-c1 遗留清理）：批量打标改走持久队列后台消费，面板请求不再阻塞；Removed the synchronous describe_missing endpoint: batch labeling now goes through the persistent background queue instead of a blocking panel request）
 
 ## [0.2.0-beta.1] - 2026-11-21
 

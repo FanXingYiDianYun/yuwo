@@ -1,17 +1,24 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { Image as ImageIcon } from 'lucide-vue-next'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { Check, Image as ImageIcon, Pencil } from 'lucide-vue-next'
 import {
+  deleteLabelItem,
   deleteSticker,
   deleteStickersBatch,
-  describeMissingStickers,
-  describeSticker,
+  enqueueLabelQueue,
+  enqueueLabelQueueMissing,
   getConfig,
+  getLabelPrompt,
+  getLabelQueue,
   getStickers,
   importStickers,
   putConfig,
+  putLabelPrompt,
+  putStickerDescription,
+  retryFailedLabels,
   stickerRawUrl,
   stickersExportUrl,
+  type LabelTaskRow,
   type StickerMeta,
 } from '../api'
 import { toast } from '../components/toast'
@@ -30,9 +37,22 @@ const collectLoaded = ref(false)
 const selected = ref<Set<string>>(new Set())
 const batchBusy = ref(false)
 const importBusy = ref(false)
-// 表情识别（T 轮）：单张描述 / 补全未标注
-const describingHash = ref('')
-const missingBusy = ref(false)
+const enqueueBusy = ref(false)
+// 打标队列（U 轮）：状态聚合 + 最近行
+const queue = ref<{ pending: number; running: number; failed: number; done: number; items: LabelTaskRow[] } | null>(null)
+const retryBusy = ref(false)
+// 行内编辑描述
+const editingHash = ref('')
+const editText = ref('')
+const savingEdit = ref(false)
+// 打标提示词
+const promptText = ref('')
+const promptDefault = ref('')
+const promptModified = ref(false)
+const promptBusy = ref(false)
+const promptLoaded = ref(false)
+
+let pollTimer: ReturnType<typeof setInterval> | null = null
 
 const hasMore = computed(() => items.value.length < total.value)
 const allSelected = computed(
@@ -143,37 +163,141 @@ async function remove(m: StickerMeta) {
   } catch { /* toast 已提示 */ }
 }
 
-async function describe(m: StickerMeta) {
-  describingHash.value = m.content_hash
+// ---------- 打标队列 ----------
+
+async function loadQueue() {
   try {
-    const r = await describeSticker(m.content_hash)
-    if (r.ok && r.description) {
-      m.description = r.description
-      toast('已生成描述')
-    }
-  } catch { /* toast 已提示（未绑定视觉模型等） */ } finally {
-    describingHash.value = ''
+    queue.value = await getLabelQueue()
+  } catch { /* 轮询静默失败 */ }
+}
+
+async function enqueueSingle(hash: string) {
+  try {
+    const r = await enqueueLabelQueue([hash])
+    if (r.queued > 0) toast('已入队')
+    else toast('已在队列或已处理')
+    await loadQueue()
+  } catch { /* toast 已提示 */ }
+}
+
+async function enqueueSelected() {
+  if (selected.value.size === 0) return
+  enqueueBusy.value = true
+  try {
+    const r = await enqueueLabelQueue([...selected.value])
+    toast(`已入队 ${r.queued} 张，跳过 ${r.skipped} 张`)
+    clearSelection()
+    await loadQueue()
+  } catch { /* toast 已提示 */ } finally {
+    enqueueBusy.value = false
   }
 }
 
-async function describeMissing() {
-  missingBusy.value = true
+async function enqueueMissing() {
+  enqueueBusy.value = true
   try {
-    const r = await describeMissingStickers()
-    if (r.pending === 0) {
-      toast('没有未标注的表情')
-    } else {
-      toast(`已描述 ${r.described} 张，失败 ${r.failed} 张（本次处理 ${r.pending} 张）`, r.failed === 0)
-      await load(true)
-    }
+    const r = await enqueueLabelQueueMissing()
+    if (r.queued === 0) toast('没有未标注的表情')
+    else toast(`已入队 ${r.queued} 张，跳过 ${r.skipped} 张`)
+    await loadQueue()
   } catch { /* toast 已提示 */ } finally {
-    missingBusy.value = false
+    enqueueBusy.value = false
   }
 }
+
+async function retryFailed() {
+  retryBusy.value = true
+  try {
+    const r = await retryFailedLabels()
+    toast(r.requeued > 0 ? `已重排 ${r.requeued} 张失败任务` : '没有失败任务')
+    await loadQueue()
+  } catch { /* toast 已提示 */ } finally {
+    retryBusy.value = false
+  }
+}
+
+async function removeQueueItem(row: LabelTaskRow) {
+  try {
+    await deleteLabelItem(row.id)
+    await loadQueue()
+  } catch { /* toast 已提示 */ }
+}
+
+// ---------- 行内编辑描述 ----------
+
+function startEdit(m: StickerMeta) {
+  editingHash.value = m.content_hash
+  editText.value = m.description || ''
+}
+
+function cancelEdit() {
+  editingHash.value = ''
+  editText.value = ''
+}
+
+async function saveEdit(m: StickerMeta) {
+  savingEdit.value = true
+  try {
+    const r = await putStickerDescription(m.content_hash, editText.value)
+    m.description = r.description
+    toast(r.description ? '已保存描述' : '已清除描述')
+    editingHash.value = ''
+    editText.value = ''
+  } catch { /* toast 已提示 */ } finally {
+    savingEdit.value = false
+  }
+}
+
+// ---------- 打标提示词 ----------
+
+async function loadPrompt() {
+  try {
+    const p = await getLabelPrompt()
+    promptText.value = p.prompt
+    promptDefault.value = p.default
+    promptModified.value = p.modified
+  } catch { /* toast 已提示 */ } finally {
+    promptLoaded.value = true
+  }
+}
+
+async function savePrompt() {
+  promptBusy.value = true
+  try {
+    const p = await putLabelPrompt(promptText.value)
+    promptText.value = p.prompt
+    promptModified.value = p.modified
+    toast(p.modified ? '已保存提示词' : '已重置为默认提示词')
+  } catch { /* toast 已提示 */ } finally {
+    promptBusy.value = false
+  }
+}
+
+async function resetPrompt() {
+  promptBusy.value = true
+  try {
+    const p = await putLabelPrompt('')
+    promptText.value = p.prompt
+    promptModified.value = false
+    toast('已重置为默认提示词')
+  } catch { /* toast 已提示 */ } finally {
+    promptBusy.value = false
+  }
+}
+
+const queueActive = computed(() => !!queue.value && (queue.value.pending > 0 || queue.value.running > 0))
 
 onMounted(() => {
   load(true)
   loadCollectFlag()
+  loadQueue()
+  loadPrompt()
+  pollTimer = setInterval(loadQueue, 10_000)
+})
+
+onUnmounted(() => {
+  if (pollTimer) clearInterval(pollTimer)
+  pollTimer = null
 })
 </script>
 
@@ -194,15 +318,35 @@ onMounted(() => {
         </span>
       </div>
 
+      <!-- 打标队列状态行（U 轮：10s 轮询） -->
+      <div v-if="queue" class="queue-bar" :class="{ active: queueActive }">
+        <span class="queue-stat">队列：待打标 {{ queue.pending }}</span>
+        <span class="queue-stat">处理中 {{ queue.running }}</span>
+        <span class="queue-stat">已完成 {{ queue.done }}</span>
+        <span class="queue-stat" :class="{ danger: queue.failed > 0 }">失败 {{ queue.failed }}</span>
+        <span class="queue-spacer"></span>
+        <button
+          v-if="queue.failed > 0"
+          class="btn btn-secondary small"
+          :disabled="retryBusy"
+          @click="retryFailed"
+        >
+          {{ retryBusy ? '重排中…' : '重试失败' }}
+        </button>
+      </div>
+
       <div class="toolbar">
         <label class="check-label">
           <input type="checkbox" :checked="allSelected" :disabled="!items.length" @change="allSelected ? clearSelection() : selectAllAll()" />
           <span>全选</span>
         </label>
         <span v-if="selected.size" class="sel-count">已选 {{ selected.size }}</span>
+        <button class="btn btn-secondary small" :disabled="!selected.size || enqueueBusy" @click="enqueueSelected">
+          {{ enqueueBusy ? '入队中…' : '入队所选打标' }}
+        </button>
         <button class="btn btn-danger-outline small" :disabled="!selected.size || batchBusy" @click="deleteSelected">删除所选</button>
-        <button class="btn btn-secondary small" :disabled="missingBusy" @click="describeMissing">
-          {{ missingBusy ? '生成中…' : '补全未标注' }}
+        <button class="btn btn-secondary small" :disabled="enqueueBusy" @click="enqueueMissing">
+          补全未标注
         </button>
         <span class="toolbar-spacer"></span>
         <button class="btn btn-secondary small" @click="doExport">导出</button>
@@ -219,13 +363,29 @@ onMounted(() => {
             @click.stop
             @change="toggleSelect(m.content_hash)"
           />
+          <span v-if="m.description" class="cell-badge" title="已标注"><Check :size="12" /></span>
           <img :src="stickerRawUrl(m.content_hash)" alt="" />
-          <div class="sticker-desc" :title="m.description || ''">{{ m.description || '未标注' }}</div>
+          <template v-if="editingHash === m.content_hash">
+            <input
+              v-model="editText"
+              class="desc-edit"
+              maxlength="60"
+              placeholder="输入描述（留空 = 清除）"
+              @keyup.enter="saveEdit(m)"
+              @keyup.esc="cancelEdit"
+            />
+          </template>
+          <div v-else class="sticker-desc" :title="m.description || ''">{{ m.description || '未标注' }}</div>
           <div class="mask">
-            <button class="btn btn-secondary small" :disabled="describingHash !== ''" @click="describe(m)">
-              {{ describingHash === m.content_hash ? '生成中…' : '描述' }}
-            </button>
-            <button class="btn btn-danger-outline small" @click="remove(m)">删除</button>
+            <template v-if="editingHash === m.content_hash">
+              <button class="btn btn-secondary small" :disabled="savingEdit" @click="saveEdit(m)">保存</button>
+              <button class="btn btn-secondary small" :disabled="savingEdit" @click="cancelEdit">取消</button>
+            </template>
+            <template v-else>
+              <button class="btn btn-secondary small" @click="enqueueSingle(m.content_hash)">打标</button>
+              <button class="btn btn-secondary small" @click="startEdit(m)"><Pencil :size="12" /></button>
+              <button class="btn btn-danger-outline small" @click="remove(m)">删除</button>
+            </template>
           </div>
         </div>
       </div>
@@ -240,11 +400,59 @@ onMounted(() => {
       </div>
     </div>
 
+    <!-- 打标队列明细（最近 50 行） -->
+    <div v-if="queue && queue.items.length" class="card" style="margin-bottom: 12px">
+      <div class="card-title">打标队列（最近 {{ queue.items.length }} 条）</div>
+      <div class="queue-list">
+        <div v-for="row in queue.items" :key="row.id" class="queue-row">
+          <span class="queue-hash" :title="row.hash">{{ row.hash.slice(0, 10) }}…</span>
+          <span class="queue-status" :class="row.status">{{ row.status }}</span>
+          <span class="queue-attempts">尝试 {{ row.attempts }}</span>
+          <span class="queue-err" :title="row.error">{{ row.error || '' }}</span>
+          <span class="queue-spacer"></span>
+          <button
+            v-if="row.status === 'pending' || row.status === 'failed'"
+            class="btn btn-danger-outline small"
+            @click="removeQueueItem(row)"
+          >
+            移除
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 打标提示词（U 轮：专用 kv，改动即生效） -->
+    <div v-if="promptLoaded" class="card" style="margin-bottom: 12px">
+      <div class="card-title-row">
+        <span class="card-title" style="margin: 0">打标提示词</span>
+        <span class="prompt-flag" :class="{ modified: promptModified }">
+          {{ promptModified ? '已自定义' : '默认' }}
+        </span>
+      </div>
+      <textarea
+        v-model="promptText"
+        class="prompt-input"
+        rows="3"
+        maxlength="2000"
+        placeholder="输入打标系统提示词（留空保存 = 恢复默认）"
+      ></textarea>
+      <div class="prompt-actions">
+        <button class="btn btn-secondary small" :disabled="promptBusy" @click="savePrompt">
+          {{ promptBusy ? '保存中…' : '保存' }}
+        </button>
+        <button class="btn btn-secondary small" :disabled="promptBusy || !promptModified" @click="resetPrompt">
+          恢复默认
+        </button>
+        <span class="prompt-hint">默认：{{ promptDefault }}</span>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-title">说明</div>
       <div class="hint">
         表情库收集会话中的图片（≤5MB，png/jpg/gif/webp），仅存本地数据目录。发送 /meme 随机发一张，/meme list 查看数量。删除操作立即生效且不可恢复（可重新收集）。
-        「描述」按钮调用视觉模型为单张表情生成用途描述（需先在模型页绑定视觉供应商）；「补全未标注」批量处理未描述的表情（每次至多 10 张）。
+        「打标」将表情加入后台打标队列（需先在模型页绑定视觉供应商），worker 串行生成描述，遇限流自动退避重试；队列状态每 10 秒刷新。
+        「补全未标注」把所有未描述表情批量入队（每次至多 500 张）。点击铅笔图标可人工编辑描述（同过消毒，留空 = 清除）。
         带描述的表情会进入机器人回复时的表情目录，机器人可主动选择表情发送（配置页可关闭目录注入）。
       </div>
     </div>
@@ -275,6 +483,21 @@ onMounted(() => {
   flex-wrap: wrap;
 }
 .toolbar-spacer { flex: 1; }
+.queue-spacer { flex: 1; }
+.queue-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-2, rgba(127, 127, 127, 0.08));
+  font-size: var(--font-12);
+  color: var(--text-2);
+  flex-wrap: wrap;
+}
+.queue-bar.active { border-left: 3px solid var(--accent, #6ea8fe); }
+.queue-stat.danger { color: var(--danger, #e5534b); }
 .check-label {
   display: flex;
   align-items: center;
@@ -300,6 +523,20 @@ onMounted(() => {
   width: 16px;
   height: 16px;
   cursor: pointer;
+}
+.cell-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--success, #2ea043);
+  color: #fff;
 }
 .sticker-cell img {
   width: 100%;
@@ -331,7 +568,54 @@ onMounted(() => {
   white-space: nowrap;
   pointer-events: none;
 }
+.desc-edit {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 2px 6px;
+  font-size: var(--font-11, 11px);
+  border: none;
+  background: rgba(0, 0, 0, 0.75);
+  color: #fff;
+}
 .sticker-cell:hover .mask { display: flex; }
 .small { padding: 4px 8px; font-size: var(--font-12); height: auto; }
 .hint { font-size: var(--font-13); color: var(--text-2); }
+.queue-list { display: flex; flex-direction: column; gap: 4px; }
+.queue-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--font-12);
+  color: var(--text-2);
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border);
+}
+.queue-row:last-child { border-bottom: none; }
+.queue-hash { font-family: var(--font-mono, monospace); }
+.queue-status { padding: 1px 6px; border-radius: 4px; background: var(--bg-2, rgba(127, 127, 127, 0.12)); }
+.queue-status.pending { color: var(--text-2); }
+.queue-status.running { color: var(--accent, #6ea8fe); }
+.queue-status.done { color: var(--success, #2ea043); }
+.queue-status.failed { color: var(--danger, #e5534b); }
+.queue-err { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
+.prompt-flag { font-size: var(--font-12); color: var(--text-2); }
+.prompt-flag.modified { color: var(--accent, #6ea8fe); }
+.prompt-input {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 8px;
+  font-size: var(--font-13);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-1, transparent);
+  color: var(--text-1);
+  margin-bottom: 8px;
+}
+.prompt-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.prompt-hint { font-size: var(--font-12); color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 360px; }
 </style>

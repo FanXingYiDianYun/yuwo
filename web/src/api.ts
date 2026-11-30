@@ -257,9 +257,70 @@ export function describeSticker(hash: string): Promise<{ ok: boolean; descriptio
   })
 }
 
-export function describeMissingStickers(): Promise<{ ok: boolean; described: number; failed: number; pending: number }> {
-  return request<{ ok: boolean; described: number; failed: number; pending: number }>('/stickers/describe_missing', {
+// ---------- 打标队列（U 轮） ----------
+
+export interface LabelTaskRow {
+  id: number
+  hash: string
+  status: 'pending' | 'running' | 'done' | 'failed'
+  attempts: number
+  error: string
+  created_at: number
+  updated_at: number
+}
+
+export function enqueueLabelQueue(hashes: string[]): Promise<{ ok: boolean; queued: number; skipped: number }> {
+  return request<{ ok: boolean; queued: number; skipped: number }>('/stickers/label_queue', {
     method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hashes }),
+  })
+}
+
+export function enqueueLabelQueueMissing(): Promise<{ ok: boolean; queued: number; skipped: number }> {
+  return request<{ ok: boolean; queued: number; skipped: number }>('/stickers/label_queue', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ missing: true }),
+  })
+}
+
+export function getLabelQueue(): Promise<{
+  ok: boolean
+  pending: number
+  running: number
+  failed: number
+  done: number
+  items: LabelTaskRow[]
+}> {
+  return request('/stickers/label_queue')
+}
+
+export function retryFailedLabels(): Promise<{ ok: boolean; requeued: number }> {
+  return request<{ ok: boolean; requeued: number }>('/stickers/label_queue/retry_failed', { method: 'POST' })
+}
+
+export function deleteLabelItem(id: number): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(`/stickers/label_queue/${id}`, { method: 'DELETE' })
+}
+
+export function putStickerDescription(hash: string, description: string): Promise<{ ok: boolean; description: string }> {
+  return request<{ ok: boolean; description: string }>(`/stickers/${encodeURIComponent(hash)}/description`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ description }),
+  })
+}
+
+export function getLabelPrompt(): Promise<{ prompt: string; default: string; modified: boolean }> {
+  return request<{ prompt: string; default: string; modified: boolean }>('/stickers/label_prompt')
+}
+
+export function putLabelPrompt(prompt: string): Promise<{ prompt: string; default: string; modified: boolean }> {
+  return request<{ prompt: string; default: string; modified: boolean }>('/stickers/label_prompt', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt }),
   })
 }
 
