@@ -235,14 +235,16 @@ function cancelEdit() {
   editText.value = ''
 }
 
-async function saveEdit(m: StickerMeta) {
+async function saveEdit() {
+  if (!editingHash.value) return
   savingEdit.value = true
   try {
-    const r = await putStickerDescription(m.content_hash, editText.value)
-    m.description = r.description
+    const hash = editingHash.value
+    const r = await putStickerDescription(hash, editText.value)
+    const m = items.value.find((x) => x.content_hash === hash)
+    if (m) m.description = r.description
     toast(r.description ? '已保存描述' : '已清除描述')
-    editingHash.value = ''
-    editText.value = ''
+    cancelEdit()
   } catch { /* toast 已提示 */ } finally {
     savingEdit.value = false
   }
@@ -365,27 +367,11 @@ onUnmounted(() => {
           />
           <span v-if="m.description" class="cell-badge" title="已标注"><Check :size="12" /></span>
           <img :src="stickerRawUrl(m.content_hash)" alt="" />
-          <template v-if="editingHash === m.content_hash">
-            <input
-              v-model="editText"
-              class="desc-edit"
-              maxlength="60"
-              placeholder="输入描述（留空 = 清除）"
-              @keyup.enter="saveEdit(m)"
-              @keyup.esc="cancelEdit"
-            />
-          </template>
-          <div v-else class="sticker-desc" :title="m.description || ''">{{ m.description || '未标注' }}</div>
+          <div class="sticker-desc" :title="m.description || ''">{{ m.description || '未标注' }}</div>
           <div class="mask">
-            <template v-if="editingHash === m.content_hash">
-              <button class="btn btn-secondary small" :disabled="savingEdit" @click="saveEdit(m)">保存</button>
-              <button class="btn btn-secondary small" :disabled="savingEdit" @click="cancelEdit">取消</button>
-            </template>
-            <template v-else>
-              <button class="btn btn-secondary small" @click="enqueueSingle(m.content_hash)">打标</button>
-              <button class="btn btn-secondary small" @click="startEdit(m)"><Pencil :size="12" /></button>
-              <button class="btn btn-danger-outline small" @click="remove(m)">删除</button>
-            </template>
+            <button class="btn btn-secondary small" @click="enqueueSingle(m.content_hash)">打标</button>
+            <button class="btn btn-secondary small" @click="startEdit(m)"><Pencil :size="12" /></button>
+            <button class="btn btn-danger-outline small" @click="remove(m)">删除</button>
           </div>
         </div>
       </div>
@@ -447,12 +433,36 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- 描述编辑弹窗（U 轮：独立模态 + 文本域） -->
+    <div v-if="editingHash" class="modal-overlay" @click.self="cancelEdit">
+      <div class="modal">
+        <div class="modal-title">编辑描述</div>
+        <img v-if="editingHash" class="modal-img" :src="stickerRawUrl(editingHash)" alt="" />
+        <textarea
+          v-model="editText"
+          class="modal-textarea"
+          rows="3"
+          maxlength="60"
+          placeholder="输入描述（同过消毒；留空保存 = 清除）"
+          @keyup.esc="cancelEdit"
+        ></textarea>
+        <div class="modal-actions">
+          <span class="modal-hint">{{ editText.length }}/60 · 留空 = 清除标注</span>
+          <span class="queue-spacer"></span>
+          <button class="btn btn-secondary small" :disabled="savingEdit" @click="cancelEdit">取消</button>
+          <button class="btn btn-secondary small" :disabled="savingEdit" @click="saveEdit()">
+            {{ savingEdit ? '保存中…' : '保存' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-title">说明</div>
       <div class="hint">
         表情库收集会话中的图片（≤5MB，png/jpg/gif/webp），仅存本地数据目录。发送 /meme 随机发一张，/meme list 查看数量。删除操作立即生效且不可恢复（可重新收集）。
         「打标」将表情加入后台打标队列（需先在模型页绑定视觉供应商），worker 串行生成描述，遇限流自动退避重试；队列状态每 10 秒刷新。
-        「补全未标注」把所有未描述表情批量入队（每次至多 500 张）。点击铅笔图标可人工编辑描述（同过消毒，留空 = 清除）。
+        「补全未标注」把所有未描述表情批量入队（每次至多 500 张）。点击铅笔图标弹出独立编辑窗口人工修改描述（同过消毒，留空保存 = 清除）。
         带描述的表情会进入机器人回复时的表情目录，机器人可主动选择表情发送（配置页可关闭目录注入）。
       </div>
     </div>
@@ -569,19 +579,51 @@ onUnmounted(() => {
   pointer-events: none;
 }
 .desc-edit {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  width: 100%;
-  box-sizing: border-box;
-  padding: 2px 6px;
-  font-size: var(--font-11, 11px);
-  border: none;
-  background: rgba(0, 0, 0, 0.75);
-  color: #fff;
+  display: none;
 }
 .sticker-cell:hover .mask { display: flex; }
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.modal {
+  background: var(--bg-1, #fff);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 10px);
+  padding: 16px;
+  width: min(420px, calc(100vw - 32px));
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.modal-title { font-size: 14px; font-weight: 600; }
+.modal-img {
+  width: 96px;
+  height: 96px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  align-self: center;
+}
+.modal-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 8px;
+  font-size: var(--font-13);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-1, transparent);
+  color: var(--text-1);
+}
+.modal-actions { display: flex; align-items: center; gap: 8px; }
+.modal-hint { font-size: var(--font-12); color: var(--text-2); }
 .small { padding: 4px 8px; font-size: var(--font-12); height: auto; }
 .hint { font-size: var(--font-13); color: var(--text-2); }
 .queue-list { display: flex; flex-direction: column; gap: 4px; }
