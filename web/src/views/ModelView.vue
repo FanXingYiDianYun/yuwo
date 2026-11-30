@@ -15,10 +15,20 @@ import { toast } from '../components/toast'
 import FormField from '../components/FormField.vue'
 
 const providers = ref<Provider[]>([])
-const bindings = ref<{ llm: string; image: string; tts: string; vision: string; llm_model: string; image_model: string; vision_model: string }>({
+const bindings = ref<{
+  llm: string
+  image: string
+  tts: string
+  tts_voice: string
+  vision: string
+  llm_model: string
+  image_model: string
+  vision_model: string
+}>({
   llm: '',
   image: '',
   tts: '',
+  tts_voice: '',
   vision: '',
   llm_model: '',
   image_model: '',
@@ -42,6 +52,7 @@ async function load() {
       llm: b.llm,
       image: b.image,
       tts: b.tts,
+      tts_voice: b.tts_voice ?? '',
       vision: b.vision ?? '',
       llm_model: b.llm_model ?? '',
       image_model: b.image_model ?? '',
@@ -63,7 +74,7 @@ async function addProvider() {
   const id = `provider-${providers.value.length + 1}-${Date.now() % 10000}`
   providers.value = [
     ...providers.value,
-    { id, name: '新供应商', base_url: '', api_key: '', context_window: 0, vision: false, supports_image_gen: false },
+    { id, name: '新供应商', base_url: '', api_key: '', context_window: 0, vision: false, supports_image_gen: false, supports_tts: false },
   ]
   touch()
 }
@@ -92,6 +103,8 @@ async function saveBindings() {
       llm: bindings.value.llm,
       image: bindings.value.image,
       vision: bindings.value.vision,
+      tts: bindings.value.tts,
+      tts_voice: bindings.value.tts_voice,
       llm_model: bindings.value.llm_model,
       image_model: bindings.value.image_model,
       vision_model: bindings.value.vision_model,
@@ -118,7 +131,7 @@ function badgeOf(id: string): string[] {
   if (bindings.value.llm === id) badges.push('对话')
   if (bindings.value.image === id) badges.push('生图')
   if (bindings.value.vision === id) badges.push('识图')
-  if (id === 'builtin-edge-tts') badges.push('语音')
+  if (bindings.value.tts === id) badges.push('语音')
   return badges
 }
 
@@ -163,6 +176,8 @@ async function onImportFile(e: Event) {
 const llmCandidates = computed(() => providers.value)
 const imageCandidates = computed(() => providers.value.filter((p) => p.supports_image_gen))
 const visionCandidates = computed(() => providers.value.filter((p) => p.vision))
+// 第一项硬编码 "Edge TTS（内置）"，候选排除 builtin 行本身（避免重复项；规格意图 = 内置 + 第三方 supports_tts）
+const ttsCandidates = computed(() => providers.value.filter((p) => p.supports_tts && p.id !== 'builtin-edge-tts'))
 
 onMounted(load)
 </script>
@@ -220,6 +235,7 @@ onMounted(load)
           <div class="check-row">
             <label class="check"><input v-model="p.vision" type="checkbox" @change="touch" /> 视觉模型</label>
             <label class="check"><input v-model="p.supports_image_gen" type="checkbox" @change="touch" /> 支持生图</label>
+            <label class="check"><input v-model="p.supports_tts" type="checkbox" @change="touch" /> 支持TTS</label>
           </div>
           <FormField label="模型列表" help="该供应商可用的模型名，逗号分隔（对话与生图模型都列在此处，绑定时报具体型号）">
             <input class="input" :value="(p.models ?? []).join(', ')" @change="setModels(p, $event)" />
@@ -238,7 +254,7 @@ onMounted(load)
     <div class="card" style="margin-bottom: 12px">
       <div class="card-title">模型绑定</div>
       <div class="hint" style="margin-bottom: 12px">
-        对话（LLM）、生图与识图（表情描述）分别绑定到哪个供应商；TTS 固定使用内置 Edge TTS（微软免费端点，无需密钥）。
+        对话（LLM）、生图、识图（表情描述）与语音（TTS）分别绑定到哪个供应商；语音默认内置 Edge TTS（微软免费端点，无需密钥），可绑定标注了「支持TTS」的第三方供应商（如 breezeblue）。
       </div>
       <div class="bind-grid">
         <FormField label="对话供应商（LLM）">
@@ -278,7 +294,13 @@ onMounted(load)
           </select>
         </FormField>
         <FormField label="TTS">
-          <input class="input" value="内置 Edge TTS（builtin-edge-tts）" disabled />
+          <select v-model="bindings.tts" class="input" @change="touch">
+            <option value="builtin-edge-tts">Edge TTS（内置）</option>
+            <option v-for="p in ttsCandidates" :key="p.id" :value="p.id">{{ p.name }}（{{ p.id }}）</option>
+          </select>
+        </FormField>
+        <FormField label="TTS 音色 ID" help="仅第三方 TTS 供应商使用；留空使用默认音色 voc_22b2x26tw9sj">
+          <input v-model="bindings.tts_voice" class="input" placeholder="留空 = 默认音色" @input="touch" />
         </FormField>
       </div>
       <div class="actions">

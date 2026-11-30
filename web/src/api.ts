@@ -47,6 +47,9 @@ export interface ConfigView {
   quiet_start: string
   quiet_end: string
   sticker_catalog_enabled: boolean
+  sticker_autolabel_enabled: boolean
+  sticker_catalog_probability: number
+  sticker_label_retry_forever: boolean
 }
 
 export interface ConfigPatch {
@@ -78,6 +81,9 @@ export interface ConfigPatch {
   quiet_start?: string
   quiet_end?: string
   sticker_catalog_enabled?: boolean
+  sticker_autolabel_enabled?: boolean
+  sticker_catalog_probability?: number
+  sticker_label_retry_forever?: boolean
 }
 
 export interface AccessLogEntry {
@@ -469,6 +475,7 @@ export interface Provider {
   context_window: number
   vision: boolean
   supports_image_gen: boolean
+  supports_tts?: boolean
   models?: string[]
 }
 
@@ -476,6 +483,7 @@ export interface ProviderBindings {
   llm: string
   image: string
   tts: string
+  tts_voice?: string
   vision: string
   llm_model?: string
   image_model?: string
@@ -498,7 +506,7 @@ export function getProviderBindings(): Promise<ProviderBindings> {
   return request<ProviderBindings>('/providers/bindings')
 }
 
-export function putProviderBindings(b: { llm?: string; image?: string; vision?: string; llm_model?: string; image_model?: string; vision_model?: string }): Promise<{ ok: boolean }> {
+export function putProviderBindings(b: { llm?: string; image?: string; vision?: string; tts?: string; tts_voice?: string; llm_model?: string; image_model?: string; vision_model?: string }): Promise<{ ok: boolean }> {
   return request<{ ok: boolean }>('/providers/bindings', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },

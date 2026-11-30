@@ -32,6 +32,11 @@ const limit = 50
 const loading = ref(true)
 const collectOn = ref(true)
 const collectLoaded = ref(false)
+// V 轮：自动打标 / 目录概率 / 429 永不放弃
+const autolabelOn = ref(false)
+const probText = ref('100')
+const foreverOn = ref(false)
+const probBusy = ref(false)
 
 // 批量选择（表情管理 v2）
 const selected = ref<Set<string>>(new Set())
@@ -138,6 +143,9 @@ async function loadCollectFlag() {
   try {
     const cfg = await getConfig()
     collectOn.value = cfg.sticker_collect_enabled
+    autolabelOn.value = cfg.sticker_autolabel_enabled
+    probText.value = String(cfg.sticker_catalog_probability)
+    foreverOn.value = cfg.sticker_label_retry_forever
   } catch { /* toast 已提示 */ } finally {
     collectLoaded.value = true
   }
@@ -151,6 +159,46 @@ async function toggleCollect(v: boolean) {
     toast('已保存')
   } catch {
     collectOn.value = old // 回滚
+  }
+}
+
+async function toggleAutolabel(v: boolean) {
+  const old = autolabelOn.value
+  autolabelOn.value = v
+  try {
+    await putConfig({ sticker_autolabel_enabled: v })
+    toast(v ? '已开启：新收集表情自动入队打标' : '已关闭自动打标')
+  } catch {
+    autolabelOn.value = old
+  }
+}
+
+async function toggleForever(v: boolean) {
+  const old = foreverOn.value
+  foreverOn.value = v
+  try {
+    await putConfig({ sticker_label_retry_forever: v })
+    toast('已保存')
+  } catch {
+    foreverOn.value = old
+  }
+}
+
+async function saveProbability() {
+  const n = Math.min(100, Math.max(0, Math.round(Number(probText.value))))
+  if (!Number.isFinite(n)) {
+    // 空/非法 → 回读现值（后端已 clamp，非法输入不入库）
+    probText.value = String(await getConfig().then((c) => c.sticker_catalog_probability).catch(() => n))
+    return
+  }
+  probText.value = String(n) // blur/回车后 clamp 回显
+  probBusy.value = true
+  try {
+    const cfg = await putConfig({ sticker_catalog_probability: n })
+    probText.value = String(cfg.sticker_catalog_probability)
+    toast(`目录概率已设为 ${cfg.sticker_catalog_probability}%`)
+  } catch { /* toast 已提示 */ } finally {
+    probBusy.value = false
   }
 }
 
@@ -310,13 +358,46 @@ onUnmounted(() => {
     <div class="card" style="margin-bottom: 12px">
       <div class="card-title-row">
         <span class="count">共 {{ total }} 张</span>
-        <span class="switch-wrap">
-          <span class="switch-label">收集开关</span>
-          <ToggleSwitch
-            v-if="collectLoaded"
-            :model-value="collectOn"
-            @update:model-value="toggleCollect"
-          />
+        <span class="switch-group">
+          <span class="switch-wrap" title="收集会话中的图片表情">
+            <span class="switch-label">收集开关</span>
+            <ToggleSwitch
+              v-if="collectLoaded"
+              :model-value="collectOn"
+              @update:model-value="toggleCollect"
+            />
+          </span>
+          <span class="switch-wrap" title="新收集/导入的表情自动加入打标队列（需先在模型页绑定视觉供应商）">
+            <span class="switch-label">自动打标</span>
+            <ToggleSwitch
+              v-if="collectLoaded"
+              :model-value="autolabelOn"
+              @update:model-value="toggleAutolabel"
+            />
+          </span>
+          <span class="switch-wrap" title="bot 携带表情包的比例；100 = 只要模型想发就发（默认）；调低可节省目录 token，且更像真人偶尔不发">
+            <span class="switch-label">目录概率</span>
+            <input
+              v-model="probText"
+              class="prob-input"
+              type="number"
+              min="0"
+              max="100"
+              step="1"
+              :disabled="!collectLoaded || probBusy"
+              @blur="saveProbability"
+              @keyup.enter="saveProbability"
+            />
+            <span class="switch-label">%</span>
+          </span>
+          <span class="switch-wrap" title="开启后打标遇限流将退避重试直到成功（单次等待封顶 60 秒），不再受 5 次上限约束">
+            <span class="switch-label">429 永不放弃</span>
+            <ToggleSwitch
+              v-if="collectLoaded"
+              :model-value="foreverOn"
+              @update:model-value="toggleForever"
+            />
+          </span>
         </span>
       </div>
 
@@ -478,8 +559,18 @@ onUnmounted(() => {
   margin-bottom: 12px;
 }
 .count { font-size: var(--font-13); color: var(--text-2); }
+.switch-group { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .switch-wrap { display: flex; align-items: center; gap: 8px; }
 .switch-label { font-size: var(--font-13); color: var(--text-2); }
+.prob-input {
+  width: 56px;
+  padding: 2px 6px;
+  font-size: var(--font-13);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-1, transparent);
+  color: var(--text-1);
+}
 .grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
