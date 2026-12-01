@@ -24,7 +24,7 @@ const dirty = computed(
   () =>
     voiceVoice.value !== savedVoice.value ||
     voiceRate.value !== savedRate.value ||
-    chatVoiceProb.value !== savedChatVoiceProb.value ||
+    String(chatVoiceProb.value) !== savedChatVoiceProb.value ||
     styleDefault.value !== savedStyleDefault.value,
 )
 const voiceValid = computed(() => voiceVoice.value.trim().length > 0 && voiceRate.value.trim().length > 0)
@@ -58,7 +58,8 @@ async function toggleEnabled(v: boolean) {
 
 async function save() {
   // 聊天语音概率 clamp 0..=100（非数字回退 0）
-  const raw = chatVoiceProb.value.trim()
+  // 注意：type=number 的 v-model 会把输入值转成 number，String() 兜底防 .trim 崩溃
+  const raw = String(chatVoiceProb.value).trim()
   const parsed = raw === '' ? 0 : Math.round(Number(raw))
   const n = Math.min(100, Math.max(0, Number.isFinite(parsed) ? parsed : 0))
   chatVoiceProb.value = String(n)
