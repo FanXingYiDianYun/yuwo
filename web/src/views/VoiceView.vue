@@ -13,14 +13,20 @@ const savedVoice = ref('')
 const savedRate = ref('')
 const testing = ref(false)
 const testResult = ref<{ ok: boolean; text: string } | null>(null)
-// X 轮：聊天语音概率 / 语音风格指令（均独立 PUT 乐观+回滚）
+// X 轮：聊天语音概率 / 语音风格指令（并入语音页统一「保存」按钮，dirty 追踪）
 const chatVoiceProb = ref('0')
+const savedChatVoiceProb = ref('0')
 const styleDefault = ref('')
-const probBusy = ref(false)
-const styleBusy = ref(false)
+const savedStyleDefault = ref('')
 const styleTest = ref('')
 
-const dirty = computed(() => voiceVoice.value !== savedVoice.value || voiceRate.value !== savedRate.value)
+const dirty = computed(
+  () =>
+    voiceVoice.value !== savedVoice.value ||
+    voiceRate.value !== savedRate.value ||
+    chatVoiceProb.value !== savedChatVoiceProb.value ||
+    styleDefault.value !== savedStyleDefault.value,
+)
 const voiceValid = computed(() => voiceVoice.value.trim().length > 0 && voiceRate.value.trim().length > 0)
 
 async function load() {
@@ -32,7 +38,9 @@ async function load() {
     savedVoice.value = cfg.voice_voice
     savedRate.value = cfg.voice_rate
     chatVoiceProb.value = String(cfg.chat_voice_probability)
+    savedChatVoiceProb.value = String(cfg.chat_voice_probability)
     styleDefault.value = cfg.tts_style_default
+    savedStyleDefault.value = cfg.tts_style_default
     loaded.value = true
   } catch { /* toast 已提示 */ }
 }
@@ -49,46 +57,28 @@ async function toggleEnabled(v: boolean) {
 }
 
 async function save() {
+  // 聊天语音概率 clamp 0..=100（非数字回退 0）
+  const raw = chatVoiceProb.value.trim()
+  const parsed = raw === '' ? 0 : Math.round(Number(raw))
+  const n = Math.min(100, Math.max(0, Number.isFinite(parsed) ? parsed : 0))
+  chatVoiceProb.value = String(n)
   try {
-    const cfg = await putConfig({ voice_voice: voiceVoice.value, voice_rate: voiceRate.value })
+    const cfg = await putConfig({
+      voice_voice: voiceVoice.value,
+      voice_rate: voiceRate.value,
+      chat_voice_probability: n,
+      tts_style_default: styleDefault.value,
+    })
     voiceVoice.value = cfg.voice_voice
     voiceRate.value = cfg.voice_rate
     savedVoice.value = cfg.voice_voice
     savedRate.value = cfg.voice_rate
+    chatVoiceProb.value = String(cfg.chat_voice_probability)
+    savedChatVoiceProb.value = String(cfg.chat_voice_probability)
+    styleDefault.value = cfg.tts_style_default
+    savedStyleDefault.value = cfg.tts_style_default
     toast('已保存')
   } catch { /* toast 已提示 */ }
-}
-
-async function saveChatVoiceProb() {
-  const raw = chatVoiceProb.value.trim()
-  const parsed = raw === '' ? 0 : Math.round(Number(raw))
-  const n = Math.min(100, Math.max(0, Number.isFinite(parsed) ? parsed : 0))
-  const old = chatVoiceProb.value
-  chatVoiceProb.value = String(n)
-  probBusy.value = true
-  try {
-    const cfg = await putConfig({ chat_voice_probability: n })
-    chatVoiceProb.value = String(cfg.chat_voice_probability)
-    toast('已保存')
-  } catch {
-    chatVoiceProb.value = old
-  } finally {
-    probBusy.value = false
-  }
-}
-
-async function saveStyleDefault() {
-  const old = styleDefault.value
-  styleBusy.value = true
-  try {
-    const cfg = await putConfig({ tts_style_default: styleDefault.value })
-    styleDefault.value = cfg.tts_style_default
-    toast('已保存')
-  } catch {
-    styleDefault.value = old
-  } finally {
-    styleBusy.value = false
-  }
 }
 
 async function tryListen() {
@@ -142,9 +132,7 @@ onMounted(load)
           min="0"
           max="100"
           step="1"
-          :disabled="!loaded || probBusy"
-          @blur="saveChatVoiceProb"
-          @keyup.enter="saveChatVoiceProb"
+          :disabled="!loaded"
         />
       </FormField>
 
@@ -153,8 +141,7 @@ onMounted(load)
           v-model="styleDefault"
           class="input"
           placeholder="留空 = 无风格指令"
-          :disabled="!loaded || styleBusy"
-          @blur="saveStyleDefault"
+          :disabled="!loaded"
         />
       </FormField>
 
