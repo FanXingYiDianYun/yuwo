@@ -862,13 +862,19 @@ mod tests {
             sticker_label_retry_forever: false,
         sticker_collect_enabled: true,
         };
+        // V 轮实质修复：modules_dir 原为共享 /tmp/yuwo-hub-modules-dir（父目录 /tmp），
+        // ModuleRegistry::new 会对父目录再开一个 ConfigRepo → 全部 hub 测试共享 /tmp/yuwo.db，
+        // 并发迁移竞态损坏后 8 个测试恒炸（duplicate column name: description）。
+        // 改为各自唯一目录的子目录，与共享 DB 脱钩。
+        let mods_dir = std::env::temp_dir().join(format!("yuwo-hub-mods-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()));
+        std::fs::create_dir_all(&mods_dir).unwrap();
         let modules = ModuleRegistry::new(
+            Arc::new(crate::store::ConfigRepo::open(mods_dir.to_str().unwrap()).unwrap()),
             {
-                let dir2 = std::env::temp_dir().join(format!("yuwo-hub-mods-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()));
-                std::fs::create_dir_all(&dir2).unwrap();
-                Arc::new(crate::store::ConfigRepo::open(dir2.to_str().unwrap()).unwrap())
+                let m = mods_dir.join("modules");
+                std::fs::create_dir_all(&m).unwrap();
+                m
             },
-            std::env::temp_dir().join("yuwo-hub-modules-dir"),
         );
         let state = Arc::new(AppState::new(
             cfg,
