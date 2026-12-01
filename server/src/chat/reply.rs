@@ -18,6 +18,32 @@ pub fn parse_reply(text: &str) -> Vec<String> {
     out
 }
 
+/// W 轮：单段截断，与 parse_reply 的 2000 字符气泡上限逐字一致（流式早发路径复用；非流式路径不动）。
+pub fn truncate_bubble(seg: &str) -> String {
+    if seg.chars().count() > MAX_BUBBLE_CHARS {
+        seg.chars().take(MAX_BUBBLE_CHARS).collect()
+    } else {
+        seg.to_string()
+    }
+}
+
+/// W 轮：从 pending 抽走所有「完整段」（段后含 `|||`）；未完成尾部留在 pending（就地改）。
+/// 段语义与 parse_reply 逐一对齐：每个 `|||` 切分、trim、滤空、单条 2000 截断。
+/// 流式早发与等价哨兵测试（stream_split_matches_parse_reply）共用此单一来源。
+pub fn drain_complete_segments(pending: &mut String) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some(pos) = pending.find("|||") {
+        let seg = pending[..pos].to_string();
+        *pending = pending[pos + 3..].to_string();
+        let t = seg.trim();
+        if t.is_empty() {
+            continue;
+        }
+        out.push(truncate_bubble(t));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

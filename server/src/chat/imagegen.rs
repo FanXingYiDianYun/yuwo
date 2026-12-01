@@ -440,6 +440,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
         }
     }
 

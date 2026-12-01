@@ -1,4 +1,4 @@
-//! OpenAI 兼容 LLM 客户端（/chat/completions，非流式）。
+//! OpenAI 兼容 LLM 客户端（/chat/completions，非流式 + W 轮 SSE 流式）。
 
 use reqwest::Client;
 use serde::Serialize;
@@ -106,6 +106,107 @@ impl LlmClient {
             .map(|s| s.to_string())
             .ok_or_else(|| LlmError::Request(format!("响应缺少 choices[0].message.content: {}", truncate(&text, 200))))
     }
+
+    /// SSE 流式补全（W 轮）：请求 body 同 complete 加 "stream": true；返回 mpsc receiver，
+    /// 每帧一个 Ok(content 非空增量段)；[DONE] 或连接结束 → drop receiver；解析/网络错误 → 发一个 Err 后 drop。
+    /// 首帧 role delta 的 content 为 null/缺省 → 跳过（不 panic）；推理模型的 delta.reasoning_content 一律忽略。
+    pub async fn complete_stream(
+        &self,
+        messages: &[ChatTurn],
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<Result<String, LlmError>>, LlmError> {
+        if !self.configured() {
+            return Err(LlmError::NotConfigured);
+        }
+        let url = if self.base_url.ends_with("/v1") {
+            format!("{}/chat/completions", self.base_url)
+        } else {
+            format!("{}/v1/chat/completions", self.base_url)
+        };
+        let body = serde_json::json!({
+            "model": self.model,
+            "messages": messages,
+            "stream": true,
+        });
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| LlmError::Request(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(LlmError::Request(format!("HTTP {status}: {}", truncate(&text, 200))));
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, LlmError>>();
+        use futures_util::StreamExt as _;
+        let stream = resp.bytes_stream();
+        tokio::spawn(async move {
+            let mut stream = stream;
+            let mut buf: Vec<u8> = Vec::new();
+            // 按 \n\n 分帧（SSE 事件以空行分隔；残帧攒到下一个事件）
+            while let Some(chunk) = stream.next().await {
+                let chunk = match chunk {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err(LlmError::Request(format!("流读取失败: {e}"))));
+                        return;
+                    }
+                };
+                buf.extend_from_slice(&chunk);
+                // 逐帧处理完整事件
+                while let Some(pos) = find_double_newline(&buf) {
+                    let frame: Vec<u8> = buf.drain(..pos + 2).collect();
+                    if let Some(content) = parse_sse_data(&frame)
+                        && !content.is_empty()
+                    {
+                        let _ = tx.send(Ok(content));
+                    }
+                }
+            }
+            // 连接结束（无 [DONE] 也结束）：不补发 done，让调用方 recv None 收尾
+        });
+        Ok(rx)
+    }
+}
+
+/// 找首个 "\n\n"（SSE 事件分隔）。
+fn find_double_newline(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\n\n")
+}
+
+/// 解析一个 SSE 事件帧：跳过非 data: 行，收集 data: 行（concat 后 JSON 解析）；只取 delta.content；
+/// 推理模型的 delta.reasoning_content 一律忽略；"data: [DONE]" → None（结束标记，不发内容）。
+/// 非 JSON data 行（如 keepalive 注释包成 data）→ 静默跳过。
+fn parse_sse_data(frame: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(frame);
+    let mut data = String::new();
+    let mut is_done = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("data:") {
+            let rest = rest.trim_start();
+            if rest == "[DONE]" {
+                is_done = true;
+            } else {
+                data.push_str(rest);
+            }
+        }
+    }
+    if is_done {
+        return None;
+    }
+    if data.is_empty() {
+        return None;
+    }
+    let v: serde_json::Value = match serde_json::from_str(&data) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    v["choices"][0]["delta"]["content"]
+        .as_str()
+        .map(|s| s.to_string())
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -247,6 +348,105 @@ mod tests {
             Err(LlmError::NotConfigured) => {}
             other => panic!("应为 NotConfigured: {other:?}"),
         }
+    }
+
+    // ---- W 轮：SSE 流式客户端 ----
+
+    /// 数据帧 SSE 样本（role 帧 + 三帧 content + [DONE]，事件间 \n\n 分隔，data 行尾带空格）。
+    const SSE_BODY: &str = "\
+data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}
+
+data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}
+
+data: {\"choices\":[{\"delta\":{\"content\":\"好呀\"}}]}
+
+data: {\"choices\":[{\"delta\":{\"content\":\"鱼窝\"}}]}
+
+data: [DONE]
+
+";
+
+    #[tokio::test]
+    async fn llm_stream_parses_sse() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    axum::body::Body::from(SSE_BODY.as_bytes().to_vec()),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = LlmClient::new(&format!("http://{addr}"), "k", "m");
+        let mut rx = client.complete_stream(&turns()).await.expect("应建立流");
+        let mut out = String::new();
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok(delta) => out.push_str(&delta),
+                Err(e) => panic!("流中不应出错: {e}"),
+            }
+        }
+        assert_eq!(out, "你好呀鱼窝", "拼接文本应正确: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn llm_stream_ignores_reasoning() {
+        // 推理模型形态：reasoning_content 帧、null content 帧、空 delta 帧 → 只累计 content
+        const SSE_REASONING: &str = "\
+data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"先想一下\"}}]}
+
+data: {\"choices\":[{\"delta\":{\"content\":null}}]}
+
+data: {\"choices\":[{\"delta\":{}}]}
+
+data: {\"choices\":[{\"delta\":{\"content\":\"答案\"}}]}
+
+data: [DONE]
+
+";
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    axum::body::Body::from(SSE_REASONING.as_bytes().to_vec()),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = LlmClient::new(&format!("http://{addr}"), "k", "m");
+        let mut rx = client.complete_stream(&turns()).await.expect("应建立流");
+        let mut out = String::new();
+        while let Some(item) = rx.recv().await {
+            if let Ok(delta) = item {
+                out.push_str(&delta);
+            }
+        }
+        assert_eq!(out, "答案", "只累计 content，reasoning/null 帧应被忽略: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn llm_stream_error_status() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { (axum::http::StatusCode::UNAUTHORIZED, "bad key") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = LlmClient::new(&format!("http://{addr}"), "stream-secret-key", "m");
+        let err = client.complete_stream(&turns()).await.expect_err("非 2xx 应 Err");
+        let msg = err.to_string();
+        assert!(msg.contains("401"), "应含状态码: {msg}");
+        assert!(!msg.contains("stream-secret-key"), "错误串不得含 key: {msg}");
     }
 
     #[test]

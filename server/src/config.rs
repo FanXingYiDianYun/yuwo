@@ -72,6 +72,8 @@ pub struct Config {
     pub sticker_catalog_probability: i64,
     /// V 轮：打标 429 永不放弃（默认 false；true 时退避重试直到成功，不受 5 次上限约束）
     pub sticker_label_retry_forever: bool,
+    /// W 轮：LLM SSE 流式早发（默认 false；true 时第一气泡随流式增量提前送达，失败自动回落）
+    pub llm_stream_enabled: bool,
 }
 
 impl Config {
@@ -123,6 +125,10 @@ impl Config {
                 .and_then(|v| v.trim().parse::<i64>().ok())
                 .unwrap_or(100),
             sticker_label_retry_forever: std::env::var("YUWO_STICKER_LABEL_RETRY_FOREVER")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(false),
+            llm_stream_enabled: std::env::var("YUWO_LLM_STREAM_ENABLED")
                 .ok()
                 .map(|v| v == "true")
                 .unwrap_or(false),
@@ -301,6 +307,15 @@ impl Config {
                 .map(|v| v == "true")
                 .unwrap_or(false),
         };
+        // W 轮：流式早发开关（默认 false）
+        let llm_stream_enabled = match repo.get("llm_stream_enabled").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("YUWO_LLM_STREAM_ENABLED")
+                .ok()
+                .map(|v| v == "true")
+                .unwrap_or(false),
+        };
         Config {
             app_id: pick("app_id", &env.app_id, ""),
             app_secret: pick("app_secret", &env.app_secret, ""),
@@ -335,6 +350,7 @@ impl Config {
             sticker_autolabel_enabled,
             sticker_catalog_probability,
             sticker_label_retry_forever,
+            llm_stream_enabled,
         }
     }
 
@@ -384,6 +400,7 @@ impl fmt::Debug for Config {
             .field("sticker_autolabel_enabled", &self.sticker_autolabel_enabled)
             .field("sticker_catalog_probability", &self.sticker_catalog_probability)
             .field("sticker_label_retry_forever", &self.sticker_label_retry_forever)
+            .field("llm_stream_enabled", &self.llm_stream_enabled)
             .finish()
     }
 }
@@ -392,7 +409,7 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {}, quiet_enabled: {}, quiet_start: {}, quiet_end: {}, sticker_catalog_enabled: {}, sticker_autolabel_enabled: {}, sticker_catalog_probability: {}, sticker_label_retry_forever: {} }}",
+            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {}, quiet_enabled: {}, quiet_start: {}, quiet_end: {}, sticker_catalog_enabled: {}, sticker_autolabel_enabled: {}, sticker_catalog_probability: {}, sticker_label_retry_forever: {}, llm_stream_enabled: {} }}",
             self.app_id,
             self.app_secret.len(),
             self.listen_addr,
@@ -425,7 +442,8 @@ impl fmt::Display for Config {
             self.sticker_catalog_enabled,
             self.sticker_autolabel_enabled,
             self.sticker_catalog_probability,
-            self.sticker_label_retry_forever
+            self.sticker_label_retry_forever,
+            self.llm_stream_enabled
         )
     }
 }
@@ -470,6 +488,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
         };
         let s = format!("{cfg:?}");
         assert!(!s.contains("super-secret-value"), "debug 不应含明文 secret: {s}");
@@ -516,6 +535,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
         };
         assert!(!mk("", "k").has_credentials());
         assert!(mk("s", "k").has_credentials());
@@ -563,6 +583,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
         };
         // repo 为空：全部回退 env
         let c = Config::effective(&repo, &env);
@@ -633,6 +654,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
         };
         // repo 未写 → 默认（autolabel/retry_forever 默认 false；probability 默认 100）
         let c = Config::effective(&repo, &env);

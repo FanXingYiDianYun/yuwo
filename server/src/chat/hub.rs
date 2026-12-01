@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, Semaphore};
 use crate::api::message::{send_c2c, send_group, SendMessageBody};
 use crate::chat::access::Decision;
-use crate::chat::llm::{ChatTurn, LlmError};
+use crate::chat::llm::{ChatTurn, LlmClient, LlmError};
 use crate::chat::reply::parse_reply;
 use crate::chat::memory::{build_system, mood_line};
 use crate::chat::session::{ChatId, ChatMessage, Role};
@@ -263,34 +263,38 @@ impl Hub {
             });
         }
 
-        // 12) LLM 调用
-        let reply_text = match llm.complete(&messages).await {
-            Ok(t) => t,
-            Err(e) => {
-                match &e {
-                    LlmError::NotConfigured => tracing::warn!("LLM 未配置，不回复"),
-                    other => tracing::warn!("LLM 调用失败: {other}"),
-                }
-                return; // user 消息已留 history，允许连续两条 user
-            }
-        };
-
-        // 8.5) 出站清洗（泄漏防护 + 自定义规则），先于拆条一次性执行
-        let cfg_view = self.state.cfg.read().await.clone();
-        let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
-        let cleaned = self.state.policies.read_cleaning().apply(&reply_text, &secrets);
-
-        // T) 表情标记解析（清洗之后、拆条之前）：取第一个 N，剥离全部标记（无目录时防泄漏）
-        let (marker_num, marker_stripped) = extract_sticker_marker(&cleaned);
-
-        // 9) 拆条 → 逐条被动回复（试运行：只记录不发送；发送统一走 send_reply）
-        let bubbles = parse_reply(&marker_stripped);
-        let reply_full = marker_stripped.clone();
+        // 12) LLM 调用与发送（W 轮分支：trial 或 flag 关 → 既有非流式路径逐字零漂移；否则 SSE 流式早发）
         let trial = self.state.trial_enabled();
-        if trial {
-            tracing::info!("[试运行] 拦截 {} 条气泡", bubbles.len());
-        }
-        let sent_count = if trial { 0 } else { self.send_reply(&chat, &bubbles).await };
+        let stream_on = self.state.cfg.read().await.llm_stream_enabled;
+        let (marker_num, reply_full, sent_count) = if trial || !stream_on {
+            // ===== 既有非流式路径（W 轮起逐字保留为关闭分支；H-G1 清洗先于拆条红线在此路径不变）=====
+            let reply_text = match llm.complete(&messages).await {
+                Ok(t) => t,
+                Err(e) => {
+                    match &e {
+                        LlmError::NotConfigured => tracing::warn!("LLM 未配置，不回复"),
+                        other => tracing::warn!("LLM 调用失败: {other}"),
+                    }
+                    return; // user 消息已留 history，允许连续两条 user
+                }
+            };
+            // 8.5) 出站清洗（泄漏防护 + 自定义规则），先于拆条一次性执行
+            let cfg_view = self.state.cfg.read().await.clone();
+            let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
+            let cleaned = self.state.policies.read_cleaning().apply(&reply_text, &secrets);
+            // T) 表情标记解析（清洗之后、拆条之前）：取第一个 N，剥离全部标记（无目录时防泄漏）
+            let (marker_num, marker_stripped) = extract_sticker_marker(&cleaned);
+            // 9) 拆条 → 逐条被动回复（试运行：只记录不发送；发送统一走 send_reply）
+            let bubbles = parse_reply(&marker_stripped);
+            if trial {
+                tracing::info!("[试运行] 拦截 {} 条气泡", bubbles.len());
+            }
+            let sent_count = if trial { 0 } else { self.send_reply(&chat, &bubbles).await };
+            (marker_num, marker_stripped, sent_count)
+        } else {
+            // ===== W 轮：SSE 流式早发（首气泡随分条完成即时送达；失败回落边界见方法注释）=====
+            self.stream_early_send(&chat, &llm, &messages).await
+        };
 
         // T) 表情发送：第 N 项目录表情（与文字共用窗口预算；trial 跳过；窗口不足跳过表情不报错）
         let mut sticker_sent = false;
@@ -779,6 +783,160 @@ impl Hub {
         }
         sent
     }
+
+    /// W 轮：发送单条气泡（send_reply 的单条体，行为零漂移）。
+    /// 窗口耗尽 → warn 不报错（返回 false）；发送失败 → warn 并返回 false（与 send_reply 终止语义一致）。
+    async fn send_bubble(&self, chat: &ChatId, bubble: &str) -> bool {
+        let Some((window_msg_id, seq)) = self.state.windows.acquire(chat).await else {
+            tracing::warn!("被动回复窗口耗尽/过期，停止余下气泡");
+            return false;
+        };
+        let body = SendMessageBody::text(bubble, Some(&window_msg_id), Some(seq));
+        let r = match chat {
+            ChatId::Group(gid) => send_group(&self.state.rest, gid, &body).await,
+            ChatId::C2c(uid) => send_c2c(&self.state.rest, uid, &body).await,
+        };
+        match r {
+            Ok(_) => {
+                self.state.stats.set(|s| s.messages_sent += 1);
+                true
+            }
+            Err(e) => {
+                tracing::warn!("发送失败（{chat} seq={seq}），终止余下气泡: {e}");
+                false
+            }
+        }
+    }
+
+    /// W 轮：SSE 流式早发（§5.2）。
+    /// 早发证明：气泡随 `|||` 分条完成即时送达（首条从"全文生成完"提前到"第一分条完成"）。
+    /// 回落边界：complete_stream 前置失败（Err / 首帧超时）且尚未发出任何气泡 → 回落既有非流式 complete 一次；
+    ///   已发出后中途失败 → 只 warn 收尾，严禁回落（防重复内容）。
+    /// 表情 marker：全局只取第一个有效 N（extract_sticker_marker 全 raw）；表情永远在全部文字气泡之后（既有块）。
+    /// 返回值：(marker_num, 剥离标记后的全 raw, 已发文字气泡数)。
+    async fn stream_early_send(
+        &self,
+        chat: &ChatId,
+        llm: &LlmClient,
+        messages: &[ChatTurn],
+    ) -> (Option<u32>, String, usize) {
+        let cfg_view = self.state.cfg.read().await.clone();
+        let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
+        let cleaning = self.state.policies.read_cleaning();
+
+        let mut rx = match llm.complete_stream(messages).await {
+            Ok(rx) => rx,
+            Err(e) => {
+                tracing::warn!("流式建立失败，回落非流式: {e}");
+                let cleaned = self.fallback_legacy_nonstream(chat, llm, messages, &cleaning, &secrets).await;
+                return match cleaned {
+                    Some((marker_num, full, sent)) => (marker_num, full, sent),
+                    None => (None, String::new(), 0),
+                };
+            }
+        };
+
+        let mut raw = String::new();
+        let mut pending = String::new();
+        let mut sent_count = 0usize;
+        let mut stream_failed = false;
+        // 全局 marker：只记第一个有效 N（跨段；段内解析后从发送内容剥离——"先剥后发"）
+        let mut marker_num: Option<u32> = None;
+
+        loop {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(120), rx.recv()).await;
+            match next {
+                Ok(Some(Ok(delta))) => {
+                    raw.push_str(&delta);
+                    pending.push_str(&delta);
+                    // 取出所有完整段（段后含 |||），逐段早发
+                    for seg in crate::chat::reply::drain_complete_segments(&mut pending) {
+                        let (n, stripped) = extract_sticker_marker(&seg);
+                        if marker_num.is_none() {
+                            marker_num = n;
+                        }
+                        let cleaned = cleaning.apply(&stripped, &secrets);
+                        let bubble = cleaned.trim().to_string();
+                        if bubble.is_empty() {
+                            continue;
+                        }
+                        if sent_count > 0 {
+                            tokio::time::sleep(Duration::from_millis(bubble_delay_ms(now_entropy()))).await;
+                        }
+                        if !self.send_bubble(chat, &bubble).await {
+                            break; // 发送失败终止余下（与 send_reply 语义一致）
+                        }
+                        sent_count += 1;
+                    }
+                }
+                Ok(Some(Err(e))) => {
+                    tracing::warn!("流式读取失败: {e}");
+                    stream_failed = true;
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!("流式帧超时（120s），按失败收尾");
+                    stream_failed = true;
+                    break;
+                }
+            }
+        }
+
+        // 收尾：未完成的 remainder 按段处理（trim 非空才发；空跳过；marker 全局只取第一个有效）
+        if !stream_failed {
+            let remainder = pending.trim().to_string();
+            if !remainder.is_empty() {
+                let (n, stripped) = extract_sticker_marker(&remainder);
+                if marker_num.is_none() {
+                    marker_num = n;
+                }
+                let cleaned = cleaning.apply(&stripped, &secrets);
+                // 收尾段与非流式 parse_reply 同语义：2000 字符截断
+                let bubble = crate::chat::reply::truncate_bubble(cleaned.trim()).to_string();
+                if !bubble.is_empty()
+                    && self.send_bubble(chat, &bubble).await
+                {
+                    sent_count += 1;
+                }
+            }
+        }
+
+        // 回落：前置失败且尚未发出任何气泡 → 回落既有非流式一次（已发出后严禁回落，防重复内容）
+        if stream_failed && sent_count == 0 {
+            let cleaned = self.fallback_legacy_nonstream(chat, llm, messages, &cleaning, &secrets).await;
+            return match cleaned {
+                Some((marker_num, full, sent)) => (marker_num, full, sent),
+                None => (None, String::new(), 0),
+            };
+        }
+        if stream_failed && sent_count > 0 {
+            tracing::warn!("流式中途失败，已发 {sent_count} 条，不回落（防重复内容）");
+        }
+
+        // 全 raw 剥离表情标记（history/chatlog 用；与非流式 extract_sticker_marker(全文) 语义一致）
+        let reply_full = extract_sticker_marker(&raw).1;
+        (marker_num, reply_full, sent_count)
+    }
+
+    /// W 轮：流式前置失败回落——走既有非流式 complete 一次，复用既有管线（清洗→拆条→send_reply）。
+    /// 返回 (marker_num, 剥离标记后全 raw, 已发文字气泡数)；complete 失败 → None（user 已留 history，允许连续两条 user）。
+    async fn fallback_legacy_nonstream(
+        &self,
+        chat: &ChatId,
+        llm: &LlmClient,
+        messages: &[ChatTurn],
+        cleaning: &crate::policies::cleaning::CleaningConfig,
+        secrets: &[&str],
+    ) -> Option<(Option<u32>, String, usize)> {
+        let reply_text = llm.complete(messages).await.ok()?;
+        let cleaned = cleaning.apply(&reply_text, secrets);
+        let (marker_num, marker_stripped) = extract_sticker_marker(&cleaned);
+        let bubbles = parse_reply(&marker_stripped);
+        let sent_count = self.send_reply(chat, &bubbles).await;
+        Some((marker_num, marker_stripped, sent_count))
+    }
+
 }
 
 /// 人质感（T 轮）：气泡间隔 300..=1200ms（纯函数，seed 由调用方注入；300 + seed%901）。
@@ -860,6 +1018,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
         sticker_collect_enabled: true,
         };
         // V 轮实质修复：modules_dir 原为共享 /tmp/yuwo-hub-modules-dir（父目录 /tmp），
@@ -1031,6 +1190,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1147,6 +1307,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1268,6 +1429,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1388,6 +1550,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1649,6 +1812,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
             sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
@@ -1878,6 +2042,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -4202,6 +4367,395 @@ mod tests {
         let text_msgs: Vec<_> = sent.lock().unwrap().iter().filter(|b| b["msg_type"].as_i64() != Some(7)).cloned().collect();
         assert_eq!(text_msgs[0]["content"], "好呀", "标记剥离后发正文");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---------- W 轮：流式早发（LLM mock 用 axum + Body::from_stream 支持延迟分块/SSE 自然结束；send mock 合并 files 端点）----------
+
+    /// 流式 LLM mock 模式。
+    #[derive(Clone)]
+    enum SseMode {
+        /// 逐块投递 SSE：(块前延迟 ms, 帧 payload JSON)；全部投完流自然结束（None 收尾）。
+        Deltas(Vec<(u64, String)>),
+        /// stream:true → 500（回落测试）；stream:false → 正常 JSON（fallback 文本）。
+        Stream500 { fallback: &'static str },
+    }
+
+    /// axum LLM mock：/v1/chat/completions 按 stream 标志分流；记录 (stream 请求数, 非流式请求数)。
+    async fn spawn_stream_llm_mock(
+        mode: SseMode,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::routing::post;
+        let stream_reqs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let json_reqs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream_reqs2 = Arc::clone(&stream_reqs);
+        let json_reqs2 = Arc::clone(&json_reqs);
+        let mode2 = mode.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let stream_reqs = Arc::clone(&stream_reqs2);
+                let json_reqs = Arc::clone(&json_reqs2);
+                let mode = mode2.clone();
+                async move {
+                    use axum::response::IntoResponse as _;
+                    let stream = body["stream"] == true;
+                    let sys = body["messages"]
+                        .as_array()
+                        .and_then(|m| m.first())
+                        .map(|s| s["content"].as_str().unwrap_or(""))
+                        .unwrap_or("");
+                    // 记忆提取器（非流式）→ 空 JSON（不计数主对话请求）
+                    if sys.contains("记忆提取器") {
+                        return Json(serde_json::json!({ "choices": [{ "message": { "content": "{\"memories\":[],\"person\":[],\"mood\":{\"valence\":0.0,\"energy\":0.5}}" } }] })).into_response();
+                    }
+                    if stream {
+                        stream_reqs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        match &mode {
+                            SseMode::Stream500 { .. } => {
+                                return (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(serde_json::json!({ "error": { "message": "stream not supported" } })),
+                                )
+                                    .into_response();
+                            }
+                            SseMode::Deltas(deltas) => {
+                                // 分块经 unfold 逐块 sleep 后投递（制造早发窗口），流耗尽即自然结束
+                                use futures_util::stream::unfold;
+                                let sse_body = axum::body::Body::from_stream(
+                                    unfold(deltas.clone(), |items: Vec<(u64, String)>| async move {
+                                        let (first, rest) = items.split_first()?;
+                                        let (delay, payload) = first;
+                                        tokio::time::sleep(std::time::Duration::from_millis(*delay)).await;
+                                        let frame = axum::body::Bytes::from(format!("data: {payload}\n\n"));
+                                        Some((
+                                            Ok::<axum::body::Bytes, std::io::Error>(frame),
+                                            rest.to_vec(),
+                                        ))
+                                    }),
+                                );
+                                return axum::response::Response::builder()
+                                    .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+                                    .body(sse_body)
+                                    .expect("sse response");
+                            }
+                        }
+                    }
+                    // 非流式 JSON
+                    json_reqs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let content = match &mode {
+                        SseMode::Stream500 { fallback } => *fallback,
+                        SseMode::Deltas(_) => "咕|||咕",
+                    };
+                    Json(serde_json::json!({ "choices": [{ "message": { "content": content } }] })).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), stream_reqs, json_reqs)
+    }
+
+    /// 发送端 + files 端点 mock：messages 记录 (body, 相对启动 ms)；files 回 file_info（表情上传用）。
+    async fn stream_send_mock() -> (String, Arc<std::sync::Mutex<Vec<(serde_json::Value, u64)>>>) {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<(serde_json::Value, u64)>::new()));
+        let sent2 = Arc::clone(&sent);
+        let t0 = std::time::Instant::now();
+        let app = Router::new()
+            .route(
+                "/v2/users/{openid}/messages",
+                axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                    let sent = Arc::clone(&sent2);
+                    let t0 = t0;
+                    async move {
+                        sent.lock().unwrap().push((body, t0.elapsed().as_millis() as u64));
+                        Json(serde_json::json!({ "id": "x" }))
+                    }
+                }),
+            )
+            .route(
+                "/v2/users/{openid}/files",
+                axum::routing::post(move |Json(_body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({ "file_info": "VFI1", "file_uuid": "u1", "ttl": 3600 }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), sent)
+    }
+
+    /// SSE 帧 payload（delta.content JSON；mock 侧包 data: 前缀）。
+    fn sse(content: &str) -> String {
+        format!(
+            "{{\"choices\":[{{\"delta\":{{\"content\":{}}}}}]}}",
+            serde_json::json!(content)
+        )
+    }
+
+    /// 启动流式 e2e 状态（flag/trial 由调用方开）。
+    async fn stream_state(
+        tag: &str,
+        llm_base: &str,
+        send_base: &str,
+    ) -> (Arc<AppState>, Arc<ModuleRegistry>) {
+        let dir = std::env::temp_dir().join(format!("yuwo-stream-{tag}-{}", std::process::id()));
+        test_state_full(dir.clone(), llm_base.into(), send_base.into(), false, None).await
+    }
+
+    /// GATE-W2：早发时序证明——chunk1 "好呀|||" 立即投递，chunk2 "咕咕" 延迟 1.2s 才来；
+    /// 首条气泡在 chunk1 后（≤1s 内）即已送达，第二条须等 chunk2（≥1.2s 后）→ 早发成立。
+    #[tokio::test]
+    async fn hub_stream_early_send_e2e() {
+        crate::logging::init();
+        let d1 = sse("好呀|||");
+        let d2 = sse("咕咕");
+        // chunk1 快速（50ms），chunk2 延迟 1200ms → 早发窗口
+        let (llm_base, stream_reqs, _json_reqs) =
+            spawn_stream_llm_mock(SseMode::Deltas(vec![(50, d1), (1200, d2)])).await;
+        let (send_base, sent) = stream_send_mock().await;
+        let (state, modules) = stream_state("early", &llm_base, &send_base).await;
+        state.cfg.write().await.llm_stream_enabled = true;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "聊天"));
+        // 轮询：等到首条出现（此时第二条必未出现——chunk2 1.2s 后才到）
+        let mut first_seen_ms = u64::MAX;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let n = sent.lock().unwrap().len();
+            if n >= 1 {
+                first_seen_ms = sent.lock().unwrap()[0].1;
+                break;
+            }
+        }
+        assert!(first_seen_ms < u64::MAX, "首条气泡应送达");
+        // 早发核心证明：首条在 chunk2（1200ms）到达前即已送达（chunk1 仅 50ms）
+        assert!(first_seen_ms < 1200, "首条应在 chunk2 前早发（<1200ms），实际 {first_seen_ms}ms");
+        // 等第二条（chunk2 于 t≈1.2s 到达）
+        let mut all = Vec::new();
+        for _ in 0..60 {
+            let n = {
+                let guard = sent.lock().unwrap();
+                all = guard.clone();
+                guard.len()
+            };
+            if n >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(sent);
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(all.len(), 2, "最终 2 条");
+        assert_eq!(all[0].0["content"], "好呀", "顺序正确");
+        assert_eq!(all[1].0["content"], "咕咕");
+        assert!(all[1].1 >= 1200, "第二条须等 chunk2（≥1.2s）: {}ms < 1200ms", all[1].1);
+        assert!(all[1].1 > all[0].1, "第二条应晚于第一条");
+        assert_eq!(stream_reqs.load(std::sync::atomic::Ordering::SeqCst), 1, "应恰好 1 次 stream:true 请求");
+        assert_eq!(state.stats.get().messages_sent, 2, "stats 2");
+        // history 为含分隔符全文（剥离后）
+        let sess = state.sessions.get_or_create(&ChatId::C2c("O".into())).await;
+        let history = sess.recent(10).await;
+        let last_assist = history.iter().rev().find(|m| m.role == Role::Assistant).map(|m| m.content.clone()).expect("应有 assistant 历史");
+        assert_eq!(last_assist, "好呀|||咕咕", "history 应为含分隔符全文: {last_assist:?}");
+    }
+
+    /// GATE-W2：stream:true 返回 500、非流式返回 "好" → 回落成功、恰 1 条"好"、无重复。
+    #[tokio::test]
+    async fn hub_stream_fallback_on_start_failure() {
+        crate::logging::init();
+        let (llm_base, stream_reqs, json_reqs) =
+            spawn_stream_llm_mock(SseMode::Stream500 { fallback: "好" }).await;
+        let (send_base, sent) = stream_send_mock().await;
+        let (state, modules) = stream_state("fb-start", &llm_base, &send_base).await;
+        state.cfg.write().await.llm_stream_enabled = true;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "聊天"));
+        let mut ok = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !sent.lock().unwrap().is_empty() {
+                ok = true;
+                break;
+            }
+        }
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let all = sent.lock().unwrap().clone();
+        assert!(ok, "回落应发出 1 条");
+        assert_eq!(all.len(), 1, "恰 1 条（无重复）");
+        assert_eq!(all[0].0["content"], "好");
+        assert_eq!(stream_reqs.load(std::sync::atomic::Ordering::SeqCst), 1, "1 次 stream 尝试");
+        assert_eq!(json_reqs.load(std::sync::atomic::Ordering::SeqCst), 1, "回落非流式恰 1 次");
+    }
+
+    /// GATE-W2：流式只收到 "第一句|||" 即连接结束（SSE 流断开与「投完自然结束」在 recv 侧同型：
+    /// 部分段已发、余下未达）→ 恰 1 条"第一句"、history 含"第一句"、无回落重复。
+    #[tokio::test]
+    async fn hub_stream_mid_failure_partial() {
+        crate::logging::init();
+        let d1 = sse("第一句|||");
+        let (llm_base, _stream_reqs, json_reqs) =
+            spawn_stream_llm_mock(SseMode::Deltas(vec![(50, d1)])).await;
+        let (send_base, sent) = stream_send_mock().await;
+        let (state, modules) = stream_state("mid", &llm_base, &send_base).await;
+        state.cfg.write().await.llm_stream_enabled = true;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "聊天"));
+        let mut ok = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !sent.lock().unwrap().is_empty() {
+                ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let all = sent.lock().unwrap().clone();
+        assert!(ok, "部分段应已送达");
+        assert_eq!(all.len(), 1, "恰 1 条（已发出后不回落）");
+        assert_eq!(all[0].0["content"], "第一句");
+        assert_eq!(json_reqs.load(std::sync::atomic::Ordering::SeqCst), 0, "已发出 1 条 → 严禁回落（非流式 0 次）");
+        // history 含"第一句"
+        let sess = state.sessions.get_or_create(&ChatId::C2c("O".into())).await;
+        let history = sess.recent(10).await;
+        let last_assist = history.iter().rev().find(|m| m.role == Role::Assistant).map(|m| m.content.clone()).expect("应有 assistant 历史");
+        assert!(last_assist.contains("第一句"), "history 应含已收文本: {last_assist:?}");
+    }
+
+    /// GATE-W2：流式 "看这个[[表情:1]]|||哈哈" + 已描述表情 → 气泡 1 "看这个"（标记先剥后发）、
+    /// 任何发送内容不含 [[表情、表情末尾发送（目录在、N 有效）、chatlog [sticker]。
+    #[tokio::test]
+    async fn hub_stream_marker_in_early_bubble() {
+        crate::logging::init();
+        let d1 = sse("看这个[[表情:1]]|||哈哈");
+        let (llm_base, _stream_reqs, _json_reqs) =
+            spawn_stream_llm_mock(SseMode::Deltas(vec![(50, d1)])).await;
+        let (send_base, sent) = stream_send_mock().await;
+        let (state, modules) = stream_state("marker", &llm_base, &send_base).await;
+        state.cfg.write().await.llm_stream_enabled = true;
+        // 预置已描述表情（目录 1 项 → [[表情:1]] 有效）
+        let h1 = "a".repeat(64);
+        {
+            let sdir = std::path::Path::new(&state.cfg.read().await.data_dir).join("stickers");
+            std::fs::create_dir_all(&sdir).ok();
+            let now = crate::chat::memory::now_secs();
+            std::fs::write(sdir.join(format!("{h1}.png")), b"X1").ok();
+            state.store.sticker_insert(&h1, "png", 2, "c2c:O", "O", now);
+            state.store.sticker_set_description(&h1, "一只猫");
+        }
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "来表情"));
+        let mut ok = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let guard = sent.lock().unwrap();
+            if guard.iter().filter(|(b, _)| b["msg_type"].as_i64() == Some(7)).count() >= 1 {
+                ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let all = sent.lock().unwrap().clone();
+        assert!(ok, "表情应在文字气泡之后发送");
+        let texts: Vec<&str> = all.iter().filter(|(b, _)| b["msg_type"].as_i64() != Some(7)).map(|(b, _)| b["content"].as_str().unwrap()).collect();
+        assert_eq!(texts, vec!["看这个", "哈哈"], "气泡 1 文本应为剥离后的「看这个」: {texts:?}");
+        for (b, _) in &all {
+            let raw = b.to_string();
+            assert!(!raw.contains("[[表情"), "任何发送内容不得含 [[表情: {raw}");
+        }
+        // 表情为最后一条（msg_type=7）
+        assert_eq!(all.last().unwrap().0["msg_type"], 7, "表情永远在全部文字气泡之后");
+        // chatlog [sticker]
+        let dir = state.cfg.read().await.data_dir.clone();
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(std::path::Path::new(&dir).join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(log.contains("[sticker]"), "chatlog 应含 [sticker]: {log}");
+    }
+
+    /// GATE-W2：trial + flag on → 走旧路径（stream:true 请求 0 次）、0 发送、chatlog trial 行。
+    #[tokio::test]
+    async fn hub_stream_trial_uses_legacy() {
+        crate::logging::init();
+        let d1 = sse("咕|||咕");
+        let (llm_base, stream_reqs, _json_reqs) =
+            spawn_stream_llm_mock(SseMode::Deltas(vec![(50, d1)])).await;
+        let (send_base, sent) = stream_send_mock().await;
+        let (state, modules) = stream_state("trial", &llm_base, &send_base).await;
+        state.cfg.write().await.llm_stream_enabled = true;
+        // trial_mode 置 true（test_state_full 构造时 trial 参数为 false，这里经 apply_config 热更）。
+        // 两个配置先落独立局部变量——若写成 &state.cfg.read().await.clone() 内联实参，
+        // ReadGuard 临时值会存活到整个 apply_config().await 结束，与末尾 cfg.write() 自死锁（语句级临时值规则）。
+        let next_cfg = {
+            let mut c = state.cfg.read().await.clone();
+            c.trial_mode = true;
+            c
+        };
+        let prev_cfg = state.cfg.read().await.clone();
+        state.apply_config(next_cfg, &prev_cfg).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "聊天"));
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert_eq!(stream_reqs.load(std::sync::atomic::Ordering::SeqCst), 0, "trial 下不应发 stream:true 请求");
+        assert_eq!(sent.lock().unwrap().len(), 0, "试运行不应真实发送");
+        let dir = state.cfg.read().await.data_dir.clone();
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log = std::fs::read_to_string(std::path::Path::new(&dir).join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(log.contains("\"trial\":true") || log.contains("\"trial\": true"), "chatlog 应含 trial 行: {log}");
+        let _ = modules;
+    }
+
+    /// GATE-W2：等价哨兵——样本文本集逐块喂入 drain_complete_segments，最终气泡序列与 parse_reply 全量结果逐一相等。
+    #[test]
+    fn stream_split_matches_parse_reply() {
+        use crate::chat::reply::{drain_complete_segments, parse_reply, truncate_bubble};
+        // 样本文本集：无分隔 / 首尾分隔 / 连续分隔 / 空段 / 超长段
+        let samples: Vec<String> = vec![
+            "单段无分隔".into(),
+            "a|||b|||c".into(),
+            "前导|||空段|||尾部|||".into(),
+            "a||||||b".into(),
+            " ||| ||| ".into(),
+            "x".repeat(2500),
+        ];
+        for text in &samples {
+            // 逐字符增量喂入（模拟最碎的分帧；覆盖任意 chunk 边界）
+            let mut pending = String::new();
+            let mut got: Vec<String> = Vec::new();
+            for ch in text.chars() {
+                pending.push(ch);
+                got.extend(drain_complete_segments(&mut pending));
+            }
+            // 收尾段（与非流式 parse_reply 同语义：trim + 截断）
+            let remainder = pending.trim();
+            if !remainder.is_empty() {
+                got.push(truncate_bubble(remainder));
+            }
+            let expected = parse_reply(text);
+            assert_eq!(got, expected, "样本 {text} 增量切分应与全量 parse_reply 一致");
+        }
     }
 }
 

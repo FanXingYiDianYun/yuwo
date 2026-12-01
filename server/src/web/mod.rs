@@ -63,6 +63,7 @@ pub struct ConfigView {
     pub sticker_autolabel_enabled: bool,
     pub sticker_catalog_probability: i64,
     pub sticker_label_retry_forever: bool,
+    pub llm_stream_enabled: bool,
 }
 
 /// PUT /api/config 请求体（各字段均可选）。
@@ -130,6 +131,8 @@ pub struct ConfigPatch {
     pub sticker_catalog_probability: Option<i64>,
     #[serde(default)]
     pub sticker_label_retry_forever: Option<bool>,
+    #[serde(default)]
+    pub llm_stream_enabled: Option<bool>,
 }
 
 /// 静态目录锚定（F-G4）：
@@ -338,6 +341,7 @@ fn config_view(cfg: &crate::config::Config) -> ConfigView {
         sticker_autolabel_enabled: cfg.sticker_autolabel_enabled,
         sticker_catalog_probability: cfg.sticker_catalog_probability,
         sticker_label_retry_forever: cfg.sticker_label_retry_forever,
+        llm_stream_enabled: cfg.llm_stream_enabled,
     }
 }
 
@@ -476,9 +480,13 @@ async fn put_config(
     if let Some(v) = patch.sticker_label_retry_forever {
         next.sticker_label_retry_forever = v;
     }
+    // W 轮：流式早发开关（布尔直写）
+    if let Some(v) = patch.llm_stream_enabled {
+        next.llm_stream_enabled = v;
+    }
 
     // 写 repo（secret 写入本地 SQLite，与 .env 同级风险，可接受）
-    let repo_pairs: [(&str, String); 31] = [
+    let repo_pairs: [(&str, String); 32] = [
         ("app_id", next.app_id.clone()),
         ("app_secret", next.app_secret.clone()),
         ("llm_base_url", next.llm_base_url.clone()),
@@ -510,6 +518,7 @@ async fn put_config(
         ("sticker_autolabel_enabled", next.sticker_autolabel_enabled.to_string()),
         ("sticker_catalog_probability", next.sticker_catalog_probability.to_string()),
         ("sticker_label_retry_forever", next.sticker_label_retry_forever.to_string()),
+        ("llm_stream_enabled", next.llm_stream_enabled.to_string()),
     ];
     for (k, v) in &repo_pairs {
         if let Err(e) = state.store.set(k, v) {
@@ -1707,6 +1716,7 @@ mod tests {
             sticker_autolabel_enabled: false,
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
         sticker_collect_enabled: true,
         };
         let modules = crate::modules::ModuleRegistry::new(
@@ -3453,6 +3463,31 @@ mod tests {
         assert_eq!(r["sticker_catalog_probability"], 0, "下越界 clamp 0");
         // repo 落库回读
         assert_eq!(state.store.get("sticker_catalog_probability").as_deref(), Some("0"));
+    }
+
+    #[tokio::test]
+    async fn config_llm_stream_roundtrip() {
+        // GATE-W3 API 面：llm_stream_enabled 默认 false → PUT true 回读 + AppState 热更 + repo 落库；再关回 false。
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // 默认回读 false
+        let cfg: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(cfg["llm_stream_enabled"], false, "默认应关");
+        // 开
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "llm_stream_enabled": true }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["llm_stream_enabled"], true);
+        let c = state.cfg.read().await.clone();
+        assert!(c.llm_stream_enabled, "AppState 应热更");
+        assert_eq!(state.store.get("llm_stream_enabled").as_deref(), Some("true"), "repo 应落库");
+        // 关回
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "llm_stream_enabled": false }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["llm_stream_enabled"], false);
+        assert_eq!(state.store.get("llm_stream_enabled").as_deref(), Some("false"));
     }
 
     #[tokio::test]
