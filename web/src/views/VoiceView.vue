@@ -13,6 +13,12 @@ const savedVoice = ref('')
 const savedRate = ref('')
 const testing = ref(false)
 const testResult = ref<{ ok: boolean; text: string } | null>(null)
+// X 轮：聊天语音概率 / 语音风格指令（均独立 PUT 乐观+回滚）
+const chatVoiceProb = ref('0')
+const styleDefault = ref('')
+const probBusy = ref(false)
+const styleBusy = ref(false)
+const styleTest = ref('')
 
 const dirty = computed(() => voiceVoice.value !== savedVoice.value || voiceRate.value !== savedRate.value)
 const voiceValid = computed(() => voiceVoice.value.trim().length > 0 && voiceRate.value.trim().length > 0)
@@ -25,6 +31,8 @@ async function load() {
     voiceRate.value = cfg.voice_rate
     savedVoice.value = cfg.voice_voice
     savedRate.value = cfg.voice_rate
+    chatVoiceProb.value = String(cfg.chat_voice_probability)
+    styleDefault.value = cfg.tts_style_default
     loaded.value = true
   } catch { /* toast 已提示 */ }
 }
@@ -51,11 +59,43 @@ async function save() {
   } catch { /* toast 已提示 */ }
 }
 
+async function saveChatVoiceProb() {
+  const raw = chatVoiceProb.value.trim()
+  const parsed = raw === '' ? 0 : Math.round(Number(raw))
+  const n = Math.min(100, Math.max(0, Number.isFinite(parsed) ? parsed : 0))
+  const old = chatVoiceProb.value
+  chatVoiceProb.value = String(n)
+  probBusy.value = true
+  try {
+    const cfg = await putConfig({ chat_voice_probability: n })
+    chatVoiceProb.value = String(cfg.chat_voice_probability)
+    toast('已保存')
+  } catch {
+    chatVoiceProb.value = old
+  } finally {
+    probBusy.value = false
+  }
+}
+
+async function saveStyleDefault() {
+  const old = styleDefault.value
+  styleBusy.value = true
+  try {
+    const cfg = await putConfig({ tts_style_default: styleDefault.value })
+    styleDefault.value = cfg.tts_style_default
+    toast('已保存')
+  } catch {
+    styleDefault.value = old
+  } finally {
+    styleBusy.value = false
+  }
+}
+
 async function tryListen() {
   testing.value = true
   testResult.value = null
   try {
-    const r = await testVoice('你好呀，我是鱼窝')
+    const r = await testVoice('你好呀，我是鱼窝', styleTest.value)
     if (r.ok) {
       testResult.value = { ok: true, text: `合成成功，音频 ${r.bytes} 字节（未发送 QQ）` }
     } else {
@@ -92,6 +132,34 @@ onMounted(load)
 
       <FormField label="语速" help="+0% 至 +100% 加快，-50% 减慢">
         <input v-model="voiceRate" class="input" placeholder="+0%" />
+      </FormField>
+
+      <FormField label="聊天语音概率" help="普通聊天回复转为语音条的概率（%）；0 = 关闭（默认）。命中时整条回复合成为一条语音，由模型先输出 [[语气:...]] 决定语气；合成失败自动降级为文字。">
+        <input
+          v-model="chatVoiceProb"
+          class="input"
+          type="number"
+          min="0"
+          max="100"
+          step="1"
+          :disabled="!loaded || probBusy"
+          @blur="saveChatVoiceProb"
+          @keyup.enter="saveChatVoiceProb"
+        />
+      </FormField>
+
+      <FormField label="语音风格指令" help="发给支持风格指令的 TTS 供应商（breezeblue instructions，中文短语如'温柔一点'）；/voice、面板测试与聊天语音共用此默认；模型当轮给出的语气标记优先于此默认；内置 Edge TTS 或不支持的端点将自动忽略。">
+        <input
+          v-model="styleDefault"
+          class="input"
+          placeholder="留空 = 无风格指令"
+          :disabled="!loaded || styleBusy"
+          @blur="saveStyleDefault"
+        />
+      </FormField>
+
+      <FormField label="风格指令（本次试听）" help="仅本次试听生效，留空则用上方默认">
+        <input v-model="styleTest" class="input" placeholder="留空 = 用默认" />
       </FormField>
 
       <div class="actions">

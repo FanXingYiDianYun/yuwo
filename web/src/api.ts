@@ -51,6 +51,8 @@ export interface ConfigView {
   sticker_catalog_probability: number
   sticker_label_retry_forever: boolean
   llm_stream_enabled: boolean
+  chat_voice_probability: number
+  tts_style_default: string
 }
 
 export interface ConfigPatch {
@@ -86,6 +88,8 @@ export interface ConfigPatch {
   sticker_catalog_probability?: number
   sticker_label_retry_forever?: boolean
   llm_stream_enabled?: boolean
+  chat_voice_probability?: number
+  tts_style_default?: string
 }
 
 export interface AccessLogEntry {
@@ -398,11 +402,13 @@ export function getChatlog(date: string, limit?: number): Promise<ChatlogQueryRe
   return request<ChatlogQueryResult>(`/chatlog?date=${encodeURIComponent(date)}${q}`)
 }
 
-export function testVoice(text: string): Promise<{ ok: boolean; bytes?: number; error?: string }> {
+export function testVoice(text: string, style?: string): Promise<{ ok: boolean; bytes?: number; error?: string }> {
+  const body: { text: string; style?: string } = { text }
+  if (style && style.trim()) body.style = style.trim()
   return request<{ ok: boolean; bytes?: number; error?: string }>('/voice/test', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify(body),
   })
 }
 
