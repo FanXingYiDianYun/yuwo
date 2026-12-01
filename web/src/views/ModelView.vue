@@ -2,9 +2,11 @@
 import { computed, onMounted, ref } from 'vue'
 import { Plus, Trash2 } from 'lucide-vue-next'
 import {
+  getConfig,
   getProviderBindings,
   getProviders,
   importProviders,
+  putConfig,
   putProviderBindings,
   saveProviders,
   testLlm,
@@ -13,6 +15,7 @@ import {
 } from '../api'
 import { toast } from '../components/toast'
 import FormField from '../components/FormField.vue'
+import ToggleSwitch from '../components/ToggleSwitch.vue'
 
 const providers = ref<Provider[]>([])
 const bindings = ref<{
@@ -38,6 +41,9 @@ const loading = ref(true)
 const dirty = ref(false)
 const testingId = ref('')
 const testResult = ref<{ id: string; ok: boolean; text: string } | null>(null)
+// W 轮：流式输出开关（实验特性，默认关；乐观更新 + 失败回滚）
+const streamOn = ref(false)
+const streamLoaded = ref(false)
 
 function touch() {
   dirty.value = true
@@ -46,7 +52,7 @@ function touch() {
 async function load() {
   loading.value = true
   try {
-    const [items, b] = await Promise.all([getProviders(), getProviderBindings()])
+    const [items, b, cfg] = await Promise.all([getProviders(), getProviderBindings(), getConfig()])
     providers.value = items.items
     bindings.value = {
       llm: b.llm,
@@ -58,9 +64,22 @@ async function load() {
       image_model: b.image_model ?? '',
       vision_model: b.vision_model ?? '',
     }
+    streamOn.value = cfg.llm_stream_enabled
     dirty.value = false
   } catch { /* toast 已提示 */ } finally {
     loading.value = false
+    streamLoaded.value = true
+  }
+}
+
+async function toggleStream(v: boolean) {
+  const old = streamOn.value
+  streamOn.value = v
+  try {
+    await putConfig({ llm_stream_enabled: v })
+    toast(v ? '流式输出已开启' : '流式输出已关闭')
+  } catch {
+    streamOn.value = old // 回滚
   }
 }
 
@@ -303,6 +322,13 @@ onMounted(load)
           <input v-model="bindings.tts_voice" class="input" placeholder="留空 = 默认音色" @input="touch" />
         </FormField>
       </div>
+      <div class="stream-row" v-if="streamLoaded">
+        <span class="switch-wrap">
+          <span class="switch-label">流式输出（实验）</span>
+          <ToggleSwitch :model-value="streamOn" @update:model-value="toggleStream" />
+        </span>
+        <span class="hint">开启后回复以 SSE 流式生成，第一条气泡在分条完成时立即送达（无需等全文生成完）。默认关闭；端点不支持流式时自动回落非流式。</span>
+      </div>
       <div class="actions">
         <button class="btn btn-primary" :disabled="!dirty" @click="saveBindings">保存绑定</button>
         <button class="btn btn-secondary" @click="runTest">测试对话连通</button>
@@ -362,5 +388,15 @@ onMounted(load)
 }
 .check-row { display: flex; gap: 16px; align-items: center; padding-top: 26px; }
 .check { font-size: var(--font-13); color: var(--text-2); display: flex; align-items: center; gap: 6px; }
+.stream-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.stream-row .switch-wrap { display: flex; align-items: center; gap: 8px; }
+.stream-row .switch-label { font-size: var(--font-13); font-weight: 600; }
 .actions { display: flex; gap: 8px; margin-top: 10px; }
 </style>

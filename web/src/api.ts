@@ -50,6 +50,7 @@ export interface ConfigView {
   sticker_autolabel_enabled: boolean
   sticker_catalog_probability: number
   sticker_label_retry_forever: boolean
+  llm_stream_enabled: boolean
 }
 
 export interface ConfigPatch {
@@ -84,6 +85,7 @@ export interface ConfigPatch {
   sticker_autolabel_enabled?: boolean
   sticker_catalog_probability?: number
   sticker_label_retry_forever?: boolean
+  llm_stream_enabled?: boolean
 }
 
 export interface AccessLogEntry {
