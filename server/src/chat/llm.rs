@@ -368,13 +368,17 @@ data: [DONE]
 
     #[tokio::test]
     async fn llm_stream_parses_sse() {
+        // 请求 body 断言 stream==true（GATE-W1）；SSE 分帧投递
         let app = Router::new().route(
             "/v1/chat/completions",
-            post(|| async move {
-                (
-                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-                    axum::body::Body::from(SSE_BODY.as_bytes().to_vec()),
-                )
+            post(|Json(body): Json<serde_json::Value>| {
+                assert_eq!(body["stream"], true, "complete_stream 请求应带 stream:true");
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::from(SSE_BODY.as_bytes().to_vec()),
+                    )
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
