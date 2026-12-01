@@ -64,6 +64,8 @@ pub struct ConfigView {
     pub sticker_catalog_probability: i64,
     pub sticker_label_retry_forever: bool,
     pub llm_stream_enabled: bool,
+    pub chat_voice_probability: i64,
+    pub tts_style_default: String,
 }
 
 /// PUT /api/config 请求体（各字段均可选）。
@@ -133,6 +135,10 @@ pub struct ConfigPatch {
     pub sticker_label_retry_forever: Option<bool>,
     #[serde(default)]
     pub llm_stream_enabled: Option<bool>,
+    #[serde(default)]
+    pub chat_voice_probability: Option<i64>,
+    #[serde(default)]
+    pub tts_style_default: Option<String>,
 }
 
 /// 静态目录锚定（F-G4）：
@@ -342,6 +348,8 @@ fn config_view(cfg: &crate::config::Config) -> ConfigView {
         sticker_catalog_probability: cfg.sticker_catalog_probability,
         sticker_label_retry_forever: cfg.sticker_label_retry_forever,
         llm_stream_enabled: cfg.llm_stream_enabled,
+        chat_voice_probability: cfg.chat_voice_probability,
+        tts_style_default: cfg.tts_style_default.clone(),
     }
 }
 
@@ -484,9 +492,17 @@ async fn put_config(
     if let Some(v) = patch.llm_stream_enabled {
         next.llm_stream_enabled = v;
     }
+    // X 轮：聊天语音概率（clamp 0..=100；非数字由 serde 拒绝、None=不修改）
+    if let Some(v) = patch.chat_voice_probability {
+        next.chat_voice_probability = v.clamp(0, 100);
+    }
+    // X 轮：语音风格指令默认值（trim 直写；空串=无）
+    if let Some(v) = patch.tts_style_default {
+        next.tts_style_default = v.trim().to_string();
+    }
 
     // 写 repo（secret 写入本地 SQLite，与 .env 同级风险，可接受）
-    let repo_pairs: [(&str, String); 32] = [
+    let repo_pairs: [(&str, String); 34] = [
         ("app_id", next.app_id.clone()),
         ("app_secret", next.app_secret.clone()),
         ("llm_base_url", next.llm_base_url.clone()),
@@ -519,6 +535,8 @@ async fn put_config(
         ("sticker_catalog_probability", next.sticker_catalog_probability.to_string()),
         ("sticker_label_retry_forever", next.sticker_label_retry_forever.to_string()),
         ("llm_stream_enabled", next.llm_stream_enabled.to_string()),
+        ("chat_voice_probability", next.chat_voice_probability.to_string()),
+        ("tts_style_default", next.tts_style_default.clone()),
     ];
     for (k, v) in &repo_pairs {
         if let Err(e) = state.store.set(k, v) {
@@ -550,8 +568,19 @@ async fn voice_test(
         return Json(serde_json::json!({ "ok": false, "error": "text 最长 200 字" }));
     }
     let cfg = state.cfg.read().await.clone();
+    // X 轮：可选 "style"（1..=100 字）覆盖 tts_style_default 单次生效；均无 → 不带 instructions 键。
+    let style = body["style"].as_str().unwrap_or("").trim();
+    if style.chars().count() > 100 {
+        return Json(serde_json::json!({ "ok": false, "error": "风格指令最长 100 字" }));
+    }
+    let instructions = if !style.is_empty() {
+        style.to_string()
+    } else {
+        cfg.tts_style_default.trim().to_string()
+    };
     // V 轮：面板测试即测实际路由（binding 空/builtin → Edge；第三方 → breezeblue）
-    match crate::chat::tts_route::synthesize_routed(&state, text, &cfg.voice_rate).await {
+    // X 轮：带风格指令（Builtin 忽略；breezeblue instructions；空 → 无键）
+    match crate::chat::tts_route::synthesize_routed_styled(&state, text, &cfg.voice_rate, &instructions).await {
         Ok(bytes) => Json(serde_json::json!({ "ok": true, "bytes": bytes.len() })),
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
     }
@@ -1717,6 +1746,8 @@ mod tests {
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
             llm_stream_enabled: false,
+            chat_voice_probability: 0,
+            tts_style_default: String::new(),
         sticker_collect_enabled: true,
         };
         let modules = crate::modules::ModuleRegistry::new(
@@ -3488,6 +3519,79 @@ mod tests {
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(r["llm_stream_enabled"], false);
         assert_eq!(state.store.get("llm_stream_enabled").as_deref(), Some("false"));
+    }
+
+    #[tokio::test]
+    async fn config_chat_voice_two_fields_roundtrip_and_clamp() {
+        // GATE-X3：chat_voice_probability 默认 0、150→clamp 100、-5→0；tts_style_default put/get 回读 + 热更。
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        let cfg: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(cfg["chat_voice_probability"], 0, "默认 0");
+        assert_eq!(cfg["tts_style_default"], "", "默认空串");
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "chat_voice_probability": 150, "tts_style_default": "温柔一点" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["chat_voice_probability"], 100, "上越界 clamp 100");
+        assert_eq!(r["tts_style_default"], "温柔一点");
+        let c = state.cfg.read().await.clone();
+        assert_eq!(c.chat_voice_probability, 100, "AppState 热更");
+        assert_eq!(c.tts_style_default, "温柔一点");
+        assert_eq!(state.store.get("chat_voice_probability").as_deref(), Some("100"), "repo 落库");
+        assert_eq!(state.store.get("tts_style_default").as_deref(), Some("温柔一点"));
+        // 下越界
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "chat_voice_probability": -5 }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["chat_voice_probability"], 0, "下越界 clamp 0");
+    }
+
+    #[tokio::test]
+    async fn voice_test_style_override() {
+        // GATE-X3：voice/test body "style" 覆盖默认（breezeblue mock 断言 body.instructions）；
+        //   显式 style 优先；无 style 时用 tts_style_default。
+        let state = test_state().await;
+        // voice_test 读内存 state.cfg（非 repo）→ 直写 cfg 默认风格
+        state.cfg.write().await.tts_style_default = "默认风格".to_string();
+        // breezeblue 路由 mock：捕获 body
+        let cap = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let cap2 = Arc::clone(&cap);
+        let tts_app = Router::new().route(
+            "/v1/text-to-speech/{voice_id}",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let cap = Arc::clone(&cap2);
+                async move {
+                    cap.lock().unwrap().push(body);
+                    ([(axum::http::header::CONTENT_TYPE, "audio/mpeg")], b"fake-mp3".to_vec())
+                }
+            }),
+        );
+        let tts_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tts_addr = tts_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(tts_listener, tts_app).await.unwrap() });
+        // 供应商 + 绑定（三步法语义在测试里用 providers_set 直写安全：本测试独立 state）
+        state.store.providers_set(&[serde_json::json!({
+            "id": "bz", "name": "BZ", "base_url": format!("http://{tts_addr}"), "api_key": "K",
+            "context_window": 0, "vision": false, "supports_image_gen": false, "supports_tts": true, "models": []
+        })]);
+        state.store.set("providers.binding.tts", "bz").unwrap();
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // 显式 style → body.instructions == style
+        let r: serde_json::Value = client.post(format!("{base}/api/voice/test"))
+            .json(&serde_json::json!({ "text": "你好", "style": "俏皮一点" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "voice/test 应成功: {r}");
+        // 无 style → 用 tts_style_default
+        let r: serde_json::Value = client.post(format!("{base}/api/voice/test"))
+            .json(&serde_json::json!({ "text": "你好" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let calls = cap.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["instructions"], "俏皮一点", "显式 style 应覆盖默认: {:?}", calls[0]);
+        assert_eq!(calls[1]["instructions"], "默认风格", "无 style 时用默认: {:?}", calls[1]);
     }
 
     #[tokio::test]

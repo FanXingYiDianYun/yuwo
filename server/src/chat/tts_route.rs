@@ -76,13 +76,16 @@ fn fmt_speed(speed: f64) -> String {
     s.strip_suffix(".0").map(|x| x.to_string()).unwrap_or(s)
 }
 
-/// breezeblue 合成（T0 实测形态：speed 走 query，body 仅 text）。错误串不含 api_key。
+/// X 轮实测（X0，2026-12-01）：breezeblue 端点**支持** body instructions 字段
+/// （`{"text","instructions"}` → 200 audio/mpeg，LAME magic）；任务书预案的"不支持→剥离+warn"形态
+/// 被实测证伪，不再实现（instructions 空时 body 严格仅 text，既有形态零漂移）。
 pub async fn breezeblue_tts(
     base_url: &str,
     api_key: &str,
     voice_id: &str,
     text: &str,
     speed: f64,
+    instructions: &str,
 ) -> Result<Vec<u8>, String> {
     if base_url.trim().is_empty() {
         return Err("供应商 base_url 为空".to_string());
@@ -96,10 +99,16 @@ pub async fn breezeblue_tts(
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("HTTP 客户端初始化失败: {e}"))?;
+    // body 组词：X0 实测支持形态——instructions 非空 → {"text","instructions"}；空 → 仅 {"text"}
+    //（严禁 instructions 进 query——422 镜像教训的位置）。
+    let mut body = serde_json::json!({ "text": text });
+    if !instructions.is_empty() {
+        body["instructions"] = serde_json::json!(instructions);
+    }
     let resp = http
         .post(&url)
         .header("xi-api-key", api_key)
-        .json(&serde_json::json!({ "text": text }))
+        .json(&body)
         .send()
         .await
         .map_err(|e| format!("请求失败: {e}"))?;
@@ -123,13 +132,25 @@ pub async fn synthesize_routed(
     text: &str,
     rate: &str,
 ) -> Result<Vec<u8>, String> {
+    synthesize_routed_styled(state, text, rate, "").await
+}
+
+/// X 轮：带风格指令的合成入口（/voice、面板测试、聊天语音共用）。
+/// Builtin（Edge TTS 无 instructions 概念）→ 忽略 instructions 走原路径；
+/// Provider → breezeblue_tts（X0 实测支持 body instructions；空指令 → body 仅 text）。
+pub async fn synthesize_routed_styled(
+    state: &std::sync::Arc<crate::state::AppState>,
+    text: &str,
+    rate: &str,
+    instructions: &str,
+) -> Result<Vec<u8>, String> {
     match resolve_tts_route(&state.store) {
         TtsRoute::Builtin => {
             let cfg = state.cfg.read().await;
             state.voice.synthesize(text, &cfg.voice_voice, rate).await
         }
         TtsRoute::Provider { base_url, api_key, voice_id } => {
-            breezeblue_tts(&base_url, &api_key, &voice_id, text, rate_to_speed(rate)).await
+            breezeblue_tts(&base_url, &api_key, &voice_id, text, rate_to_speed(rate), instructions).await
         }
     }
 }
@@ -245,7 +266,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let out = breezeblue_tts(&format!("http://{addr}"), "K123", "voc_test1", "你好", 1.0)
+        let out = breezeblue_tts(&format!("http://{addr}"), "K123", "voc_test1", "你好", 1.0, "")
             .await
             .unwrap();
         assert_eq!(out, b"fake-mp3");
@@ -262,18 +283,62 @@ mod tests {
         } // guard 出作用域即释放，避免跨 await 持锁
 
         // 1.1 → speed=1.1
-        breezeblue_tts(&format!("http://{addr}"), "K123", "voc_x", "测试", 1.1).await.unwrap();
+        breezeblue_tts(&format!("http://{addr}"), "K123", "voc_x", "测试", 1.1, "").await.unwrap();
         let calls = cap.0.lock().unwrap();
         assert!(calls[1].2.contains("speed=1.1"), "query={}", calls[1].2);
+    }
+
+    /// X 轮 X0 实测两形态锚：X0 实测端点支持 instructions（200 audio/mpeg）→ 支持形态 body 含键；
+    /// 空指令形态 body 严格仅 text（422 镜像教训：instructions 严禁进 query）。
+    #[tokio::test]
+    async fn breezeblue_tts_instructions_body_shape() {
+        use axum::{body::Bytes, http::HeaderMap, Router};
+        use std::sync::Arc;
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let b2 = Arc::clone(&bodies);
+        let app = Router::new().route(
+            "/v1/text-to-speech/{voice_id}",
+            axum::routing::post(
+                move |_vid: axum::extract::Path<String>,
+                      _q: axum::extract::Query<std::collections::HashMap<String, String>>,
+                      _headers: HeaderMap,
+                      body: Bytes| {
+                    let b2 = Arc::clone(&b2);
+                    async move {
+                        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                        b2.lock().unwrap().push(v);
+                        ([(axum::http::header::CONTENT_TYPE, "audio/mpeg")], b"fake-mp3".to_vec())
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // 支持形态：X0 实测 200 → body {"text","instructions"}
+        breezeblue_tts(&format!("http://{addr}"), "K", "v", "你好", 1.0, "轻快，带点小得意")
+            .await
+            .unwrap();
+        // 空指令形态 → body 仅 {"text"}
+        breezeblue_tts(&format!("http://{addr}"), "K", "v", "你好", 1.0, "")
+            .await
+            .unwrap();
+        let got = bodies.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0]["text"], "你好");
+        assert_eq!(got[0]["instructions"], "轻快，带点小得意", "X0 支持形态：body 应含 instructions 键");
+        assert!(got[1].get("instructions").is_none(), "空指令形态：body 不得含 instructions 键");
+        assert_eq!(got[1]["text"], "你好");
     }
 
     #[tokio::test]
     async fn breezeblue_tts_errors_do_not_leak_key() {
         // 空 base → 本地错误
-        let e = breezeblue_tts("", "SECRET_KEY_ABC", "v", "t", 1.0).await.unwrap_err();
+        let e = breezeblue_tts("", "SECRET_KEY_ABC", "v", "t", 1.0, "").await.unwrap_err();
         assert!(!e.contains("SECRET_KEY_ABC"), "错误串不应含 key: {e}");
         // 不可达端点 → Err 且不含 key
-        let e = breezeblue_tts("http://127.0.0.1:1", "SECRET_KEY_ABC", "v", "t", 1.0)
+        let e = breezeblue_tts("http://127.0.0.1:1", "SECRET_KEY_ABC", "v", "t", 1.0, "")
             .await
             .unwrap_err();
         assert!(!e.contains("SECRET_KEY_ABC"));
@@ -291,7 +356,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let e = breezeblue_tts(&format!("http://{addr}"), "K", "voc_a", "t", 1.0).await.unwrap_err();
+        let e = breezeblue_tts(&format!("http://{addr}"), "K", "voc_a", "t", 1.0, "").await.unwrap_err();
         assert!(e.contains("401"), "应含状态码: {e}");
         assert!(e.contains("AUTH_REQUIRED"), "应含错误体摘要: {e}");
     }

@@ -74,6 +74,10 @@ pub struct Config {
     pub sticker_label_retry_forever: bool,
     /// W 轮：LLM SSE 流式早发（默认 false；true 时第一气泡随流式增量提前送达，失败自动回落）
     pub llm_stream_enabled: bool,
+    /// X 轮：聊天语音气泡概率 0..=100（默认 0=关闭零漂移；命中时整条回复合成为一条语音）
+    pub chat_voice_probability: i64,
+    /// X 轮：语音风格指令默认值（/voice、面板测试、聊天语音的兜底；空 = 无）
+    pub tts_style_default: String,
 }
 
 impl Config {
@@ -132,6 +136,12 @@ impl Config {
                 .ok()
                 .map(|v| v == "true")
                 .unwrap_or(false),
+            chat_voice_probability: std::env::var("YUWO_CHAT_VOICE_PROB")
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0)
+                .clamp(0, 100),
+            tts_style_default: std::env::var("YUWO_TTS_STYLE").unwrap_or_default(),
         }
     }
 
@@ -316,6 +326,18 @@ impl Config {
                 .map(|v| v == "true")
                 .unwrap_or(false),
         };
+        // X 轮：聊天语音概率（repo > env > 默认 0；clamp 0..=100；非数字回退 0）
+        let chat_voice_probability = repo
+            .get("chat_voice_probability")
+            .or_else(|| std::env::var("YUWO_CHAT_VOICE_PROB").ok())
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .clamp(0, 100);
+        // X 轮：语音风格指令默认（repo > env > 默认空串）
+        let tts_style_default = repo
+            .get("tts_style_default")
+            .or_else(|| std::env::var("YUWO_TTS_STYLE").ok())
+            .unwrap_or_default();
         Config {
             app_id: pick("app_id", &env.app_id, ""),
             app_secret: pick("app_secret", &env.app_secret, ""),
@@ -351,6 +373,8 @@ impl Config {
             sticker_catalog_probability,
             sticker_label_retry_forever,
             llm_stream_enabled,
+            chat_voice_probability,
+            tts_style_default,
         }
     }
 
@@ -401,6 +425,8 @@ impl fmt::Debug for Config {
             .field("sticker_catalog_probability", &self.sticker_catalog_probability)
             .field("sticker_label_retry_forever", &self.sticker_label_retry_forever)
             .field("llm_stream_enabled", &self.llm_stream_enabled)
+            .field("chat_voice_probability", &self.chat_voice_probability)
+            .field("tts_style_default", &self.tts_style_default)
             .finish()
     }
 }
@@ -409,7 +435,7 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {}, quiet_enabled: {}, quiet_start: {}, quiet_end: {}, sticker_catalog_enabled: {}, sticker_autolabel_enabled: {}, sticker_catalog_probability: {}, sticker_label_retry_forever: {}, llm_stream_enabled: {} }}",
+            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {}, quiet_enabled: {}, quiet_start: {}, quiet_end: {}, sticker_catalog_enabled: {}, sticker_autolabel_enabled: {}, sticker_catalog_probability: {}, sticker_label_retry_forever: {}, llm_stream_enabled: {}, chat_voice_probability: {}, tts_style_default: {} }}",
             self.app_id,
             self.app_secret.len(),
             self.listen_addr,
@@ -443,7 +469,9 @@ impl fmt::Display for Config {
             self.sticker_autolabel_enabled,
             self.sticker_catalog_probability,
             self.sticker_label_retry_forever,
-            self.llm_stream_enabled
+            self.llm_stream_enabled,
+            self.chat_voice_probability,
+            self.tts_style_default
         )
     }
 }
@@ -489,6 +517,8 @@ mod tests {
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
             llm_stream_enabled: false,
+            chat_voice_probability: 0,
+            tts_style_default: String::new(),
         };
         let s = format!("{cfg:?}");
         assert!(!s.contains("super-secret-value"), "debug 不应含明文 secret: {s}");
@@ -536,6 +566,8 @@ mod tests {
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
             llm_stream_enabled: false,
+            chat_voice_probability: 0,
+            tts_style_default: String::new(),
         };
         assert!(!mk("", "k").has_credentials());
         assert!(mk("s", "k").has_credentials());
@@ -584,6 +616,8 @@ mod tests {
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
             llm_stream_enabled: false,
+            chat_voice_probability: 0,
+            tts_style_default: String::new(),
         };
         // repo 为空：全部回退 env
         let c = Config::effective(&repo, &env);
@@ -655,6 +689,8 @@ mod tests {
             sticker_catalog_probability: 100,
             sticker_label_retry_forever: false,
             llm_stream_enabled: false,
+            chat_voice_probability: 0,
+            tts_style_default: String::new(),
         };
         // repo 未写 → 默认（autolabel/retry_forever 默认 false；probability 默认 100）
         let c = Config::effective(&repo, &env);
