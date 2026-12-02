@@ -32,11 +32,63 @@ impl PolicyStore {
         self.data_dir.join("policies").join("cleaning.json")
     }
 
+    /// Z 轮：AI 娘人设档案（persona_profile.json；损坏回默认空档，不 panic）。
+    fn persona_profile_path(&self) -> PathBuf {
+        self.data_dir.join("persona_profile.json")
+    }
+
     /// 启动时补种默认文件；已存在不覆盖。
     pub fn ensure_seeded(&self) {
         seed(&self.persona_path(), DEFAULT_PERSONA);
         seed(&self.boundary_path(), DEFAULT_BOUNDARY);
         seed(&self.cleaning_path(), DEFAULT_CLEANING);
+        // Z 轮：persona_profile.json 不预设种子文件（首次读回默认空档）
+    }
+
+    /// 人设档案 JSON（Z 轮：缺失/损坏 → 默认空档并 warn，不 panic）。
+    pub fn read_persona_profile_json(&self) -> serde_json::Value {
+        match std::fs::read_to_string(self.persona_profile_path()) {
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!("persona_profile.json 解析失败，回退默认空档: {e}");
+                    serde_json::json!({
+                        "version": "1.0",
+                        "entry_point": "persona",
+                        "descriptor_tags": [],
+                        "preset_persona": null,
+                        "big_five": { "openness": 50, "conscientiousness": 50, "extraversion": 50, "agreeableness": 50, "neuroticism": 50 },
+                        "interests": [],
+                        "values": [],
+                        "persona_card": { "backstory": "", "speech_style": "", "catchphrase": [], "first_message": "" },
+                        "mood_baseline": null,
+                        "visuals": null
+                    })
+                }
+            },
+            Err(_) => serde_json::json!({
+                "version": "1.0",
+                "entry_point": "persona",
+                "descriptor_tags": [],
+                "preset_persona": null,
+                "big_five": { "openness": 50, "conscientiousness": 50, "extraversion": 50, "agreeableness": 50, "neuroticism": 50 },
+                "interests": [],
+                "values": [],
+                "persona_card": { "backstory": "", "speech_style": "", "catchphrase": [], "first_message": "" },
+                "mood_baseline": null,
+                "visuals": null
+            }),
+        }
+    }
+
+    /// 人设档案 JSON 写盘（apply/load 链路；调用方已校验）。
+    pub fn write_persona_profile_json(&self, profile: &serde_json::Value) -> Result<(), anyhow::Error> {
+        write_file(&self.persona_profile_path(), &serde_json::to_string_pretty(profile)?)
+    }
+
+    /// Z 轮：persona.md 路径（apply 前 .bak 备份用；防丢生命线）。
+    pub fn persona_path_for_bak(&self) -> PathBuf {
+        self.persona_path()
     }
 
     /// 人格卡全文；文件缺失/读失败 → 回退默认并 warn。

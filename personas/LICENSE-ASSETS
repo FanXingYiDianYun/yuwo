@@ -1,0 +1,20 @@
+许可声明：CC BY-NC-SA 4.0
+======================================================================
+
+本目录（personas/）及其派生资产采用 Creative Commons Attribution-
+NonCommercial-ShareAlike 4.0（CC BY-NC-SA 4.0，署名-非商业-相同方式共享）
+许可，条件是：署名、非商业性使用、相同方式共享。
+
+许可全文（正式链接）：https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode
+中文摘要（简体）：https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hans
+
+适用范围：
+- personas/presets/*.json、personas/NOTICE.md、personas/README.md 及任何
+  基于 ai-chan-sheets 设定改编的派生内容。
+- 代码目录（server/、web/ 等）及其编译产物仍为 MIT 许可，与本资产许可互不
+  影响；不以代码分发形式改变本许可条款。
+
+署名：见 personas/NOTICE.md（源仓库 lmy414/ai-chan-sheets，原始角色形象与
+设定版权归原作者），不使用本目录资产时无需保留本文件，但必须遵守 CC BY-NC-SA 4.0。
+
+禁止商用（owner 已确认仅自用）。本许可不授予原始角色形象权利人的权利。

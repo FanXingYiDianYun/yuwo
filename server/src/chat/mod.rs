@@ -6,6 +6,7 @@ pub mod labeler;
 pub mod llm;
 pub mod memory;
 pub mod mood;
+pub mod persona_compiler;
 pub mod quiet;
 pub mod reply;
 pub mod replies;

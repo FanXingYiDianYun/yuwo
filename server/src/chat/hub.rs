@@ -897,8 +897,9 @@ impl Hub {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| cfg_view.tts_style_default.trim().to_string());
-        // 全文剥离语气标记 → cleaning（语音文本与降级文本共用同一 cleaned 源，严禁降级绕过清洗）
-        let stripped_tone = strip_voice_tone(&reply_text);
+        // 全文剥离语气标记 → 再剥工具标记（Z 轮 Y 收尾：语音模式下 LLM 幻觉 [[tool:…]]/[[bash:…]]
+        // 同样不得进入 TTS/降级文本）→ cleaning（语音文本与降级文本共用同一 cleaned 源）
+        let stripped_tone = crate::chat::tools::strip_all_tool_markers(&strip_voice_tone(&reply_text));
         let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
         let cleaned = self.state.policies.read_cleaning().apply(&stripped_tone, &secrets);
         // c) 表情标记若 LLM 违规写了仍按既有机制处理（从 cleaned 取）
@@ -1205,7 +1206,8 @@ impl Hub {
             }
             Err(e) => {
                 tracing::warn!("工具 phase2 LLM 失败，固定文案降级: {e}");
-                "工具已执行，但生成回复失败".to_string()
+                // Z 轮 Y 收尾：改取模板注册表（tpl.tool.phase2fail，29 站点；默认值逐字一致零漂移）
+                crate::chat::replies::effective(&self.state.store, "tpl.tool.phase2fail")
             }
         };
 
@@ -3197,6 +3199,48 @@ mod tests {
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
         let log = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
         assert!(log.contains("[voice]"), "chatlog 应含 [voice]: {log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_voice_strips_hallucinated_tool_markers() {
+        // Z 轮 Y 收尾（4.2）：voice 模式 prob=100 + LLM 回 "[[语气:轻快]]\n[[tool:meme]]哈哈" →
+        // TTS 文本恰 "哈哈"（语气 + 幻觉工具标记全剥）；任何发送无 [[tool / [[语气；history 亦无标记。
+        crate::logging::init();
+        let (llm_base, send_base, _llm_seen, _files_seen, sent) =
+            spawn_chat_voice_mocks("[[语气:轻快]]\n[[tool:meme]]哈哈").await;
+        let dir = std::env::temp_dir().join(format!("yuwo-voice-tool-strip-{}", std::process::id()));
+        let synth = Arc::new(VoiceFakeSynth::new(false));
+        let (state, modules) =
+            test_state_full(dir.clone(), llm_base, send_base, false, Some(Arc::clone(&synth) as _)).await;
+        state.cfg.write().await.chat_voice_probability = 100;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "你好"));
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !sent.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        // TTS 恰 1 次且文本 = "哈哈"（语气与工具标记均剥离）
+        let calls = synth.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "应恰合成 1 次: {calls:?}");
+        assert_eq!(calls[0].0, "哈哈", "TTS 文本应只余纯文字: {:?}", calls[0].0);
+        drop(calls);
+        // 任何发送无工具/语气标记
+        let sends = sent.lock().unwrap();
+        assert!(!sends.is_empty(), "应发出语音条");
+        for s in sends.iter() {
+            assert!(!s.to_string().contains("[[tool"), "发送不得含 [[tool: {s}");
+            assert!(!s.to_string().contains("[[语气"), "发送不得含 [[语气: {s}");
+        }
+        drop(sends);
         std::fs::remove_dir_all(&dir).ok();
     }
 

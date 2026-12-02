@@ -255,6 +255,13 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/person/{id}", axum::routing::delete(delete_person))
         .route("/api/templates", get(list_templates))
         .route("/api/templates", axum::routing::put(put_template))
+        // Z 轮：AI 娘人设系统（Schema/编译器/预设/重生成）
+        .route("/api/persona_profile", get(get_persona_profile).put(put_persona_profile))
+        .route("/api/persona_profile/preview", axum::routing::post(persona_profile_preview))
+        .route("/api/persona_profile/apply", axum::routing::post(persona_profile_apply))
+        .route("/api/persona_profile/regenerate", axum::routing::post(persona_profile_regenerate))
+        .route("/api/persona_presets", get(get_persona_presets))
+        .route("/api/persona_presets/{id}", axum::routing::post(load_persona_preset))
         // 表情导入 base64 内联（单项 ≤5MB → 体 ≈6.7MB）超出 axum 默认 2MB；抬至 32MB（axum 内置，无新依赖）。
         // 其余端点 body 极小，抬上限无副作用；handler 内仍有逐项 5MB / 500 项校验兜底。
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
@@ -1109,7 +1116,7 @@ async fn list_violations(
     Json(serde_json::json!({ "total": total, "items": items }))
 }
 
-/// GET /api/templates：预设文案全量 28 项（key/label/value=生效值/default/modified）。
+/// GET /api/templates：预设文案全量 29 项（key/label/value=生效值/default/modified）。
 async fn list_templates(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
     let items = crate::chat::replies::list(&state.store);
     Json(serde_json::json!({ "items": items }))
@@ -1134,6 +1141,273 @@ async fn put_template(
         .find(|i| i.key == key)
         .ok_or((axum::http::StatusCode::NOT_FOUND, "未知模板".into()))?;
     Ok(Json(item))
+}
+
+// ---------- Z 轮：AI 娘人设系统（Schema v2 / Big Five 编译器 / 预设 / 重生成） ----------
+
+/// Z 轮：PersonaProfile Schema v2 校验（越界 → 400 逐字段）。
+/// 纯结构校验（serde 宽松字符串），运行时零改动（编译输出 persona.md）。
+fn validate_persona_profile(v: &serde_json::Value) -> Result<(), String> {
+    // version / entry_point
+    if v["version"].as_str() != Some("1.0") {
+        return Err("version 必须为 \"1.0\"".into());
+    }
+    let ep = v["entry_point"].as_str().unwrap_or("");
+    if !matches!(ep, "persona" | "tag_cards" | "quiz" | "mbti" | "preset") {
+        return Err("entry_point 必须为 persona/tag_cards/quiz/mbti/preset".into());
+    }
+    // descriptor_tags ≤8 项每项 1..=12 字
+    let tags: Vec<&str> = v["descriptor_tags"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    if tags.len() > 8 {
+        return Err("descriptor_tags 至多 8 项".into());
+    }
+    for t in &tags {
+        let n = t.chars().count();
+        if n == 0 || n > 12 {
+            return Err(format!("标签 {t} 需 1~12 字（实际 {n}）"));
+        }
+    }
+    // big_five 五维 0..=100 整数
+    let dims = [
+        ("openness", "开放性"), ("conscientiousness", "尽责性"),
+        ("extraversion", "外向性"), ("agreeableness", "宜人性"), ("neuroticism", "神经质"),
+    ];
+    for (k, label) in dims {
+        let b = v["big_five"][k]
+            .as_i64()
+            .ok_or_else(|| format!("big_five.{label} 需为整数"))?;
+        if !(0..=100).contains(&b) {
+            return Err(format!("big_five.{label} 需 0..=100（实际 {b}）"));
+        }
+    }
+    // interests ≤8 项每项 ≤10 字；values ≤5 项每项 ≤10 字
+    for (key, label, max) in [("interests", "兴趣", 8usize), ("values", "价值观", 5usize)] {
+        let items: Vec<&str> = v[key]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        if items.len() > max {
+            return Err(format!("{label} 至多 {max} 项"));
+        }
+        for it in &items {
+            if it.chars().count() > 10 {
+                return Err(format!("{label} 项 \"{it}\" 需 ≤10 字"));
+            }
+        }
+    }
+    // persona_card 四字段长度限制
+    let card = &v["persona_card"];
+    if let Some(n) = card["backstory"].as_str().map(|s| s.chars().count()).filter(|&n| n > 500) {
+        return Err(format!("backstory 需 ≤500 字（实际 {n} 字）"));
+    }
+    if card["speech_style"].as_str().is_some_and(|s| s.chars().count() > 200) {
+        return Err("speech_style 需 ≤200 字".into());
+    }
+    if let Some(arr) = card["catchphrase"].as_array() {
+        if arr.len() > 5 {
+            return Err("catchphrase 至多 5 条".into());
+        }
+        for c in arr.iter().filter_map(|x| x.as_str()) {
+            if c.chars().count() > 30 {
+                return Err(format!("口头禅 \"{c}\" 需 ≤30 字"));
+            }
+        }
+    }
+    if card["first_message"].as_str().is_some_and(|s| s.chars().count() > 100) {
+        return Err("first_message 需 ≤100 字".into());
+    }
+    // mood_baseline（预留）：0..=1 三标量
+    if let Some(mb) = v["mood_baseline"].as_object() {
+        for k in ["pleasure", "arousal", "dominance"] {
+            if let Some(x) = mb.get(k).and_then(|x| x.as_f64()).filter(|x| !(0.0..=1.0).contains(x)) {
+                return Err(format!("mood_baseline.{k} 需 0..=1（实际 {x}）"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Z 轮：预设卡目录解析（同 resolve_web_dir 模式；严禁 embed）。
+fn personas_presets_dir() -> std::path::PathBuf {
+    if let Some(d) = std::env::var("YUWO_PERSONA_PRESETS_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return std::path::PathBuf::from(d);
+    }
+    // exe 上溯三级：target/debug/yuwo-server → server/ → 项目根
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1) {
+            if anc.file_name().map(|f| f == "server").unwrap_or(false) {
+                return anc.join("..").join("personas").join("presets");
+            }
+        }
+    }
+    // 回退 cwd 相对
+    std::path::PathBuf::from("personas/presets")
+}
+
+/// GET /api/persona_profile：当前档案 + 编译产物 + persona.md 全文。
+async fn get_persona_profile(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let profile = state.policies.read_persona_profile_json();
+    let compiled = crate::chat::persona_compiler::compile_profile(&profile);
+    let persona_md = state.policies.read_persona();
+    Json(serde_json::json!({ "profile": profile, "compiled": compiled, "persona_md": persona_md }))
+}
+
+/// PUT /api/persona_profile {"profile"}：校验 → 落盘 → 返回含 compiled（不触碰 persona.md）。
+async fn put_persona_profile(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let profile = &body["profile"];
+    if profile.is_null() {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "缺少 profile".into()));
+    }
+    validate_persona_profile(profile).map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+    state
+        .policies
+        .write_persona_profile_json(profile)
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let compiled = crate::chat::persona_compiler::compile_profile(profile);
+    Ok(Json(serde_json::json!({ "ok": true, "profile": profile, "compiled": compiled })))
+}
+
+/// POST /api/persona_profile/preview {"profile"}：编译（不落盘；滑条实时预览）。
+async fn persona_profile_preview(
+    State(_state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let profile = &body["profile"];
+    if profile.is_null() {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "缺少 profile".into()));
+    }
+    validate_persona_profile(profile).map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+    let compiled = crate::chat::persona_compiler::compile_profile(profile);
+    Ok(Json(serde_json::json!({ "compiled": compiled })))
+}
+
+/// POST /api/persona_profile/apply：compile → 旧 persona.md 先写 .bak → 覆盖 persona.md。
+async fn persona_profile_apply(
+    State(state): State<std::sync::Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let profile = state.policies.read_persona_profile_json();
+    let compiled = crate::chat::persona_compiler::compile_profile(&profile);
+    let persona_path = state.policies.persona_path_for_bak();
+    // 备份：旧文件存在且不为空 → .bak（防丢生命线）
+    let backed_up = match std::fs::read_to_string(&persona_path) {
+        Ok(old) if !old.trim().is_empty() => {
+            std::fs::write(format!("{}.bak", persona_path.display()), &old)
+                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!(".bak 备份失败: {e}")))?;
+            true
+        }
+        _ => false,
+    };
+    state
+        .policies
+        .write_persona(&compiled)
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "persona_md": compiled,
+        "backed_up": backed_up,
+    })))
+}
+
+/// POST /api/persona_profile/regenerate：单次 LLM 生成 personaCard 草稿 JSON（清洗+解析；不落盘）。
+async fn persona_profile_regenerate(
+    State(state): State<std::sync::Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let llm = match &*state.llm.read().await {
+        Some(l) => l.clone(),
+        None => return Err((axum::http::StatusCode::BAD_REQUEST, "LLM 未配置".into())),
+    };
+    let profile = state.policies.read_persona_profile_json();
+    let summary = serde_json::json!({
+        "tags": profile["descriptor_tags"],
+        "big_five": profile["big_five"],
+        "interests": profile["interests"],
+        "values": profile["values"],
+    });
+    let sys = "你是个人设写手。依据用户 JSON 摘要生成中文 AI 娘人格卡草稿 JSON，字段：backstory（100~200 字中文背景）、speech_style（说话方式一句）、catchphrase（3 条口头禅）、first_message（开场白一句）。口语化、与标签一致。只输出 JSON，不要解释。";
+    let user = serde_json::to_string(&summary).unwrap_or_default();
+    let messages = [
+        crate::chat::llm::ChatTurn { role: "system", content: sys.into() },
+        crate::chat::llm::ChatTurn { role: "user", content: user },
+    ];
+    let draft_raw = llm.complete(&messages).await.map_err(|e| (axum::http::StatusCode::BAD_REQUEST, format!("LLM 调用失败: {e}")))?;
+    let cfg = state.cfg.read().await.clone();
+    let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
+    let cleaned = state.policies.read_cleaning().apply(&draft_raw, &secrets);
+    // 提取首个 JSON 对象（宽容：剥前后解释文字）
+    let json_str = {
+        let start = cleaned.find('{').ok_or((axum::http::StatusCode::BAD_REQUEST, "输出无 JSON（垃圾）".into()))?;
+        let end = cleaned.rfind('}').ok_or((axum::http::StatusCode::BAD_REQUEST, "输出无 JSON（垃圾）".into()))?;
+        cleaned[start..=end].to_string()
+    };
+    let draft: serde_json::Value = serde_json::from_str(&json_str)
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, format!("JSON 解析失败: {e}")))?;
+    // 字段长度约束（与 Schema 一致；越界截断不报错）
+    let cap = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let mut out = serde_json::json!({
+        "backstory": cap(draft["backstory"].as_str().unwrap_or(""), 500),
+        "speech_style": cap(draft["speech_style"].as_str().unwrap_or(""), 200),
+    });
+    let cps: Vec<String> = draft["catchphrase"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str()).map(|c| cap(c, 30)).collect())
+        .unwrap_or_default();
+    out["catchphrase"] = serde_json::json!(cps.iter().take(5).collect::<Vec<_>>());
+    out["first_message"] = serde_json::json!(cap(draft["first_message"].as_str().unwrap_or(""), 100));
+    Ok(Json(serde_json::json!({ "draft": out })))
+}
+
+/// GET /api/persona_presets：4 张预设卡清单（运行时读盘，不嵌入）。
+async fn get_persona_presets(State(_state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let dir = personas_presets_dir();
+    let mut items = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            items.push(serde_json::json!({
+                "id": p.file_stem().and_then(|x| x.to_str()).unwrap_or(""),
+                "preset_persona": v["preset_persona"].as_str().unwrap_or(""),
+                "descriptor_tags": v["descriptor_tags"],
+                "summary": v["persona_card"]["backstory"].as_str().map(|s| s.chars().take(40).collect::<String>()).unwrap_or_default(),
+            }));
+        }
+    }
+    Json(serde_json::json!({ "items": items }))
+}
+
+/// POST /api/persona_presets/{id}：读预设写 persona_profile.json（entry_point=preset；不自动 apply）。
+async fn load_persona_preset(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let path = personas_presets_dir().join(format!("{id}.json"));
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| (axum::http::StatusCode::NOT_FOUND, format!("预设 {id} 不存在: {}", path.display())))?;
+    let mut profile: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, format!("预设 JSON 非法: {e}")))?;
+    profile["entry_point"] = serde_json::json!("preset");
+    validate_persona_profile(&profile).map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+    state
+        .policies
+        .write_persona_profile_json(&profile)
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let compiled = crate::chat::persona_compiler::compile_profile(&profile);
+    // 预设卡只写档案，不自动 apply（面板手动确认）
+    Ok(Json(serde_json::json!({ "ok": true, "compiled": compiled })))
 }
 
 /// POST /api/image/test {"prompt"}：用当前配置生成（不发送 QQ）。prompt 1..=100 字。
@@ -2687,16 +2961,16 @@ mod tests {
 
     #[tokio::test]
     async fn templates_endpoints_list_save_reset_bounds() {
-        // GATE-R2：list 全 28 项默认 modified=false；PUT 自定义 → modified=true 且 GET 反映；PUT 空串 → 回默认；未知 key / 501 字 → 400
+        // GATE-R2：list 全 29 项默认 modified=false；PUT 自定义 → modified=true 且 GET 反映；PUT 空串 → 回默认；未知 key / 501 字 → 400
         let state = test_state().await;
         let base = serve(Arc::clone(&state)).await;
         let client = reqwest::Client::new();
-        // list：28 项、全默认、modified 全 false
+        // list：29 项、全默认、modified 全 false
         let body: serde_json::Value = reqwest::get(format!("{base}/api/templates")).await.unwrap().json().await.unwrap();
         let items = body["items"].as_array().unwrap();
-        assert_eq!(items.len(), 28, "注册表 28 项");
+        assert_eq!(items.len(), 29, "注册表 29 项");
         let keys: Vec<&str> = items.iter().map(|x| x["key"].as_str().unwrap()).collect();
-        assert!(keys.contains(&"tpl.mod.remind") && keys.contains(&"tpl.help") && keys.contains(&"tpl.meme.list"));
+        assert!(keys.contains(&"tpl.mod.remind") && keys.contains(&"tpl.help") && keys.contains(&"tpl.meme.list") && keys.contains(&"tpl.tool.phase2fail"));
         assert!(items.iter().all(|x| x["modified"] == false), "未自定义应全 modified=false");
         // 自定义 tpl.mod.remind
         let r: serde_json::Value = client.put(format!("{base}/api/templates"))
@@ -3796,5 +4070,63 @@ mod tests {
         let row = rows.iter().find(|x| x.hash == h1).unwrap();
         assert_eq!(row.attempts, 0, "非 429 不触发退避重试");
         assert!(row.error.contains("未绑定"), "error 应为引导错误: {}", row.error);
+    }
+
+    // ---------- Z 轮：PersonaProfile Schema v2 纯校验 ----------
+
+    fn valid_profile() -> serde_json::Value {
+        serde_json::json!({
+            "version": "1.0",
+            "entry_point": "persona",
+            "descriptor_tags": ["话痨", "淡定"],
+            "preset_persona": null,
+            "big_five": { "openness": 60, "conscientiousness": 40, "extraversion": 80, "agreeableness": 20, "neuroticism": 100 },
+            "interests": ["睡觉"],
+            "values": ["舒服"],
+            "persona_card": { "backstory": "一条鲸鱼娘。", "speech_style": "拖长音。", "catchphrase": ["别催"], "first_message": "嗷。" },
+            "mood_baseline": null,
+            "visuals": null
+        })
+    }
+
+    #[test]
+    fn persona_profile_valid_passes() {
+        assert!(validate_persona_profile(&valid_profile()).is_ok());
+    }
+
+    #[test]
+    fn persona_profile_rejects_bad_version_and_entry() {
+        let mut p = valid_profile();
+        p["version"] = serde_json::json!("2.0");
+        assert!(validate_persona_profile(&p).is_err());
+        let mut p2 = valid_profile();
+        p2["entry_point"] = serde_json::json!("wizard");
+        assert!(validate_persona_profile(&p2).is_err());
+    }
+
+    #[test]
+    fn persona_profile_rejects_bad_big_five() {
+        let mut p = valid_profile();
+        p["big_five"]["openness"] = serde_json::json!(101);
+        assert!(validate_persona_profile(&p).is_err());
+        let mut p2 = valid_profile();
+        p2["big_five"]["openness"] = serde_json::json!("high");
+        assert!(validate_persona_profile(&p2).is_err(), "非整数维度应拒");
+        let mut p3 = valid_profile();
+        p3["big_five"]["openness"] = serde_json::json!(-1);
+        assert!(validate_persona_profile(&p3).is_err());
+    }
+
+    #[test]
+    fn persona_profile_rejects_overlong_fields() {
+        let mut p = valid_profile();
+        p["descriptor_tags"].as_array_mut().unwrap().push(serde_json::json!("a".repeat(13)));
+        assert!(validate_persona_profile(&p).is_err(), "13 字标签应拒");
+        let mut p2 = valid_profile();
+        p2["persona_card"]["backstory"] = serde_json::json!("字".repeat(501));
+        assert!(validate_persona_profile(&p2).is_err(), "501 字 backstory 应拒");
+        let mut p3 = valid_profile();
+        p3["mood_baseline"] = serde_json::json!({ "pleasure": 1.5 });
+        assert!(validate_persona_profile(&p3).is_err(), "mood 越界应拒");
     }
 }
