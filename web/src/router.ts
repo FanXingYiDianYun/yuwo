@@ -16,6 +16,7 @@ import ProactiveView from './views/ProactiveView.vue'
 import BilibiliView from './views/BilibiliView.vue'
 import GroupAdminView from './views/GroupAdminView.vue'
 import ImageView from './views/ImageView.vue'
+import ToolsView from './views/ToolsView.vue'
 import TextsView from './views/TextsView.vue'
 
 export const router = createRouter({
@@ -35,6 +36,7 @@ export const router = createRouter({
     // 平台
     { path: '/platform/bilibili', component: BilibiliView },
     { path: '/platform/groupadmin', component: GroupAdminView },
+    { path: '/platform/tools', component: ToolsView },
     // 系统
     { path: '/system/connection', component: ConnectionView },
     { path: '/system/model', component: ModelView },

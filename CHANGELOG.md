@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Tool bus（工具总线：bash 安全壳（白名单逐字匹配/危险模式拒绝/审计日志）与 Order 工具（draw/sing/meme）经 [[bash:…]]/[[tool:…]] 标记两段式接入对话，结果回注后生成最终回复，默认关闭；Tool bus: a bash sandbox (verbatim whitelist match, dangerous-pattern rejection, audit log) plus Order tools (draw/sing/meme) invoked in-conversation via [[bash:…]]/[[tool:…]] markers — two-phase, results fed back before the final reply; off by default）
+
 ## [0.2.0-beta.1] - 2026-12-02
 
 ### Added

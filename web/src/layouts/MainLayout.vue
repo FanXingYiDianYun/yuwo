@@ -4,7 +4,7 @@ import { RouterView, useRoute } from 'vue-router'
 import {
   Activity, BarChart3, Boxes, CircleUser, Cpu, FolderHeart,
   Image as ImageIcon, KeyRound, MessageSquare, Mic, Moon, ScrollText,
-  ShieldCheck, SlidersHorizontal, Sun, Type, Users, Waypoints,
+  ShieldCheck, SlidersHorizontal, Sun, Type, Users, Waypoints, Wrench,
 } from 'lucide-vue-next'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import StatusDot from '../components/StatusDot.vue'
@@ -76,6 +76,7 @@ const nav: NavGroup[] = [
     items: [
       { label: 'B站', to: '/platform/bilibili', icon: Cpu },
       { label: '群管', to: '/platform/groupadmin', icon: ShieldCheck },
+      { label: '工具总线', to: '/platform/tools', icon: Wrench },
     ],
   },
   {
