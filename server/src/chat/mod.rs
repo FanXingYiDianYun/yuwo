@@ -11,6 +11,7 @@ pub mod reply;
 pub mod replies;
 pub mod reply_window;
 pub mod session;
+pub mod tools;
 pub mod tts;
 pub mod tts_route;
 pub mod vision;

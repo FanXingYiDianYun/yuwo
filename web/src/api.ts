@@ -53,6 +53,9 @@ export interface ConfigView {
   llm_stream_enabled: boolean
   chat_voice_probability: number
   tts_style_default: string
+  bush_enabled: boolean
+  bush_allowed_users: string
+  order_tools_enabled: boolean
 }
 
 export interface ConfigPatch {
@@ -90,6 +93,9 @@ export interface ConfigPatch {
   llm_stream_enabled?: boolean
   chat_voice_probability?: number
   tts_style_default?: string
+  bush_enabled?: boolean
+  bush_allowed_users?: string
+  order_tools_enabled?: boolean
 }
 
 export interface AccessLogEntry {
@@ -580,6 +586,47 @@ export function deleteKeyword(id: number): Promise<{ ok: boolean }> {
 
 export function getViolations(limit = 50, offset = 0): Promise<{ total: number; items: ViolationEntry[] }> {
   return request<{ total: number; items: ViolationEntry[] }>(`/violations?limit=${limit}&offset=${offset}`)
+}
+
+// ---------- 工具总线（Y 轮） ----------
+
+export interface BushRule {
+  id: number
+  tokens: string
+  note: string
+  created_at: number
+}
+
+export interface ToolLogRow {
+  id: number
+  chat_id: string
+  sender: string
+  tool: string
+  target: string
+  allowed: boolean
+  exit_code: number | null
+  output: string
+  created_at: number
+}
+
+export function getBushRules(): Promise<{ items: BushRule[] }> {
+  return request<{ items: BushRule[] }>('/tools/bush')
+}
+
+export function addBushRule(tokens: string, note: string): Promise<{ ok: boolean; id?: number; error?: string }> {
+  return request<{ ok: boolean; id?: number; error?: string }>('/tools/bush', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tokens, note }),
+  })
+}
+
+export function deleteBushRule(id: number): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(`/tools/bush/${id}`, { method: 'DELETE' })
+}
+
+export function getToolLog(limit = 50): Promise<{ items: ToolLogRow[] }> {
+  return request<{ items: ToolLogRow[] }>(`/tools/log?limit=${limit}`)
 }
 
 export interface TemplateItem {

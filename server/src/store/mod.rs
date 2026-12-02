@@ -142,6 +142,32 @@ fn migrate(conn: &Connection) -> Result<(), anyhow::Error> {
              COMMIT;",
         )?;
     }
+    if version < 9 {
+        // Y 轮：工具总线——bash 安全壳白名单 + 工具审计日志
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS bush_allowlist(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 tokens TEXT NOT NULL,
+                 note TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS tool_log(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 chat_id TEXT NOT NULL,
+                 sender TEXT NOT NULL,
+                 tool TEXT NOT NULL,
+                 target TEXT NOT NULL DEFAULT '',
+                 allowed INTEGER NOT NULL,
+                 exit_code INTEGER,
+                 output TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_tool_log_created ON tool_log(created_at, id);
+             PRAGMA user_version = 9;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -177,6 +203,29 @@ pub struct LabelTaskRow {
     pub error: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Y 轮：bash 白名单条目（面板列表；tokens = 空格分词的完整命令，逐字匹配对象）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BushRule {
+    pub id: i64,
+    pub tokens: String,
+    pub note: String,
+    pub created_at: i64,
+}
+
+/// Y 轮：工具审计日志行（面板列表；exit_code 仅 bash 有值，Order 工具为 None）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ToolLogRow {
+    pub id: i64,
+    pub chat_id: String,
+    pub sender: String,
+    pub tool: String,
+    pub target: String,
+    pub allowed: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub created_at: i64,
 }
 
 impl ConfigRepo {
@@ -460,6 +509,107 @@ impl ConfigRepo {
         )
         .map(|n| n > 0)
         .unwrap_or(false)
+    }
+
+    // ---------- Y 轮：工具总线（bash 白名单 + 工具审计日志） ----------
+
+    /// 插入 bash 白名单条目；返回新行 id。
+    pub fn bush_add(&self, tokens: &str, note: &str, now: i64) -> i64 {
+        let Ok(conn) = self.conn.lock() else { return -1 };
+        match conn.execute(
+            "INSERT INTO bush_allowlist(tokens, note, created_at) VALUES(?1, ?2, ?3)",
+            [tokens, note, now.to_string().as_str()],
+        ) {
+            Ok(_) => conn.last_insert_rowid(),
+            Err(_) => -1,
+        }
+    }
+
+    /// 白名单全部条目（id 升序；面板展示与执行侧逐字匹配源）。
+    pub fn bush_list(&self) -> Vec<BushRule> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let mut stmt = match conn.prepare("SELECT id, tokens, note, created_at FROM bush_allowlist ORDER BY id ASC") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok(BushRule {
+                id: r.get(0)?,
+                tokens: r.get(1)?,
+                note: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        });
+        rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// 删除白名单条目；存在则 true。
+    pub fn bush_delete(&self, id: i64) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute("DELETE FROM bush_allowlist WHERE id = ?1", [id.to_string().as_str()])
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    /// 白名单 tokens 列表（执行侧逐字匹配用）。
+    pub fn bush_all(&self) -> Vec<String> {
+        self.bush_list().into_iter().map(|r| r.tokens).collect()
+    }
+
+    /// 写入一条工具审计日志（allowed=1 放行执行；exit_code 仅 bash 有值，Order 传 None）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_insert(
+        &self,
+        chat_id: &str,
+        sender: &str,
+        tool: &str,
+        target: &str,
+        allowed: bool,
+        exit_code: Option<i32>,
+        output: &str,
+        now: i64,
+    ) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "INSERT INTO tool_log(chat_id, sender, tool, target, allowed, exit_code, output, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                chat_id,
+                sender,
+                tool,
+                target,
+                if allowed { 1i64 } else { 0 },
+                exit_code.map(|c| c as i64),
+                output,
+                now,
+            ],
+        );
+    }
+
+    /// 最近工具审计日志（created_at 倒序，同刻 id 倒序；面板列表）。
+    pub fn tool_list_recent(&self, limit: usize) -> Vec<ToolLogRow> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let mut stmt = match conn.prepare(
+            "SELECT id, chat_id, sender, tool, target, allowed, exit_code, output, created_at
+             FROM tool_log ORDER BY created_at DESC, id DESC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([limit.to_string()], |r| {
+            Ok(ToolLogRow {
+                id: r.get(0)?,
+                chat_id: r.get(1)?,
+                sender: r.get(2)?,
+                tool: r.get(3)?,
+                target: r.get(4)?,
+                allowed: r.get::<_, i64>(5)? == 1,
+                exit_code: r.get::<_, Option<i64>>(6)?.map(|v| v as i32),
+                output: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        });
+        rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
     /// 使用计数 +1（面板展示留后续）。
@@ -1174,7 +1324,7 @@ mod tests {
         // 幂等迁移
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8);
+        assert_eq!(v, 9);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1211,7 +1361,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8, "open 后应迁移至 v8");
+        assert_eq!(v, 9, "open 后应迁移至 v9");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1305,7 +1455,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8, "open 后应迁移至 v8");
+        assert_eq!(v, 9, "open 后应迁移至 v9");
         // memories 表可写
         assert!(repo.memory_insert("x", "c2c:U", 1.0, 1, 3000));
         std::fs::remove_dir_all(&dir).ok();
@@ -1395,7 +1545,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8, "v3 旧库应升级到 v8");
+        assert_eq!(v, 9, "v3 旧库应升级到 v9");
         // proactive_log 可写可查
         repo.proactive_insert("c2c:U1", "hello", "sent", 123);
         assert_eq!(repo.proactive_count("c2c:U1", 0, 1000), 1);
@@ -1421,7 +1571,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8, "v4 旧库应升级到 v8");
+        assert_eq!(v, 9, "v4 旧库应升级到 v9");
         // person_memories 可写
         assert!(repo.person_insert("自称测试", "U1", 1.0, 123));
         assert_eq!(repo.person_count(), 1);
@@ -1520,7 +1670,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8, "v5 旧库应升级到 v8");
+        assert_eq!(v, 9, "v5 旧库应升级到 v9");
         // 两张新表可写
         assert!(repo.keyword_insert("", "p", "r", 1) > 0);
         repo.violation_insert("c2c:U1", "U1", "w", "remind", 1);
@@ -1548,7 +1698,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 8, "v6 旧库应升级到 v8");
+            assert_eq!(v, 9, "v6 旧库应升级到 v9");
         }
         // 旧行 description 默认空串
         repo.sticker_insert("h1", "png", 10, "c2c:U1", "U1", 1);
@@ -1645,13 +1795,78 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 8, "v7 旧库应升级到 v8");
+            assert_eq!(v, 9, "v7 旧库应升级到 v9");
         }
         // 队列表可写
         assert!(repo.label_enqueue("h1", 100));
         assert_eq!(repo.label_stats().0, 1, "1 条 pending");
         repo.label_finish(repo.label_pop_next(101).unwrap().id, 102);
         assert_eq!(repo.label_stats().3, 1, "1 条 done");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_v8_to_v9_creates_bush_and_tool_log() {
+        // 手工建 v8 库（无 bush_allowlist / tool_log）→ open 升级 v9 → 两表可写
+        let dir = std::env::temp_dir().join(format!("yuwo-mig89-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("yuwo.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE stickers(content_hash TEXT PRIMARY KEY, ext TEXT NOT NULL, bytes INTEGER NOT NULL, chat_id TEXT NOT NULL, sender TEXT NOT NULL, first_seen INTEGER NOT NULL, use_count INTEGER NOT NULL DEFAULT 0, description TEXT NOT NULL DEFAULT '');
+                 CREATE TABLE label_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        }
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        {
+            let conn = open(dir.to_str().unwrap()).unwrap();
+            let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(v, 9, "v8 旧库应升级到 v9");
+        }
+        // bush_allowlist 可写
+        let id = repo.bush_add("echo hi", "note", 1000);
+        assert!(id > 0);
+        assert_eq!(repo.bush_all(), vec!["echo hi".to_string()]);
+        // tool_log 可写（bash 有 exit_code，Order 为 None）
+        repo.tool_insert("c2c:O", "O", "bash", "echo hi", true, Some(0), "hi", 1001);
+        repo.tool_insert("c2c:O", "O", "draw", "a cat", true, None, "ok", 1002);
+        let rows = repo.tool_list_recent(10);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].tool, "draw", "倒序：最新在前");
+        assert_eq!(rows[0].exit_code, None, "Order 工具无 exit_code");
+        assert_eq!(rows[1].tool, "bash");
+        assert_eq!(rows[1].exit_code, Some(0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bush_crud_and_tool_log_order() {
+        let dir = std::env::temp_dir().join(format!("yuwo-bush-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        assert!(repo.bush_list().is_empty());
+        let id1 = repo.bush_add("free -h", "内存", 1000);
+        let id2 = repo.bush_add("echo yuwo-ok", "冒烟", 1001);
+        assert!(id1 < id2);
+        let rules = repo.bush_list();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].tokens, "free -h", "id 升序");
+        assert_eq!(rules[1].note, "冒烟");
+        assert!(repo.bush_delete(id1));
+        assert_eq!(repo.bush_all(), vec!["echo yuwo-ok".to_string()]);
+        assert!(!repo.bush_delete(99999), "不存在 → false");
+        // tool_log 倒序 + 分页
+        for i in 0..5 {
+            repo.tool_insert("c2c:O", "O", "bash", &format!("cmd{i}"), true, Some(0), "out", 1000 + i);
+        }
+        let recent = repo.tool_list_recent(3);
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[0].target, "cmd4", "最新在前");
+        assert_eq!(recent[2].target, "cmd2", "最近 3 条");
         std::fs::remove_dir_all(&dir).ok();
     }
 

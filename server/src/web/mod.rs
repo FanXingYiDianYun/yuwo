@@ -66,6 +66,12 @@ pub struct ConfigView {
     pub llm_stream_enabled: bool,
     pub chat_voice_probability: i64,
     pub tts_style_default: String,
+    /// Y 轮：bash 安全壳（bush）工具总开关。
+    pub bush_enabled: bool,
+    /// Y 轮：允许使用 bash 工具的成员 openid（逗号分隔；空 = 仅 owner）。
+    pub bush_allowed_users: String,
+    /// Y 轮：Order 应用工具（draw/sing/meme）总开关。
+    pub order_tools_enabled: bool,
 }
 
 /// PUT /api/config 请求体（各字段均可选）。
@@ -139,6 +145,12 @@ pub struct ConfigPatch {
     pub chat_voice_probability: Option<i64>,
     #[serde(default)]
     pub tts_style_default: Option<String>,
+    #[serde(default)]
+    pub bush_enabled: Option<bool>,
+    #[serde(default)]
+    pub bush_allowed_users: Option<String>,
+    #[serde(default)]
+    pub order_tools_enabled: Option<bool>,
 }
 
 /// 静态目录锚定（F-G4）：
@@ -232,7 +244,11 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/providers/export", get(export_providers))
         .route("/api/providers/import", post(import_providers))
         .route("/api/providers/{id}/test", post(test_provider))
+        .route("/api/tools/bush", get(list_bush).post(add_bush))
+        .route("/api/tools/bush/{id}", axum::routing::delete(delete_bush))
+        .route("/api/tools/log", get(tool_log))
         .route("/api/keywords", get(list_keywords).post(add_keyword))
+        // 工具总线（Y 轮）API：bash 白名单 CRUD + 工具审计日志（handler 定义见下方 tools 区）
         .route("/api/keywords/{id}/enabled", put(keyword_enabled))
         .route("/api/keywords/{id}", axum::routing::delete(delete_keyword))
         .route("/api/violations", get(list_violations))
@@ -350,6 +366,9 @@ fn config_view(cfg: &crate::config::Config) -> ConfigView {
         llm_stream_enabled: cfg.llm_stream_enabled,
         chat_voice_probability: cfg.chat_voice_probability,
         tts_style_default: cfg.tts_style_default.clone(),
+        bush_enabled: cfg.bush_enabled,
+        bush_allowed_users: cfg.bush_allowed_users.clone(),
+        order_tools_enabled: cfg.order_tools_enabled,
     }
 }
 
@@ -500,9 +519,19 @@ async fn put_config(
     if let Some(v) = patch.tts_style_default {
         next.tts_style_default = v.trim().to_string();
     }
+    // Y 轮：工具总线三字段（trim 直写；开关透传）
+    if let Some(v) = patch.bush_enabled {
+        next.bush_enabled = v;
+    }
+    if let Some(v) = &patch.bush_allowed_users {
+        next.bush_allowed_users = v.trim().to_string();
+    }
+    if let Some(v) = patch.order_tools_enabled {
+        next.order_tools_enabled = v;
+    }
 
     // 写 repo（secret 写入本地 SQLite，与 .env 同级风险，可接受）
-    let repo_pairs: [(&str, String); 34] = [
+    let repo_pairs: [(&str, String); 37] = [
         ("app_id", next.app_id.clone()),
         ("app_secret", next.app_secret.clone()),
         ("llm_base_url", next.llm_base_url.clone()),
@@ -537,6 +566,9 @@ async fn put_config(
         ("llm_stream_enabled", next.llm_stream_enabled.to_string()),
         ("chat_voice_probability", next.chat_voice_probability.to_string()),
         ("tts_style_default", next.tts_style_default.clone()),
+        ("bush_enabled", next.bush_enabled.to_string()),
+        ("bush_allowed_users", next.bush_allowed_users.clone()),
+        ("order_tools_enabled", next.order_tools_enabled.to_string()),
     ];
     for (k, v) in &repo_pairs {
         if let Err(e) = state.store.set(k, v) {
@@ -1025,6 +1057,45 @@ async fn delete_keyword(
     axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": state.store.keyword_delete(id) }))
+}
+
+// ---------- Y 轮：工具总线（bash 白名单 + 审计日志）API ----------
+
+/// GET /api/tools/bush → 白名单条目列表。
+async fn list_bush(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "items": state.store.bush_list() }))
+}
+
+/// POST /api/tools/bush {"tokens","note"}：deny_check 校验（元字符/特权名/引号/超 token 四类 → 400）后插入。
+async fn add_bush(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let tokens = body["tokens"].as_str().unwrap_or("").trim();
+    let note = body["note"].as_str().unwrap_or("").trim();
+    // 保存侧校验（单一来源 = tools::deny_check；与执行侧双保险同源）
+    if let Err(reason) = crate::chat::tools::deny_check(tokens) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, reason));
+    }
+    let id = state.store.bush_add(tokens, note, crate::chat::memory::now_secs());
+    Ok(Json(serde_json::json!({ "ok": id > 0, "id": id })))
+}
+
+/// DELETE /api/tools/bush/{id}。
+async fn delete_bush(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": state.store.bush_delete(id) }))
+}
+
+/// GET /api/tools/log?limit= → 最近工具审计日志。
+async fn tool_log(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).min(500);
+    Json(serde_json::json!({ "items": state.store.tool_list_recent(limit) }))
 }
 
 /// GET /api/violations?limit=&offset=：违规记录列表。
@@ -1748,6 +1819,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
         sticker_collect_enabled: true,
         };
         let modules = crate::modules::ModuleRegistry::new(
@@ -3545,6 +3619,74 @@ mod tests {
             .json(&serde_json::json!({ "chat_voice_probability": -5 }))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(r["chat_voice_probability"], 0, "下越界 clamp 0");
+    }
+
+    #[tokio::test]
+    async fn config_tool_bus_three_fields_roundtrip() {
+        // GATE-Y4：三字段默认全关（零漂移）；put 热更 + repo 落库 + 回读。
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        let cfg: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(cfg["bush_enabled"], false, "默认关");
+        assert_eq!(cfg["bush_allowed_users"], "");
+        assert_eq!(cfg["order_tools_enabled"], false, "默认关");
+        let r: serde_json::Value = client.put(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "bush_enabled": true, "bush_allowed_users": " U1 , U2 ", "order_tools_enabled": true }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["bush_enabled"], true);
+        // 外层 trim（" U1 , U2 " → "U1 , U2"）；消费侧按逗号拆分并逐元素 trim（hub run_tool 内），语义不变
+        assert_eq!(r["bush_allowed_users"], "U1 , U2", "外层 trim 落库");
+        assert_eq!(r["order_tools_enabled"], true);
+        let c = state.cfg.read().await.clone();
+        assert!(c.bush_enabled && c.order_tools_enabled, "AppState 热更");
+        assert_eq!(state.store.get("bush_enabled").as_deref(), Some("true"), "repo 落库");
+    }
+
+    #[tokio::test]
+    async fn tools_bush_api_crud_and_deny() {
+        // GATE-Y4：bush CRUD + deny_check 四类 400（元字符/特权名/引号/超 token）+ log 列表。
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // 正常插入
+        let r: serde_json::Value = client.post(format!("{base}/api/tools/bush"))
+            .json(&serde_json::json!({ "tokens": "echo yuwo-ok", "note": "冒烟" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "合法命令应插入: {r}");
+        let id: i64 = r["id"].as_i64().unwrap();
+        assert!(id > 0);
+        // 四类 400（元字符/特权名/引号/超 token）
+        let cases: Vec<String> = vec![
+            "echo a;b".into(),
+            "sudo ls".into(),
+            "echo \"x\"".into(),
+            (0..9).map(|i| format!("t{i}")).collect::<Vec<_>>().join(" "),
+        ];
+        for tokens in &cases {
+            let resp = client.post(format!("{base}/api/tools/bush"))
+                .json(&serde_json::json!({ "tokens": tokens }))
+                .send().await.unwrap();
+            assert_eq!(resp.status(), 400, "应 400: {tokens}");
+        }
+        // 列表回读
+        let g: serde_json::Value = client.get(format!("{base}/api/tools/bush")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(g["items"].as_array().unwrap().len(), 1, "仅 1 条合法");
+        assert_eq!(g["items"][0]["tokens"], "echo yuwo-ok");
+        // 删除
+        let d: serde_json::Value = client.delete(format!("{base}/api/tools/bush/{id}")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(d["ok"], true);
+        let g: serde_json::Value = client.get(format!("{base}/api/tools/bush")).send().await.unwrap().json().await.unwrap();
+        assert!(g["items"].as_array().unwrap().is_empty(), "删除后空");
+        // log：手工插 2 行 → 倒序回读
+        state.store.tool_insert("c2c:O", "O", "bash", "echo hi", true, Some(0), "hi", 1000);
+        state.store.tool_insert("c2c:O", "O", "draw", "a cat", true, None, "ok", 1001);
+        let l: serde_json::Value = client.get(format!("{base}/api/tools/log?limit=5")).send().await.unwrap().json().await.unwrap();
+        let items = l["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["tool"], "draw", "倒序最新在前");
+        assert!(items[0]["exit_code"].is_null(), "Order 工具 exit_code null");
+        assert_eq!(items[1]["exit_code"], 0);
     }
 
     #[tokio::test]

@@ -78,6 +78,12 @@ pub struct Config {
     pub chat_voice_probability: i64,
     /// X 轮：语音风格指令默认值（/voice、面板测试、聊天语音的兜底；空 = 无）
     pub tts_style_default: String,
+    /// Y 轮：bash 安全壳（bush）工具总开关（默认 false；true 时白名单内命令可经 [[bash:…]] 执行）
+    pub bush_enabled: bool,
+    /// Y 轮：允许使用 bash 工具的成员 openid（逗号分隔；空 = 仅 owner；群聊永远无 bash）
+    pub bush_allowed_users: String,
+    /// Y 轮：Order 应用工具（draw/sing/meme）总开关（默认 false；true 时可经 [[tool:…]] 调用）
+    pub order_tools_enabled: bool,
 }
 
 impl Config {
@@ -142,6 +148,9 @@ impl Config {
                 .unwrap_or(0)
                 .clamp(0, 100),
             tts_style_default: std::env::var("YUWO_TTS_STYLE").unwrap_or_default(),
+            bush_enabled: std::env::var("YUWO_BUSH_ENABLED").ok().map(|v| v == "true").unwrap_or(false),
+            bush_allowed_users: std::env::var("YUWO_BUSH_USERS").unwrap_or_default(),
+            order_tools_enabled: std::env::var("YUWO_ORDER_TOOLS").ok().map(|v| v == "true").unwrap_or(false),
         }
     }
 
@@ -338,6 +347,23 @@ impl Config {
             .get("tts_style_default")
             .or_else(|| std::env::var("YUWO_TTS_STYLE").ok())
             .unwrap_or_default();
+        // Y 轮：bash 安全壳总开关（repo > env > 默认 false）
+        let bush_enabled = match repo.get("bush_enabled").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("YUWO_BUSH_ENABLED").ok().map(|v| v == "true").unwrap_or(false),
+        };
+        // Y 轮：bash 允许用户（repo > env > 默认空；逗号分隔）
+        let bush_allowed_users = repo
+            .get("bush_allowed_users")
+            .or_else(|| std::env::var("YUWO_BUSH_USERS").ok())
+            .unwrap_or_default();
+        // Y 轮：Order 工具总开关（repo > env > 默认 false）
+        let order_tools_enabled = match repo.get("order_tools_enabled").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("YUWO_ORDER_TOOLS").ok().map(|v| v == "true").unwrap_or(false),
+        };
         Config {
             app_id: pick("app_id", &env.app_id, ""),
             app_secret: pick("app_secret", &env.app_secret, ""),
@@ -375,6 +401,9 @@ impl Config {
             llm_stream_enabled,
             chat_voice_probability,
             tts_style_default,
+            bush_enabled,
+            bush_allowed_users,
+            order_tools_enabled,
         }
     }
 
@@ -427,6 +456,9 @@ impl fmt::Debug for Config {
             .field("llm_stream_enabled", &self.llm_stream_enabled)
             .field("chat_voice_probability", &self.chat_voice_probability)
             .field("tts_style_default", &self.tts_style_default)
+            .field("bush_enabled", &self.bush_enabled)
+            .field("bush_allowed_users", &self.bush_allowed_users)
+            .field("order_tools_enabled", &self.order_tools_enabled)
             .finish()
     }
 }
@@ -435,7 +467,7 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {}, quiet_enabled: {}, quiet_start: {}, quiet_end: {}, sticker_catalog_enabled: {}, sticker_autolabel_enabled: {}, sticker_catalog_probability: {}, sticker_label_retry_forever: {}, llm_stream_enabled: {}, chat_voice_probability: {}, tts_style_default: {} }}",
+            "Config {{ app_id: {}, app_secret: <redacted len={}>, listen_addr: {}, data_dir: {}, llm_base_url: {}, llm_api_key: <redacted len={}>, llm_model: {}, owner_openid: {}, allow_groups: {}, allow_private: {}, master_enabled: {}, trial_mode: {}, sticker_collect_enabled: {}, memory_extract_enabled: {}, voice_enabled: {}, voice_voice: {}, voice_rate: {}, image_gen_enabled: {}, image_gen_base_url: {}, image_gen_model: {}, image_gen_size: {}, group_admin_enabled: {}, forbidden_words: <redacted len={}>, group_punish_mode: {}, mute_duration_secs: {}, mute_cooldown_secs: {}, quiet_enabled: {}, quiet_start: {}, quiet_end: {}, sticker_catalog_enabled: {}, sticker_autolabel_enabled: {}, sticker_catalog_probability: {}, sticker_label_retry_forever: {}, llm_stream_enabled: {}, chat_voice_probability: {}, tts_style_default: {}, bush_enabled: {}, bush_allowed_users: {}, order_tools_enabled: {} }}",
             self.app_id,
             self.app_secret.len(),
             self.listen_addr,
@@ -471,7 +503,10 @@ impl fmt::Display for Config {
             self.sticker_label_retry_forever,
             self.llm_stream_enabled,
             self.chat_voice_probability,
-            self.tts_style_default
+            self.tts_style_default,
+            self.bush_enabled,
+            self.bush_allowed_users,
+            self.order_tools_enabled
         )
     }
 }
@@ -519,6 +554,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
         };
         let s = format!("{cfg:?}");
         assert!(!s.contains("super-secret-value"), "debug 不应含明文 secret: {s}");
@@ -568,6 +606,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
         };
         assert!(!mk("", "k").has_credentials());
         assert!(mk("s", "k").has_credentials());
@@ -618,6 +659,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
         };
         // repo 为空：全部回退 env
         let c = Config::effective(&repo, &env);
@@ -691,6 +735,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
         };
         // repo 未写 → 默认（autolabel/retry_forever 默认 false；probability 默认 100）
         let c = Config::effective(&repo, &env);

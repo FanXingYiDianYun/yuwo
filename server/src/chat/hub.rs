@@ -9,6 +9,7 @@ use crate::chat::llm::{ChatTurn, LlmClient, LlmError};
 use crate::chat::reply::parse_reply;
 use crate::chat::memory::{build_system, mood_line};
 use crate::chat::session::{ChatId, ChatMessage, Role};
+use crate::chat::tools::{PendingMedia, ToolRequest};
 use crate::gateway::events::DispatchEvent;
 use crate::modules::{CommandAction, ModuleRegistry};
 use crate::state::{AccessLogEntry, AppState};
@@ -252,7 +253,34 @@ impl Hub {
             b
         };
         let recent = session.recent(12).await;
-        let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: build_system(&persona, &boundary, &mood_text, &memory_block, &person_block, &sticker_block) }];
+        // Y 轮：工具总线——按 eligibility 组装工具说明段（默认全关 → 空串零漂移；
+        // 拼到 sticker_block 末尾 = build_system 段序 sticker→persona 之间，零改 build_system）。
+        let is_group_chat = matches!(chat, ChatId::Group(_));
+        let (tool_section, tool_active) = {
+            let c = self.state.cfg.read().await.clone();
+            let bush_on = c.bush_enabled;
+            let order_on = c.order_tools_enabled;
+            // bash 仅 c2c 且 sender ∈ allowed∪{owner}（群聊永远无 bash）
+            let owner = c.owner_openid.clone();
+            let allowed: Vec<String> = c.bush_allowed_users.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            let sender_allowed = !is_group_chat && (sender_openid == owner || allowed.iter().any(|a| a == &sender_openid));
+            let whitelist = if bush_on { self.state.store.bush_all() } else { Vec::new() };
+            let section = crate::chat::tools::tools_system_section(bush_on, sender_allowed, &whitelist, order_on);
+            // 有任一工具可用 → 激活两段式（关闭时零追加零漂移）
+            let active = !section.is_empty();
+            (section, active)
+        };
+        let sticker_block_with_tools = if tool_section.is_empty() {
+            sticker_block
+        } else {
+            let mut b = sticker_block;
+            if !b.is_empty() {
+                b.push_str("\n\n");
+            }
+            b.push_str(&tool_section);
+            b
+        };
+        let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: build_system(&persona, &boundary, &mood_text, &memory_block, &person_block, &sticker_block_with_tools) }];
         for m in recent {
             messages.push(ChatTurn {
                 role: match m.role {
@@ -272,7 +300,7 @@ impl Hub {
             let c = self.state.cfg.read().await;
             !trial && c.voice_enabled && chat_voice_roll(c.chat_voice_probability, now_entropy())
         };
-        let (marker_num, reply_full, sent_count, voice_sent) = if voice_mode {
+        let (marker_num, reply_full, sent_count, voice_sent, tool_sent) = if voice_mode {
             // ===== X 轮：语音气泡（整条回复合成一条语音；失败降级文字；见 handle_voice_reply）=====
             // voice 指令行追加 system 末尾（引导 LLM 首行输出语气标记）
             let mut voice_messages = messages.clone();
@@ -280,7 +308,13 @@ impl Hub {
                 sys.content.push_str("\n\n本轮以语音条回复：第一行只写 [[语气:中文短语]]（如 [[语气:轻快，带点小得意]]），换行后写你要说的话——口语化、短句，像发语音一样自然；不要用 ||| 分条，不要写表情标记。");
             }
             let (n, full, sent, voice_ok) = self.handle_voice_reply(&chat, &llm, &voice_messages).await;
-            (n, full, sent, voice_ok)
+            (n, full, sent, voice_ok, false)
+        } else if tool_active {
+            // ===== Y 轮：工具两段式（trial 时零执行零发送；非 trial 执行 + phase2 回注 + 文字后发媒体）=====
+            let (n, full, sent, t) =
+                self.handle_tool_two_phase(&chat, &llm, &messages, &sender_openid, trial, is_group_chat)
+                    .await;
+            (n, full, sent, false, t)
         } else if trial || !stream_on {
             // ===== 既有非流式路径（W 轮起逐字保留为关闭分支；H-G1 清洗先于拆条红线在此路径不变）=====
             let reply_text = match llm.complete(&messages).await {
@@ -293,6 +327,8 @@ impl Hub {
                     return; // user 消息已留 history，允许连续两条 user
                 }
             };
+            // Y 轮：剥离全部工具标记（防幻觉泄漏；对无标记回复零操作，保既有零漂移锚）
+            let reply_text = crate::chat::tools::strip_all_tool_markers(&reply_text);
             // 8.5) 出站清洗（泄漏防护 + 自定义规则），先于拆条一次性执行
             let cfg_view = self.state.cfg.read().await.clone();
             let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
@@ -305,11 +341,11 @@ impl Hub {
                 tracing::info!("[试运行] 拦截 {} 条气泡", bubbles.len());
             }
             let sent_count = if trial { 0 } else { self.send_reply(&chat, &bubbles).await };
-            (marker_num, marker_stripped, sent_count, false)
+            (marker_num, marker_stripped, sent_count, false, false)
         } else {
             // ===== W 轮：SSE 流式早发（首气泡随分条完成即时送达；失败回落边界见方法注释）=====
             let (n, full, sent) = self.stream_early_send(&chat, &llm, &messages).await;
-            (n, full, sent, false)
+            (n, full, sent, false, false)
         };
 
         // T) 表情发送：第 N 项目录表情（与文字共用窗口预算；trial 跳过；窗口不足跳过表情不报错）
@@ -361,6 +397,10 @@ impl Hub {
             // X 轮：语音成功时 chatlog 追加 [voice]（降级路径不含，保达为文本）
             if voice_sent {
                 log_line.push_str("\n[voice]");
+            }
+            // Y 轮：工具执行（trial 模拟或放行成功）时 chatlog 追加 [tool]
+            if tool_sent {
+                log_line.push_str("\n[tool]");
             }
             session.push_history(ChatMessage { role: Role::Assistant, content: reply_full.clone() }).await;
             self.state.chatlog.record_trial(&chat.to_string(), "yuwo", "assistant", &log_line, trial).await;
@@ -903,6 +943,291 @@ impl Hub {
         (marker_num, spoken, sent, false)
     }
 
+    /// Y 轮：工具执行（权限判定 + 白名单逐字匹配 + Order 工具产出待发媒体；试运行零执行）。
+    /// 返回 (tool_result 回注 phase2 的字符串, 待发媒体列表, allowed 权限标志)。
+    /// 所有路径（含拒绝/trial）都写 tool_log 审计（单一来源 = tools::deny_check 双保险）。
+    async fn run_tool(
+        &self,
+        chat: &ChatId,
+        req: &ToolRequest,
+        llm: &LlmClient,
+        sender_openid: &str,
+        trial: bool,
+        is_group: bool,
+    ) -> (String, Vec<PendingMedia>, bool) {
+        let cfg = self.state.cfg.read().await.clone();
+        let now = crate::chat::memory::now_secs();
+        let chat_str = chat.to_string();
+        let (tool_name, target) = match req {
+            ToolRequest::Bash(cmd) => ("bash", cmd.clone()),
+            ToolRequest::Draw(d) => ("draw", d.clone()),
+            ToolRequest::Sing(s) => ("sing", s.clone()),
+            ToolRequest::Meme => ("meme", String::new()),
+        };
+        let target: String = target.chars().take(200).collect();
+
+        // trial：一律不执行（机器副作用 + 计费双防护）；tool_log 记 allowed=0
+        if trial {
+            self.state.store.tool_insert(&chat_str, sender_openid, tool_name, &target, false, None, "试运行模式，工具未执行", now);
+            return ("试运行模式，工具未执行".to_string(), Vec::new(), false);
+        }
+
+        // 权限判定
+        let (allowed, perm_reason) = match req {
+            ToolRequest::Bash(cmd) => {
+                if !cfg.bush_enabled {
+                    (false, "bash 工具未开启".into())
+                } else if is_group {
+                    (false, "群聊不可用 bash".into())
+                } else {
+                    let owner = cfg.owner_openid.clone();
+                    let allowed_users: Vec<String> = cfg
+                        .bush_allowed_users
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if owner.as_str() == sender_openid || allowed_users.iter().any(|u| u.as_str() == sender_openid) {
+                        // 白名单逐字相等 + deny_check 双保险
+                        let whitelist = self.state.store.bush_all();
+                        if whitelist.iter().any(|w| w == cmd) && crate::chat::tools::deny_check(cmd).is_ok() {
+                            (true, String::new())
+                        } else {
+                            (false, format!("不在白名单内: {cmd}"))
+                        }
+                    } else {
+                        (false, "无 bash 权限".into())
+                    }
+                }
+            }
+            _ => {
+                if cfg.order_tools_enabled {
+                    (true, String::new())
+                } else {
+                    (false, "Order 工具未开启".into())
+                }
+            }
+        };
+
+        if !allowed {
+            self.state.store.tool_insert(&chat_str, sender_openid, tool_name, &target, false, None, &perm_reason, now);
+            return ("该工具未开启或无权限".to_string(), Vec::new(), false);
+        }
+
+        // 执行（allowed=true）
+        let (result, pendings, exit_code) = match req {
+            ToolRequest::Bash(cmd) => match crate::chat::tools::exec_bash(cmd).await {
+                Ok((code, out)) => (format!("bash 执行完成：\n{out}"), Vec::new(), Some(code)),
+                Err(e) => (format!("工具执行失败: {e}"), Vec::new(), Some(-1)),
+            },
+            ToolRequest::Draw(desc) => {
+                let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
+                let prompt = self.state.policies.read_cleaning().apply(desc, &secrets);
+                let binding = self.state.store.get("providers.binding.image");
+                let ep = crate::chat::imagegen::resolve_image_endpoint(
+                    &cfg,
+                    &self.state.store.providers_get(),
+                    binding.as_deref(),
+                );
+                match self
+                    .state
+                    .imagegen
+                    .generate(&ep.base_url, &ep.api_key, &ep.model, &prompt, &cfg.image_gen_size)
+                    .await
+                {
+                    Ok(bytes) => (
+                        "生图成功，图片将在回复后发送".to_string(),
+                        vec![PendingMedia { file_type: 1, bytes, filename: "draw.png".into() }],
+                        None,
+                    ),
+                    Err(e) => (
+                        format!("生图失败: {}", e.chars().take(200).collect::<String>()),
+                        Vec::new(),
+                        None,
+                    ),
+                }
+            }
+            ToolRequest::Sing(theme) => {
+                // 歌词生成（在主路径 LLM permit 下，不重复 acquire；计入调用计数）
+                let ly_messages = [
+                    ChatTurn {
+                        role: "system",
+                        content: "你是歌词作者。根据用户给的主题写一段中文歌词：6 到 10 行，每行一句，不要标题、不要序号、不要任何解释，只输出歌词正文。".into(),
+                    },
+                    ChatTurn { role: "user", content: theme.to_string() },
+                ];
+                let lyrics = match llm.complete(&ly_messages).await {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.state
+                            .store
+                            .tool_insert(&chat_str, sender_openid, tool_name, &target, true, None, "歌词生成失败，无法念唱", now);
+                        return ("歌词生成失败，无法念唱".to_string(), Vec::new(), true);
+                    }
+                };
+                let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
+                let cleaned = self.state.policies.read_cleaning().apply(&lyrics, &secrets);
+                let lines: Vec<&str> = cleaned
+                    .lines()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .take(SING_MAX_LINES)
+                    .collect();
+                const RATES: [&str; 4] = ["+0%", "+10%", "-5%", "+15%"];
+                let mut pendings = Vec::new();
+                for (i, line) in lines.iter().enumerate() {
+                    let rate = RATES[i % RATES.len()];
+                    if let Ok(bytes) = crate::chat::tts_route::synthesize_routed(&self.state, line, rate).await {
+                        pendings.push(PendingMedia { file_type: 3, bytes, filename: "sing.mp3".into() });
+                    }
+                }
+                if pendings.is_empty() {
+                    ("念唱生成失败，无音频".to_string(), Vec::new(), None)
+                } else {
+                    ("念唱就绪，音频将在回复后发送".to_string(), pendings, None)
+                }
+            }
+            ToolRequest::Meme => {
+                let Some(meta) = self.state.store.sticker_random() else {
+                    self.state
+                        .store
+                        .tool_insert(&chat_str, sender_openid, tool_name, &target, true, None, "没有可用表情包", now);
+                    return ("没有可用表情包".to_string(), Vec::new(), true);
+                };
+                let data_dir = cfg.data_dir.clone();
+                let file_name = format!("{}.{}", meta.content_hash, meta.ext);
+                let path = std::path::Path::new(&data_dir).join("stickers").join(&file_name);
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        self.state.store.sticker_bump_use(&meta.content_hash);
+                        (
+                            "随机选了一张表情包，将在回复后发送".to_string(),
+                            vec![PendingMedia { file_type: 1, bytes, filename: file_name }],
+                            None,
+                        )
+                    }
+                    Err(e) => {
+                        self.state
+                            .store
+                            .tool_insert(&chat_str, sender_openid, tool_name, &target, true, None, "表情包读取失败", now);
+                        return (format!("表情包读取失败: {e}"), Vec::new(), true);
+                    }
+                }
+            }
+        };
+
+        let out_brief: String = result.chars().take(500).collect();
+        self.state
+            .store
+            .tool_insert(&chat_str, sender_openid, tool_name, &target, true, exit_code, &out_brief, now);
+        (result, pendings, true)
+    }
+
+    /// Y 轮：发送单个待发媒体（upload + 窗口 + send；窗口耗尽 warn 跳过不报错）。
+    async fn send_one_media(&self, chat: &ChatId, pm: &PendingMedia) -> bool {
+        match crate::api::media::upload_media(&self.state.rest, chat, pm.file_type, &pm.bytes, &pm.filename).await {
+            Ok(file_info) => {
+                if let Some((msg_id, seq)) = self.state.windows.acquire(chat).await {
+                    match crate::api::media::send_media(&self.state.rest, chat, &file_info, &msg_id, seq).await {
+                        Ok(_) => true,
+                        Err(e) => {
+                            tracing::warn!("工具媒体发送失败: {e}");
+                            false
+                        }
+                    }
+                } else {
+                    tracing::warn!("被动回复窗口耗尽，跳过工具媒体");
+                    false
+                }
+            }
+            Err(e) => {
+                tracing::warn!("工具媒体上传失败: {e}");
+                false
+            }
+        }
+    }
+
+    /// Y 轮：工具两段式（phase1 取标记 → run_tool → 结果回注 → phase2 生成最终回复 → 文字后发媒体）。
+    /// 无标记时回落既有单段路径（零漂移锚）；返回 (marker_num, reply_full, sent_count, tool_sent)。
+    async fn handle_tool_two_phase(
+        &self,
+        chat: &ChatId,
+        llm: &LlmClient,
+        messages: &[ChatTurn],
+        sender_openid: &str,
+        trial: bool,
+        is_group: bool,
+    ) -> (Option<u32>, String, usize, bool) {
+        let phase1 = match llm.complete(messages).await {
+            Ok(t) => t,
+            Err(e) => {
+                match &e {
+                    LlmError::NotConfigured => tracing::warn!("LLM 未配置，不回复"),
+                    other => tracing::warn!("LLM 调用失败: {other}"),
+                }
+                return (None, String::new(), 0, false);
+            }
+        };
+
+        let cfg_view = self.state.cfg.read().await.clone();
+        let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
+        let cleaning = self.state.policies.read_cleaning();
+
+        let marker = crate::chat::tools::extract_tool_marker(&phase1);
+        let Some(req) = marker else {
+            // 无工具标记：回落既有单段（剥标记 → 清洗 → 表情标记 → 拆条 → 发送；LLM 恰 1 次）
+            let cleaned = cleaning.apply(&crate::chat::tools::strip_all_tool_markers(&phase1), &secrets);
+            let (mn, stripped) = extract_sticker_marker(&cleaned);
+            let bubbles = parse_reply(&stripped);
+            let sent = if trial { 0 } else { self.send_reply(chat, &bubbles).await };
+            return (mn, stripped, sent, false);
+        };
+
+        // 有标记：执行（或 trial 模拟）→ 结果回注 → phase2
+        let (tool_result, pendings, allowed) =
+            self.run_tool(chat, &req, llm, sender_openid, trial, is_group).await;
+
+        let mut p2: Vec<ChatTurn> = messages.to_vec();
+        p2.push(ChatTurn { role: "assistant", content: phase1.clone() });
+        p2.push(ChatTurn {
+            role: "user",
+            content: format!(
+                "工具执行结果：\n{tool_result}\n\n请基于以上结果给出最终回复；不要再输出任何工具标记。"
+            ),
+        });
+
+        // phase2：再出现任何工具标记一律剥离（无递归）；Err → 固定文案 + 照发 pending 媒体
+        let final_text = match llm.complete(&p2).await {
+            Ok(t) => {
+                let cleaned = cleaning.apply(&crate::chat::tools::strip_all_tool_markers(&t), &secrets);
+                let (_, stripped) = extract_sticker_marker(&cleaned);
+                stripped
+            }
+            Err(e) => {
+                tracing::warn!("工具 phase2 LLM 失败，固定文案降级: {e}");
+                "工具已执行，但生成回复失败".to_string()
+            }
+        };
+
+        let sent_count = if trial {
+            0 // 试运行不真实发送（文本与媒体都不发）
+        } else {
+            let bubbles = parse_reply(&final_text);
+            let n = self.send_reply(chat, &bubbles).await;
+            // 媒体永远在全部文字之后（与表情同型；共享窗口；耗尽 warn 跳过）
+            for pm in &pendings {
+                if self.send_one_media(chat, pm).await {
+                    self.state.stats.set(|s| s.messages_sent += 1);
+                }
+            }
+            n
+        };
+
+        // [tool]：trial 标记模拟（行含 [tool]）；非 trial 仅 allowed=1 追加
+        let tool_sent = if trial { true } else { allowed };
+        (None, final_text, sent_count, tool_sent)
+    }
+
     /// W 轮：SSE 流式早发（§5.2）。
     /// 早发证明：气泡随 `|||` 分条完成即时送达（首条从"全文生成完"提前到"第一分条完成"）。
     /// 回落边界：complete_stream 前置失败（Err / 首帧超时）且尚未发出任何气泡 → 回落既有非流式 complete 一次；
@@ -1135,6 +1460,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
         sticker_collect_enabled: true,
         };
         // V 轮实质修复：modules_dir 原为共享 /tmp/yuwo-hub-modules-dir（父目录 /tmp），
@@ -1309,6 +1637,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1428,6 +1759,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
         sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1552,6 +1886,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1675,6 +2012,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -1939,6 +2279,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
             sticker_collect_enabled: true,
         };
         let modules = ModuleRegistry::new(Arc::clone(&store), dir.join("modules"));
@@ -2171,6 +2514,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
             sticker_collect_enabled: true,
         };
         let tokens = Arc::new(crate::gateway::token::AccessTokenManager::new("a".into(), "b".into()));
@@ -4566,6 +4912,466 @@ mod tests {
         }
         assert_eq!(super::bubble_delay_ms(0), 300);
         assert_eq!(super::bubble_delay_ms(900), 1200);
+    }
+
+    // ---------- Y 轮：工具总线两段式 e2e ----------
+
+    /// Y 轮：内容感知 LLM mock（phase1/phase2/歌词 分流）+ files/messages/images 合并。
+    /// 返回 (llm_base, send_base, images_addr, llm_seen, files_seen, sent)。
+    async fn spawn_two_phase_mocks(
+        phase1: &str,
+        phase2: &str,
+        lyric: Option<&str>,
+    ) -> (
+        String,
+        String,
+        String,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        use axum::routing::post;
+        let phase1 = phase1.to_string();
+        let phase2 = phase2.to_string();
+        let lyric = lyric.map(str::to_string);
+        let llm_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let llm_seen2 = Arc::clone(&llm_seen);
+        let llm_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&llm_seen2);
+                let p1 = phase1.clone();
+                let p2 = phase2.clone();
+                let ly = lyric.clone();
+                async move {
+                    let sys = body["messages"]
+                        .as_array()
+                        .and_then(|m| m.first())
+                        .and_then(|s| s["content"].as_str())
+                        .unwrap_or("");
+                    seen.lock().unwrap().push(body.clone());
+                    if sys.contains("记忆提取器") {
+                        return Json(serde_json::json!({ "choices": [{ "message": { "content": "{\"memories\":[],\"person\":[],\"mood\":{\"valence\":0.0,\"energy\":0.5}}" } }] }));
+                    }
+                    if sys.contains("歌词作者") {
+                        return Json(serde_json::json!({ "choices": [{ "message": { "content": ly.unwrap_or_default() } }] }));
+                    }
+                    let last = body["messages"]
+                        .as_array()
+                        .and_then(|m| m.last())
+                        .and_then(|x| x["content"].as_str())
+                        .unwrap_or("");
+                    let reply = if last.contains("工具执行结果") { p2 } else { p1 };
+                    Json(serde_json::json!({ "choices": [{ "message": { "content": reply } }] }))
+                }
+            }),
+        );
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(llm_listener, llm_app).await.unwrap() });
+
+        let files_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let fu = Arc::clone(&files_seen);
+        let mu = Arc::clone(&sent);
+        let mg = Arc::clone(&sent);
+        let fg = Arc::clone(&files_seen);
+        let send_app = Router::new()
+            .route(
+                "/v2/users/{openid}/files",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let s = fu;
+                    async move {
+                        s.lock().unwrap().push(body);
+                        Json(serde_json::json!({ "file_info": "VFI1", "file_uuid": "u1", "ttl": 3600 }))
+                    }
+                }),
+            )
+            .route(
+                "/v2/users/{openid}/messages",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let s = mu;
+                    async move {
+                        s.lock().unwrap().push(body);
+                        Json(serde_json::json!({ "id": "x" }))
+                    }
+                }),
+            )
+            .route(
+                "/v2/groups/{openid}/messages",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let s = mg;
+                    async move {
+                        s.lock().unwrap().push(body);
+                        Json(serde_json::json!({ "id": "x" }))
+                    }
+                }),
+            )
+            .route(
+                "/v2/groups/{openid}/files",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let s = fg;
+                    async move {
+                        s.lock().unwrap().push(body);
+                        Json(serde_json::json!({ "file_info": "VFI1", "file_uuid": "u1", "ttl": 3600 }))
+                    }
+                }),
+            );
+        let send_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let send_addr = send_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(send_listener, send_app).await.unwrap() });
+
+        // images mock：b64 固定字节（draw 工具产出）
+        let images_app = Router::new().route(
+            "/v1/images/generations",
+            post(move |Json(_body): Json<serde_json::Value>| {
+                async move {
+                    Json(serde_json::json!({
+                        "data": [ { "b64_json": base64::engine::general_purpose::STANDARD.encode(b"fake-draw-png") } ]
+                    }))
+                }
+            }),
+        );
+        let images_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let images_addr = images_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(images_listener, images_app).await.unwrap() });
+
+        (
+            format!("http://{llm_addr}"),
+            format!("http://{send_addr}"),
+            format!("http://{images_addr}"),
+            llm_seen,
+            files_seen,
+            sent,
+        )
+    }
+
+    /// 过滤 LLM 调用（排除记忆提取器与歌词作者），用于计数主对话调用。
+    fn main_llm_calls(seen: &std::sync::MutexGuard<'_, Vec<serde_json::Value>>) -> Vec<serde_json::Value> {
+        seen
+            .iter()
+            .filter(|b| {
+                let sys = b["messages"]
+                    .as_array()
+                    .and_then(|m| m.first())
+                    .and_then(|s| s["content"].as_str())
+                    .unwrap_or("");
+                !sys.contains("记忆提取器") && !sys.contains("歌词作者")
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn hub_bash_two_phase_e2e() {
+        // GATE-Y2/Y3：bush_enabled + 白名单 "echo yuwo-ok" → owner c2c →
+        // phase1 [[bash:echo yuwo-ok]] → 执行 exit=0 → 结果回注 → phase2 引结果 → 1 条含 yuwo-ok；
+        // tool_log 1 行 allowed=1 exit=0 output 含 yuwo-ok；chatlog [tool]；主 LLM 恰 2 次。
+        crate::logging::init();
+        let (llm_base, send_base, _img, llm_seen, _files, sent) =
+            spawn_two_phase_mocks("[[bash:echo yuwo-ok]]", "结果来了：yuwo-ok", None).await;
+        let dir = std::env::temp_dir().join(format!("yuwo-tool-bash-{}", std::process::id()));
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
+        {
+            let mut c = state.cfg.write().await;
+            c.bush_enabled = true;
+            c.memory_extract_enabled = false; // 排除后台提取干扰调用计数
+        }
+        state.store.bush_add("echo yuwo-ok", "冒烟", 1000);
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "帮我跑 echo yuwo-ok"));
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !sent.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1, "恰 1 条文字气泡: {sends:?}");
+        assert!(sends[0]["content"].as_str().unwrap().contains("yuwo-ok"), "phase2 引用结果: {sends:?}");
+        drop(sends);
+        let calls = main_llm_calls(&llm_seen.lock().unwrap());
+        assert_eq!(calls.len(), 2, "主对话 LLM 恰 phase1+phase2 共 2 次");
+        let log = state.store.tool_list_recent(10);
+        assert_eq!(log.len(), 1, "tool_log 1 行");
+        assert_eq!(log[0].tool, "bash");
+        assert!(log[0].allowed, "allowed=1");
+        assert_eq!(log[0].exit_code, Some(0), "echo exit 0");
+        assert!(log[0].output.contains("yuwo-ok"), "output 含结果: {:?}", log[0].output);
+        // chatlog [tool]
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let chatlog = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(chatlog.contains("[tool]"), "chatlog 应含 [tool]: {chatlog}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_bash_not_in_whitelist_denied() {
+        // 白名单无 "ls -la" → allowed=0、无进程执行；phase2 照常 → 发 1 条。
+        crate::logging::init();
+        let (llm_base, send_base, _img, _llm_seen, _files, sent) =
+            spawn_two_phase_mocks("[[bash:ls -la]]", "没有权限执行这个命令", None).await;
+        let dir = std::env::temp_dir().join(format!("yuwo-tool-bash-deny-{}", std::process::id()));
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
+        {
+            let mut c = state.cfg.write().await;
+            c.bush_enabled = true;
+            c.memory_extract_enabled = false;
+        }
+        state.store.bush_add("echo yuwo-ok", "x", 1000); // 故意不加 ls -la
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "列出目录"));
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !sent.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1, "拒绝也 phase2 回注 → 发 1 条");
+        let log = state.store.tool_list_recent(10);
+        assert_eq!(log.len(), 1);
+        assert!(!log[0].allowed, "白名单外 allowed=0");
+        assert!(log[0].exit_code.is_none(), "拒绝无 exit_code");
+        assert!(log[0].output.contains("白名单"), "output 说明原因: {:?}", log[0].output);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_bash_group_denied() {
+        // 群聊永远无 bash：order 开（使 tool_active）+ 白名单有命令，群内 [[bash:…]] → allowed=0。
+        crate::logging::init();
+        let (llm_base, send_base, _img, _llm_seen, _files, sent) =
+            spawn_two_phase_mocks("[[bash:echo yuwo-ok]]", "群里不能跑命令", None).await;
+        let dir = std::env::temp_dir().join(format!("yuwo-tool-bash-group-{}", std::process::id()));
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
+        {
+            // apply_config 同步 access 策略（群放行须进 AccessPolicy，光写 cfg 不同步）
+            let prev = state.cfg.read().await.clone();
+            let mut next = prev.clone();
+            next.bush_enabled = true;
+            next.order_tools_enabled = true; // 使 section 非空 → tool_active（群内 bash 仍被拒）
+            next.allow_groups = "G1".into();
+            next.memory_extract_enabled = false;
+            state.apply_config(next, &prev).await;
+        }
+        state.store.bush_add("echo yuwo-ok", "x", 1000);
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::group_tests::group_event("m1", "G1", "O", "跑一下命令"));
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !sent.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        let log = state.store.tool_list_recent(10);
+        assert_eq!(log.len(), 1, "tool_log 1 行");
+        assert_eq!(log[0].tool, "bash");
+        assert!(!log[0].allowed, "群聊 bash allowed=0");
+        assert!(log[0].output.contains("群聊"), "原因含群聊: {:?}", log[0].output);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_tool_draw_e2e() {
+        // order on + images mock → phase1 [[tool:draw:一只猫]] → 生图 → phase2 "画好啦" →
+        // 文字 1 条 + 图片 1 条（msg_type=7，file_data 为 mock 字节）；prompt 出站脱敏锚。
+        crate::logging::init();
+        let (llm_base, send_base, img_addr, _llm_seen, files_seen, sent) =
+            spawn_two_phase_mocks("[[tool:draw:一只猫]]", "画好啦", None).await;
+        let dir = std::env::temp_dir().join(format!("yuwo-tool-draw-{}", std::process::id()));
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
+        {
+            let mut c = state.cfg.write().await;
+            c.order_tools_enabled = true;
+            c.image_gen_base_url = img_addr;
+            c.memory_extract_enabled = false;
+        }
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "画一只在雨里的猫"));
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if sent.lock().unwrap().len() >= 2 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        let sends = sent.lock().unwrap();
+        let text_sends: Vec<_> = sends.iter().filter(|b| b["msg_type"] == 0).collect();
+        let media_sends: Vec<_> = sends.iter().filter(|b| b["msg_type"] == 7).collect();
+        assert_eq!(text_sends.len(), 1, "文字气泡 1 条");
+        assert_eq!(media_sends.len(), 1, "图片媒体 1 条");
+        assert_eq!(text_sends[0]["content"], "画好啦");
+        // 顺序：文字先（seq 小）媒体后；且图片文件数据为 mock 字节
+        let up = files_seen.lock().unwrap();
+        assert_eq!(up.len(), 1, "1 次图片上传");
+        assert_eq!(up[0]["file_type"], 1, "图片 file_type=1");
+        let b64 = up[0]["file_data"].as_str().unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        assert_eq!(decoded, b"fake-draw-png".to_vec(), "图片出站为 mock 字节");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_tool_sing_e2e() {
+        // phase1 [[tool:sing:雨]] → 歌词 mock 2 行 → 文字 1 条 + 语音 2 条（file_type=3）；主 LLM = phase1+歌词+phase2 = 3。
+        crate::logging::init();
+        let (llm_base, send_base, _img, llm_seen, _files, sent) =
+            spawn_two_phase_mocks("[[tool:sing:雨]]", "唱好啦", Some("第一行歌词\n第二行歌词")).await;
+        let dir = std::env::temp_dir().join(format!("yuwo-tool-sing-{}", std::process::id()));
+        let synth = Arc::new(VoiceFakeSynth::new(false));
+        let (state, modules) =
+            test_state_full(dir.clone(), llm_base, send_base, false, Some(Arc::clone(&synth) as _)).await;
+        {
+            let mut c = state.cfg.write().await;
+            c.order_tools_enabled = true;
+            c.memory_extract_enabled = false;
+        }
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "唱一首雨的歌"));
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if sent.lock().unwrap().len() >= 3 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        let sends = sent.lock().unwrap();
+        let text_sends: Vec<_> = sends.iter().filter(|b| b["msg_type"] == 0).collect();
+        let media_sends: Vec<_> = sends.iter().filter(|b| b["msg_type"] == 7).collect();
+        assert_eq!(text_sends.len(), 1, "文字气泡 1 条");
+        assert_eq!(media_sends.len(), 2, "语音 2 条（歌词 2 行）");
+        for m in &media_sends {
+            assert_eq!(m["msg_type"], 7);
+        }
+        // 语音合成恰 2 次
+        let synth_calls = synth.calls.lock().unwrap();
+        assert_eq!(synth_calls.len(), 2, "TTS 合成 2 次: {synth_calls:?}");
+        // LLM 总调用 = phase1 + 歌词 + phase2 = 3（任务书 §5.4）
+        let all = {
+            let guard = llm_seen.lock().unwrap();
+            guard
+                .iter()
+                .filter(|b| {
+                    let sys = b["messages"]
+                        .as_array()
+                        .and_then(|m| m.first())
+                        .and_then(|s| s["content"].as_str())
+                        .unwrap_or("");
+                    !sys.contains("记忆提取器")
+                })
+                .count()
+        };
+        assert_eq!(all, 3, "LLM 总调用 = phase1 + 歌词 + phase2 = 3");
+        // 主对话（不含歌词生成）= phase1 + phase2 = 2
+        let main = main_llm_calls(&llm_seen.lock().unwrap());
+        assert_eq!(main.len(), 2, "主对话 LLM 恰 2 次");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_tools_off_strips_marker() {
+        // 全关（bush/order 默认 false）+ LLM 幻觉输出 [[bash:…]] → 单段路径剥离标记、发"你好"；
+        // 无 tool_log；主 LLM 1 次（零漂移锚）。
+        crate::logging::init();
+        let (llm_base, send_base, _img, llm_seen, _files, sent) =
+            spawn_two_phase_mocks("[[bash:echo x]]你好", "不应出现", None).await;
+        let dir = std::env::temp_dir().join(format!("yuwo-tool-off-{}", std::process::id()));
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
+        {
+            let mut c = state.cfg.write().await;
+            c.memory_extract_enabled = false;
+        }
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "你好"));
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !sent.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        let sends = sent.lock().unwrap();
+        assert_eq!(sends.len(), 1, "单段发 1 条");
+        assert_eq!(sends[0]["content"].as_str().unwrap(), "你好", "幻觉标记被剥离: {sends:?}");
+        drop(sends);
+        assert!(state.store.tool_list_recent(10).is_empty(), "全关无 tool_log");
+        let calls = main_llm_calls(&llm_seen.lock().unwrap());
+        assert_eq!(calls.len(), 1, "零漂移：主 LLM 恰 1 次");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_tools_trial_no_exec() {
+        // trial + 白名单 → 工具零执行（0 进程）0 发送；tool_log allowed=0 output 含"试运行"；chatlog trial [tool]。
+        crate::logging::init();
+        let (llm_base, send_base, _img, _llm_seen, _files, sent) =
+            spawn_two_phase_mocks("[[bash:echo yuwo-ok]]", "结果来了：yuwo-ok", None).await;
+        let dir = std::env::temp_dir().join(format!("yuwo-tool-trial-{}", std::process::id()));
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, true, None).await; // trial=true
+        {
+            let mut c = state.cfg.write().await;
+            c.bush_enabled = true;
+            c.memory_extract_enabled = false;
+        }
+        state.store.bush_add("echo yuwo-ok", "x", 1000);
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::tests::c2c_event("m1", "跑一下"));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+
+        assert!(sent.lock().unwrap().is_empty(), "trial 零发送");
+        let log = state.store.tool_list_recent(10);
+        assert_eq!(log.len(), 1, "trial 也写 tool_log");
+        assert!(!log[0].allowed, "trial allowed=0");
+        assert!(log[0].output.contains("试运行"), "output 含试运行: {:?}", log[0].output);
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let chatlog = std::fs::read_to_string(dir.join("chatlog").join(format!("{day}.jsonl"))).unwrap_or_default();
+        assert!(chatlog.contains("[tool]") && chatlog.contains("\"trial\":true"), "chatlog trial [tool]: {chatlog}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // ---------- V 轮：目录注入概率 + TTS 多供应商路由 ----------

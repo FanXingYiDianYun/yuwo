@@ -443,6 +443,9 @@ mod tests {
             llm_stream_enabled: false,
             chat_voice_probability: 0,
             tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
         }
     }
 
