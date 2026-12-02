@@ -136,7 +136,7 @@ pub enum ToolRequest {
 }
 
 /// 标记正则：[[bash:cmd]] / [[tool:draw:desc]] / [[tool:sing:theme]] / [[tool:meme]]。
-/// 内容 1..=200 字符。取**第一个**匹配。
+/// 内容 1..=200 字符。取**第一个**匹配。用于**执行触发**（严格：仅标准形态放行）。
 fn tool_re() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -144,9 +144,20 @@ fn tool_re() -> &'static regex::Regex {
     })
 }
 
-/// 剥离全文所有工具标记（phase2 与关闭路径防泄漏用）。
+/// 出站防泄漏剥离正则（**宽**）：命中任何「含工具关键词 meme/draw/sing/bash/tool（大小写不敏感）
+/// 的 [[…]] 双括号标记」——既覆盖标准形态 [[tool:meme]]/[[bash:…]，也兜住 LLM 幻觉变体
+/// （如 owner 冒烟发现的 [[meme已发]]）。仅英文工具关键词触发，故合法的中文表情目录
+/// [[表情:N]] 与语气标记 [[语气:…]] 不含这些 ASCII 关键词、绝不会被误剥。
+fn strip_re() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\[\[[^\]]*(?:meme|draw|sing|bash|tool)[^\]]*\]\]").unwrap()
+    })
+}
+
+/// 剥离全文所有工具标记（phase2 与关闭路径防泄漏用；含幻觉变体，双保险见 strip_re 注释）。
 pub fn strip_all_tool_markers(text: &str) -> String {
-    tool_re().replace_all(text, "").to_string()
+    strip_re().replace_all(text, "").to_string()
 }
 
 /// 解析 LLM 回复中的**第一个**工具标记。无标记或畸形 → None。
@@ -276,6 +287,20 @@ mod tests {
         let t = "前 [[bash:echo a]] 中 [[tool:meme]] 后";
         assert_eq!(strip_all_tool_markers(t), "前  中  后");
         assert_eq!(strip_all_tool_markers("无标记"), "无标记");
+    }
+
+    #[test]
+    fn strip_hallucinated_variant_markers() {
+        // owner 冒烟 T3 发现：LLM 幻觉出非标标记 [[meme已发]]（模仿 [[tool:meme]] 风格）混入最终文字。
+        // 出站剥离须兜住此类幻觉变体，同时不误伤合法的表情目录/语气标记。
+        assert_eq!(strip_all_tool_markers("发好啦[[meme已发]]"), "发好啦");
+        assert_eq!(strip_all_tool_markers("画好了[[draw 完成]]"), "画好了");
+        assert_eq!(strip_all_tool_markers("唱完了[[sing ok]]"), "唱完了");
+        // 合法的中文表情目录 / 语气标记不含英文工具关键词 → 绝不误剥
+        assert_eq!(strip_all_tool_markers("看图 [[表情:3]]"), "看图 [[表情:3]]");
+        assert_eq!(strip_all_tool_markers("[[语气:轻快]]\n你好"), "[[语气:轻快]]\n你好");
+        // 纯文字零影响
+        assert_eq!(strip_all_tool_markers("你好呀"), "你好呀");
     }
 
     #[test]
