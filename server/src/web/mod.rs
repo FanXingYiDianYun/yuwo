@@ -982,7 +982,7 @@ async fn test_provider(
             let brief = format!("HTTP {st}");
             Json(serde_json::json!({ "ok": false, "error": brief }))
         }
-        Err(e) => Json(serde_json::json!({ "ok": false, "error": format!("{e}") })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
     }
 }
 

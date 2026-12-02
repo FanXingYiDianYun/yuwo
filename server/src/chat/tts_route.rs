@@ -72,7 +72,8 @@ pub fn rate_to_speed(rate: &str) -> f64 {
 
 /// speed → query 串：f64 格式化后剥除尾随 .0（1.0 → "1"，1.1 → "1.1"；端点对整数/小数 query 形态均接受，T0 实测）。
 fn fmt_speed(speed: f64) -> String {
-    let s = format!("{speed}");
+    // to_string() 与 format!("{speed}") 同为 Display 格式化，剥尾随 .0（1.0 → "1"）
+    let s = speed.to_string();
     s.strip_suffix(".0").map(|x| x.to_string()).unwrap_or(s)
 }
 

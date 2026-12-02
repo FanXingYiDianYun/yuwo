@@ -563,7 +563,7 @@ mod tests {
         assert!(!s.contains("sk-abc123"), "debug 不应含明文 llm key: {s}");
         assert!(s.contains("<redacted len=18>"));
         assert!(s.contains("<redacted len=9>"));
-        let s2 = format!("{cfg}");
+        let s2 = cfg.to_string(); // Display（脱敏格式串）；to_string 等价且避免 useless_format lint
         assert!(!s2.contains("super-secret-value") && !s2.contains("sk-abc123"));
     }
 
