@@ -21,9 +21,9 @@
 
 ## 架构
 
-tokio + axum 单进程：QQ 官方 WebSocket 网关（Access Token 自动刷新 / 心跳 / Resume / 错误码分类重连 / 防风暴护栏）→ 聊天管线（会话管理 / 权限闸 / 被动回复窗口 / LLM / 出站清洗与泄漏防护 / 拆条 / 本地 chatlog）→ 模块内核（内置前缀命令 + 子进程插件 stdio JSON-RPC 协议，崩溃隔离）。状态统一落 SQLite（store v8，含表情打标持久队列）；web 端为 axum 托管的 Vue 3 SPA（18 个管理页）。
+tokio + axum 单进程：QQ 官方 WebSocket 网关（Access Token 自动刷新 / 心跳 / Resume / 错误码分类重连 / 防风暴护栏）→ 聊天管线（会话管理 / 权限闸 / 被动回复窗口 / LLM / 出站清洗与泄漏防护 / 拆条 / 本地 chatlog）→ 模块内核（内置前缀命令 + 子进程插件 stdio JSON-RPC 协议，崩溃隔离）。状态统一落 SQLite（store v9，含表情打标持久队列与工具总线审计表）；web 端为 axum 托管的 Vue 3 SPA（19 个管理页）。
 
-模块清单：`gateway`（网关与凭据）/ `chat hub`（管线与语音·表情分支）/ `modules`（插件协议）/ `store`（SQLite）/ `web`（axum + Vue 面板）。
+模块清单：`gateway`（网关与凭据）/ `chat hub`（管线与语音·表情·工具分支）/ `modules`（插件协议）/ `store`（SQLite）/ `web`（axum + Vue 面板）。
 
 ## 快速开始
 
