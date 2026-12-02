@@ -2,8 +2,15 @@
 
 ## [Unreleased]
 
+## [0.2.0-beta.1] - 2026-12-02
+
 ### Added
 
+- Person memory（人物记忆：按用户跨会话记忆、随提取自动记录、面板管理、注入当前用户后续对话）
+- Long-term memory（长期记忆：每轮对话自动提取（最多 2 条，入库前过泄漏防护）、按会话存储、容量 3000 淘汰、/remember 手动添加、面板搜索/删除）
+- Mood system（心情系统：全局单一状态，随对话更新并按半衰期向基线回归；注入 system 提示词）
+- Voice messaging（语音：/voice 命令 Edge TTS 合成语音条、语音消息按官方转写进入对话）
+- Proactive messaging（主动消息：面板"主动说一句"、月度配额管理器（每会话 4 条/自然月）、发送记录审计）
 - Bilibili link preview（B站链接自动解析：视频信息与直播状态卡片、内置模块可开关）
 - Image generation（生图：/draw 命令、OpenAI 兼容 images 端点（可独立配置或跟随模型端点）、提示词出站泄漏防护、面板测试按钮）
 - Provider management aligned with CC-Switch（供应商管理对齐 CC-Switch：预设库与三类绑定完善、连通性测试、导入导出、解绑跟随链、绑定跨重启持久化）
@@ -14,30 +21,20 @@
 - Sticker library management（表情管理 v2：多选批量删除、导出/导入（base64 内联 JSON，无 zip 新依赖）、hash 去重（重复导入自动跳过））
 - Sticker recognition & bot-picked stickers（表情识别：视觉供应商绑定与表情描述生成（面板单张/批量补全，至多 10 张/次，LLM 输出消毒防目录投毒）、带描述表情入 system 目录（至多 30 张）、机器人可经 [[表情:N]] 标记主动选一张表情发送（后端校验/剥离/连续发送）；Sticker description generation via bound vision provider (panel single/batch ≤10, sanitized LLM output), described stickers injected into system catalog (≤30), bot may pick one sticker per reply via [[表情:N]] markers (validated, stripped, sent)）
 - Human-like pacing（人质感：默认人格卡附加「聊天节奏」段（一次一至三条短消息）、多气泡回复间隔随机 300~1200ms（替代固定 200ms）；Persona default gains a pacing section (1–3 short bubbles per turn), inter-bubble delay randomized 300~1200ms replacing the fixed 200ms）
-- Background sticker labeling（表情打标后台化：SQLite v8 持久队列 label_queue、单 worker 串行消费（同一时刻至多 1 张）、429 二进制退避（2s 起步封顶 60s、连续 5 次放弃）、重启时 running 自动复位 pending（崩溃恢复）；队列面板（状态计数每 10s 轮询 + 最近 50 条明细 + 失败重排 + 待打标/失败行移除）、表情卡片「已标注」对号徽标、描述人工行内编辑（同过消毒，留空清除）、打标系统提示词面板可自定义（专用 kv sticker_label_prompt，worker 每次现读即时生效，留空恢复默认）；Background sticker labeling: SQLite v8 persistent label_queue, single serial worker with binary backoff on 429 (2s base, 60s cap, give up after 5), running tasks reset to pending on restart; queue panel (status counts polled every 10s + recent 50 rows + retry-failed + row removal), labeled badge on sticker cells, inline human description editing (sanitized, empty clears), customizable labeling system prompt (dedicated kv sticker_label_prompt, read live by worker, empty restores default）
+- Background sticker labeling（表情打标后台化：SQLite v8 持久队列 label_queue、单 worker 串行消费（同一时刻至多 1 张）、429 二进制退避（2s 起步封顶 60s、连续 5 次放弃）、重启时 running 自动复位 pending（崩溃恢复）；队列面板（状态计数每 10s 轮询 + 最近 50 条明细 + 失败重排 + 待打标/失败行移除）、表情卡片「已标注」对号徽标、描述人工行内编辑（同过消毒，留空清除）、打标系统提示词面板可自定义（专用 kv sticker_label_prompt，worker 每次现读即时生效，留空恢复默认）；Background sticker labeling: SQLite v8 persistent label_queue, single serial worker with binary backoff on 429 (2s base, 60s cap, give up after 5), running tasks reset to pending on restart; queue panel (status counts polled every 10s + recent 50 rows + retry-failed + row removal), labeled badge on sticker cells, inline human description editing (sanitized, empty clears), customizable labeling system prompt (dedicated kv sticker_label_prompt, read live by worker, empty restores default)）
 - Text-to-speech providers（TTS 多供应商：供应商可标注「支持TTS」，模型页 TTS 绑定可选内置 Edge TTS（默认）或第三方 breezeblue（OpenAI 兼容 /v1/text-to-speech/{voice_id}，xi-api-key 鉴权，speed 走 query 参数、body 仅 text）；音色 ID 面板可自定义（留空用默认音色），/voice 与 /sing 的 rate 档位（+0%/+10%/-5%/+15%）映射为 0.5~2.0 倍速；绑定漂移（供应商删除/未标注）自动回落内置，内置 Edge 路径零漂移；Multiple TTS providers: providers may be flagged supports_tts; the model page binds builtin Edge TTS (default) or a third-party breezeblue endpoint (xi-api-key auth, speed as query param, text-only body); custom voice id (empty = default voice); /voice & /sing rate presets map to 0.5–2.0× speed; stale bindings fall back to builtin with zero drift on the Edge path）
-- Sticker labeling enhancements（打标增强三项：收集与导入自动入队 sticker_autolabel_enabled（仅新插入项触发，去重由队列保证）；表情目录注入概率 sticker_catalog_probability（0~100 默认 100，100 = 恒注入与既往行为零漂移，调低省目录 token 且更像真人偶尔不发）；429 永不放弃 sticker_label_retry_forever（开启后遇限流退避重试直到成功、单次封顶 60s，不再受 5 次上限约束；非 429 错误仍直接判失败）；Labeling enhancements: auto-enqueue newly collected/imported stickers (sticker_autolabel_enabled, new inserts only), catalog injection probability (sticker_catalog_probability 0–100, default 100 = zero drift, lower saves catalog tokens & feels more human), and retry-forever on rate limits (sticker_label_retry_forever: backoff until success with 60s cap, no 5-attempt ceiling; non-429 errors still fail fast）
-- Streaming replies（流式输出：LLM SSE 流式生成、气泡早发、失败自动回落，默认关闭；Streaming replies: LLM SSE streaming generation, early bubble delivery (first bubble sent as soon as its ||| segment completes, instead of after the full reply is generated), automatic fallback to non-streaming on start failure (no fallback after any bubble is sent, preventing duplicates); off by default via llm_stream_enabled, opt-in from the model page panel (实验/experimental)）
+- Sticker labeling enhancements（打标增强三项：收集与导入自动入队 sticker_autolabel_enabled（仅新插入项触发，去重由队列保证）；表情目录注入概率 sticker_catalog_probability（0~100 默认 100，100 = 恒注入与既往行为零漂移，调低省目录 token 且更像真人偶尔不发）；429 永不放弃 sticker_label_retry_forever（开启后遇限流退避重试直到成功、单次封顶 60s，不再受 5 次上限约束；非 429 错误仍直接判失败）；Labeling enhancements: auto-enqueue newly collected/imported stickers (sticker_autolabel_enabled, new inserts only), catalog injection probability (sticker_catalog_probability 0–100, default 100 = zero drift, lower saves catalog tokens & feels more human), and retry-forever on rate limits (sticker_label_retry_forever: backoff until success with 60s cap, no 5-attempt ceiling; non-429 errors still fail fast)）
+- Streaming replies（流式输出：LLM SSE 流式生成、气泡早发、失败自动回落，默认关闭；Streaming replies: LLM SSE streaming generation, early bubble delivery (first bubble sent as soon as its ||| segment completes, instead of after the full reply is generated), automatic fallback to non-streaming on start failure (no fallback after any bubble is sent, preventing duplicates); off by default via llm_stream_enabled, opt-in from the model page panel (experimental)）
 - Voice reply bubbles（聊天语音气泡：按概率触发、LLM 以 [[语气:...]] 标记决定语气、失败自动降级文字；Voice reply bubbles: probability-triggered whole-reply voice bubble, LLM picks the tone via a [[语气:...]] marker, automatic text fallback on synth/upload/send failure; off by default via chat_voice_probability=0, configure on the voice page）
 - TTS style instructions（语音风格指令：面板默认 + 测试可选 + 聊天语音标记优先，经 breezeblue instructions；TTS style instructions: a panel default plus per-test override plus chat-voice tone-marker priority, delivered via breezeblue instructions; builtin Edge TTS and unsupported endpoints ignore it）
-
-### Removed
-
-- Synchronous describe_missing endpoint（移除同步批量描述端点 POST /api/stickers/describe_missing（T-c1 遗留清理）：批量打标改走持久队列后台消费，面板请求不再阻塞；Removed the synchronous describe_missing endpoint: batch labeling now goes through the persistent background queue instead of a blocking panel request）
-
-## [0.2.0-beta.1] - 2026-11-21
-
-### Added
-
-- Person memory（人物记忆：按用户跨会话记忆、随提取自动记录、面板管理、注入当前用户后续对话）
-- Long-term memory（长期记忆：每轮对话自动提取（最多 2 条，入库前过泄漏防护）、按会话存储、容量 3000 淘汰、/remember 手动添加、面板搜索/删除）
-- Mood system（心情系统：全局单一状态，随对话更新并按半衰期向基线回归；注入 system 提示词）
-- Voice messaging（语音：/voice 命令 Edge TTS 合成语音条、语音消息按官方转写进入对话）
-- Proactive messaging（主动消息：面板"主动说一句"、月度配额管理器（每会话 4 条/自然月）、发送记录审计）
 
 ### Changed
 
 - Safety policy mapping updated（安全映射表更新：R11/R15 结构性等价落地说明）
+
+### Removed
+
+- Synchronous describe_missing endpoint（移除同步批量描述端点 POST /api/stickers/describe_missing：批量打标改走持久队列后台消费，面板请求不再阻塞；Removed the synchronous describe_missing endpoint: batch labeling now goes through the persistent background queue instead of a blocking panel request）
 
 ## [0.1.0-alpha.1] - 2026-11-20
 
