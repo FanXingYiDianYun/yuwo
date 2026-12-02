@@ -8,7 +8,7 @@
 ![tests](https://img.shields.io/github/actions/workflow/status/FanXingYiDianYun/yuwo/ci.yml?label=tests)
 ![stack](https://img.shields.io/badge/stack-Rust%20%7C%20Vue%203-blueviolet)
 
-## ✨ 功能亮点
+## 功能亮点
 
 - **对话**：外置人格卡（面板可编辑、即时生效）、心情系统（随对话更新并按半衰期回归基线）、会话长期记忆（每轮自动提取、入库前过泄漏防护）、跨会话人物记忆、SSE 流式早发（首气泡提前送达，失败自动回落）、多气泡连发（间隔随机化人质感）、概率语音气泡（整条回复合成为语音条，模型以 `[[语气:...]]` 标记决定语气，失败自动降级文字）、表情包目录（模型经 `[[表情:N]]` 标记主动选发）
 - **命令**：`/help` `/ping` `/echo` `/meme` `/about` `/remember` `/voice` `/sing` `/draw`
@@ -19,13 +19,13 @@
 - **管理面板**：Vue 3 + TypeScript，总开关 / 试运行 / 权限闸 / 访问日志 / 预设文案（28 处固定回复可自定义）/ 心情与记忆 / 主动消息月度配额 全可视化管理
 - **工具总线**（两段式：bash 安全壳白名单逐字匹配 + Order 应用工具对话内调用）：白名单精确放行、危险模式黑名单、执行截断 500 字 / 超时 10 秒 / 全程审计；`[[tool:…]]` 调用生图/翻唱/表情后结果回注再生成回复；默认全关零漂移
 
-## 🏗️ 架构
+## 架构
 
 tokio + axum 单进程：QQ 官方 WebSocket 网关（Access Token 自动刷新 / 心跳 / Resume / 错误码分类重连 / 防风暴护栏）→ 聊天管线（会话管理 / 权限闸 / 被动回复窗口 / LLM / 出站清洗与泄漏防护 / 拆条 / 本地 chatlog）→ 模块内核（内置前缀命令 + 子进程插件 stdio JSON-RPC 协议，崩溃隔离）。状态统一落 SQLite（store v8，含表情打标持久队列）；web 端为 axum 托管的 Vue 3 SPA（18 个管理页）。
 
 模块清单：`gateway`（网关与凭据）/ `chat hub`（管线与语音·表情分支）/ `modules`（插件协议）/ `store`（SQLite）/ `web`（axum + Vue 面板）。
 
-## 🚀 快速开始
+## 快速开始
 
 前置：QQ 开放平台机器人凭据（AppID / AppSecret）、Rust 1.85+、Node 18+ 与 pnpm。
 
@@ -43,15 +43,15 @@ cd ../server && cargo run
 
 首绑流程：打开面板 → 连接页总开关开启（试运行默认开，回复只落日志不实际发送）→ 模型页配置 LLM 端点或供应商预设并测试连通 → 权限页填入主人 openid 并放行目标群 → 试运行验证后关闭试运行即正式回复。
 
-## 📖 文档
+## 文档
 
 - `docs/policies.md`：安全策略与红线说明（人格边界、出站清洗、泄漏防护、群管处置规则）
 - `server/src/bin/echo_plugin.rs`：插件开发示例（stdio JSON-RPC，协议说明见 `plugins/README.md`）
 
-## ⚠️ 声明
+## 声明
 
 本项目基于 QQ 机器人开放平台官方 API 构建，仅用于个人学习与自用场景；请遵守平台规则与当地法律法规，消息能力受官方被动回复窗口与主动消息配额限制。
 
-## 📄 License
+## License
 
 MIT（详见 [LICENSE](LICENSE)）。
