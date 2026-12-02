@@ -4,7 +4,7 @@ import { RouterView, useRoute } from 'vue-router'
 import {
   Activity, BarChart3, Boxes, CircleUser, Cpu, FolderHeart,
   Image as ImageIcon, KeyRound, MessageSquare, Mic, Moon, ScrollText,
-  ShieldCheck, SlidersHorizontal, Sun, Type, Users, Waypoints, Wrench,
+  ShieldCheck, SlidersHorizontal, Sparkles, Sun, Type, Users, Waypoints, Wrench,
 } from 'lucide-vue-next'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import StatusDot from '../components/StatusDot.vue'
@@ -57,6 +57,7 @@ const nav: NavGroup[] = [
     label: '人设',
     items: [
       { label: '人格', to: '/persona/persona', icon: CircleUser },
+      { label: 'AI 娘向导', to: '/persona/wizard', icon: Sparkles },
       { label: '聊天', to: '/persona/chat', icon: MessageSquare },
       { label: '主动搭话', to: '/persona/proactive', icon: Waypoints },
       { label: '心情与记忆', to: '/persona/mood', icon: FolderHeart },

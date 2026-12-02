@@ -6,6 +6,7 @@ import AccessView from './views/AccessView.vue'
 import LogsView from './views/LogsView.vue'
 import PlaceholderView from './views/PlaceholderView.vue'
 import PersonaView from './views/PersonaView.vue'
+import PersonaWizardView from './views/PersonaWizardView.vue'
 import SafetyView from './views/SafetyView.vue'
 import ModulesView from './views/ModulesView.vue'
 import StickersView from './views/StickersView.vue'
@@ -25,6 +26,7 @@ export const router = createRouter({
     { path: '/', name: 'dashboard', component: DashboardView },
     // 人设
     { path: '/persona/persona', component: PersonaView },
+    { path: '/persona/wizard', component: PersonaWizardView },
     { path: '/persona/chat', component: PlaceholderView },
     { path: '/persona/proactive', component: ProactiveView },
     { path: '/persona/mood', component: MoodView },

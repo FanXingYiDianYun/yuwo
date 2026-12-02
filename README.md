@@ -16,12 +16,13 @@
 - **供应商管理**：CC-Switch 式预设库 + 四类功能绑定（对话 / 生图 / 识图 / TTS）、逐供应商连通性测试、导入导出、绑定跨重启持久化
 - **群管**：关键词自动回应、违禁词检测与处置（提醒 / 禁言面板可切）、违规记录、防误禁（主人豁免 / 冷却 / 官方普通成员限制）、安静时段（时段内群聊对外静默，仅主人可唤醒，跨天识别）
 - **表情包**：会话图片自动收集（≤5MB、hash 去重）、视觉模型识别打标、SQLite 持久后台队列（单 worker 串行、429 二进制退避、可选永不放弃）、描述行内编辑、导出/导入（base64 内联 JSON，零新依赖）
-- **管理面板**：Vue 3 + TypeScript，总开关 / 试运行 / 权限闸 / 访问日志 / 预设文案（28 处固定回复可自定义）/ 心情与记忆 / 主动消息月度配额 全可视化管理
+- **管理面板**：Vue 3 + TypeScript，总开关 / 试运行 / 权限闸 / 访问日志 / 预设文案（29 处固定回复可自定义）/ 心情与记忆 / 主动消息月度配额 全可视化管理
+- **AI 娘向导**（Z 轮）：预设卡（DeepSeek/千问/GLM/Claude 四张）→ Big Five 滑条 / 标签 / 兴趣 → 纯函数编译器实时预览人格卡文本（25 句分档模板，零 LLM）→ 可选项 LLM 重生成 personaCard 草稿（出站清洗脱敏）→ 应用时先备份 persona.md 为 .bak；预设资产运行时读盘（不嵌入二进制）
 - **工具总线**（两段式：bash 安全壳白名单逐字匹配 + Order 应用工具对话内调用）：白名单精确放行、危险模式黑名单、执行截断 500 字 / 超时 10 秒 / 全程审计；`[[tool:…]]` 调用生图/翻唱/表情后结果回注再生成回复；默认全关零漂移
 
 ## 架构
 
-tokio + axum 单进程：QQ 官方 WebSocket 网关（Access Token 自动刷新 / 心跳 / Resume / 错误码分类重连 / 防风暴护栏）→ 聊天管线（会话管理 / 权限闸 / 被动回复窗口 / LLM / 出站清洗与泄漏防护 / 拆条 / 本地 chatlog）→ 模块内核（内置前缀命令 + 子进程插件 stdio JSON-RPC 协议，崩溃隔离）。状态统一落 SQLite（store v9，含表情打标持久队列与工具总线审计表）；web 端为 axum 托管的 Vue 3 SPA（19 条路由，含 1 占位）。
+tokio + axum 单进程：QQ 官方 WebSocket 网关（Access Token 自动刷新 / 心跳 / Resume / 错误码分类重连 / 防风暴护栏）→ 聊天管线（会话管理 / 权限闸 / 被动回复窗口 / LLM / 出站清洗与泄漏防护 / 拆条 / 本地 chatlog）→ 模块内核（内置前缀命令 + 子进程插件 stdio JSON-RPC 协议，崩溃隔离）。状态统一落 SQLite（store v9，含表情打标持久队列与工具总线审计表）；web 端为 axum 托管的 Vue 3 SPA（20 条路由，含 1 占位）。
 
 模块清单：`gateway`（网关与凭据）/ `chat hub`（管线与语音·表情·工具分支）/ `modules`（插件协议）/ `store`（SQLite）/ `web`（axum + Vue 面板）。
 
@@ -54,4 +55,6 @@ cd ../server && cargo run
 
 ## License
 
-MIT（详见 [LICENSE](LICENSE)）。
+代码：MIT（详见 [LICENSE](LICENSE)）。
+
+预设人设资产（`personas/presets/*.json`）：CC BY-NC-SA 4.0（详见 [personas/LICENSE-ASSETS](personas/LICENSE-ASSETS) 与 [personas/NOTICE.md](personas/NOTICE.md)）——非商业使用、须署名（原作者 ZipZipPipe，源 ai-chan-sheets）、衍生须同许可。资产**不嵌入二进制**，运行时读盘；MIT 代码目录与 CC BY-NC-SA 资产目录边界分明。

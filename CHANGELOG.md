@@ -5,6 +5,12 @@
 ### Added
 
 - Tool bus（工具总线：bash 安全壳（白名单逐字匹配/危险模式拒绝/审计日志）与 Order 工具（draw/sing/meme）经 [[bash:…]]/[[tool:…]] 标记两段式接入对话，结果回注后生成最终回复，默认关闭；Tool bus: a bash sandbox (verbatim whitelist match, dangerous-pattern rejection, audit log) plus Order tools (draw/sing/meme) invoked in-conversation via [[bash:…]]/[[tool:…]] markers — two-phase, results fed back before the final reply; off by default）
+- AI-maid persona wizard（AI 娘向导：预设卡四张（DeepSeek/千问/GLM/Claude，CC BY-NC-SA 资产运行时读盘不嵌入）→ Big Five 滑条/标签/兴趣 → 纯函数编译器（5 档×5 维=25 句模板，零 LLM）实时预览人格卡文本 → 可选 LLM 重生成 personaCard 草稿（出站清洗脱敏）→ 应用前 persona.md 先备份 .bak；面板 /persona/wizard 骨架页 + 7 个 API 端点；Persona wizard: 4 preset cards (CC BY-NC-SA assets read from disk at runtime, never embedded) → Big Five sliders/tags/interests → pure-function compiler (5 bands × 5 dims = 25 template sentences, zero LLM) previews the persona card text live → optional LLM regeneration of the persona_card draft (leak-cleaned) → apply backs up persona.md to .bak first; panel /persona/wizard skeleton + 7 API endpoints）
+
+### Fixed
+
+- 预设文案注册表补齐 29 项：Y 轮工具两段式 phase2 失败文案（tpl.tool.phase2fail）入注册表，面板/后端断言同步 28→29
+- 语音出站剥离幻觉工具标记：概率语音气泡文本在语气剥离后追加 strip_all_tool_markers，兜住 LLM 在语音内容里误写的 [[tool:…]]/[[表情:…]] 标记不读进 TTS
 
 ## [0.2.0-beta.1] - 2026-12-02
 

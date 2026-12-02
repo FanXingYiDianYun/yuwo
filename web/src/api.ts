@@ -648,3 +648,61 @@ export function putTemplate(key: string, value: string): Promise<TemplateItem> {
     body: JSON.stringify({ key, value }),
   })
 }
+
+// ---------- AI 娘人设（Z 轮） ----------
+
+export interface PersonaProfile {
+  version: string
+  entry_point: string
+  descriptor_tags: string[]
+  preset_persona: string | null
+  big_five: Record<'openness' | 'conscientiousness' | 'extraversion' | 'agreeableness' | 'neuroticism', number>
+  interests: string[]
+  values: string[]
+  persona_card: { backstory: string; speech_style: string; catchphrase: string[]; first_message: string }
+  mood_baseline: Record<string, number> | null
+  visuals: Record<string, string> | null
+}
+
+export interface PersonaPresetItem {
+  id: string
+  preset_persona: string
+  descriptor_tags: string[]
+  summary: string
+}
+
+export function getPersonaProfile(): Promise<{ profile: PersonaProfile; compiled: string; persona_md: string }> {
+  return request('/persona_profile')
+}
+
+export function putPersonaProfile(profile: PersonaProfile): Promise<{ ok: boolean; profile: PersonaProfile; compiled: string }> {
+  return request('/persona_profile', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ profile }),
+  })
+}
+
+export function previewPersonaProfile(profile: PersonaProfile): Promise<{ compiled: string }> {
+  return request('/persona_profile/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ profile }),
+  })
+}
+
+export function applyPersonaProfile(): Promise<{ ok: boolean; persona_md: string; backed_up: boolean }> {
+  return request('/persona_profile/apply', { method: 'POST' })
+}
+
+export function regeneratePersonaProfile(): Promise<{ draft: PersonaProfile['persona_card'] }> {
+  return request('/persona_profile/regenerate', { method: 'POST' })
+}
+
+export function getPersonaPresets(): Promise<{ items: PersonaPresetItem[] }> {
+  return request('/persona_presets')
+}
+
+export function loadPersonaPreset(id: string): Promise<{ ok: boolean; compiled: string }> {
+  return request(`/persona_presets/${encodeURIComponent(id)}`, { method: 'POST' })
+}
