@@ -24,3 +24,8 @@ tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"]
 tower-http = { version = "0.7.1", features = ["fs"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# RES 轮预授权（唯一依赖面变更）：前端嵌入构建（默认关闭；--features embed-web 启用）
+rust-embed = { version = "8", optional = true }
+
+[features]
+embed-web = ["dep:rust-embed"]

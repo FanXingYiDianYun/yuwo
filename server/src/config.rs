@@ -515,6 +515,51 @@ impl fmt::Display for Config {
 mod tests {
     use super::*;
 
+    /// 测试用 env 基线（全默认值；供 effective 层测试复用）。
+    fn default_env_cfg() -> Config {
+        Config {
+            app_id: "id".into(),
+            app_secret: "sec".into(),
+            listen_addr: String::new(),
+            data_dir: "./data".into(),
+            llm_base_url: String::new(),
+            llm_api_key: "key".into(),
+            llm_model: String::new(),
+            owner_openid: String::new(),
+            allow_groups: String::new(),
+            allow_private: String::new(),
+            master_enabled: false,
+            trial_mode: true,
+            memory_extract_enabled: true,
+            sticker_collect_enabled: true,
+            voice_enabled: true,
+            voice_voice: "zh-CN-XiaoxiaoNeural".into(),
+            voice_rate: "+0%".into(),
+            image_gen_enabled: true,
+            image_gen_base_url: String::new(),
+            image_gen_model: String::new(),
+            image_gen_size: "1024x1024".into(),
+            group_admin_enabled: true,
+            forbidden_words: String::new(),
+            group_punish_mode: "remind".into(),
+            mute_duration_secs: 600,
+            mute_cooldown_secs: 300,
+            quiet_enabled: false,
+            quiet_start: "23:00".into(),
+            quiet_end: "06:00".into(),
+            sticker_catalog_enabled: true,
+            sticker_autolabel_enabled: false,
+            sticker_catalog_probability: 100,
+            sticker_label_retry_forever: false,
+            llm_stream_enabled: false,
+            chat_voice_probability: 0,
+            tts_style_default: String::new(),
+            bush_enabled: false,
+            bush_allowed_users: String::new(),
+            order_tools_enabled: false,
+        }
+    }
+
     #[test]
     fn debug_redacts_secrets() {
         let cfg = Config {
@@ -763,6 +808,30 @@ mod tests {
         assert_eq!(Config::effective(&repo, &env).sticker_catalog_probability, 0, "下越界 clamp 0");
         repo.set("sticker_catalog_probability", "abc").unwrap();
         assert_eq!(Config::effective(&repo, &env).sticker_catalog_probability, 100, "非数字回退 100");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn effective_chat_voice_probability_clamp() {
+        // RES 轮（X-c1 收尾）：chat_voice_probability effective 层独立 clamp 0..=100、非数字回退 0
+        let dir = std::env::temp_dir().join(format!("yuwo-eff-cvp-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let env = default_env_cfg();
+        // repo 未写 → 回退 env（0）
+        assert_eq!(Config::effective(&repo, &env).chat_voice_probability, 0);
+        // 合法值
+        repo.set("chat_voice_probability", "42").unwrap();
+        assert_eq!(Config::effective(&repo, &env).chat_voice_probability, 42);
+        // 上越界 clamp 100
+        repo.set("chat_voice_probability", "150").unwrap();
+        assert_eq!(Config::effective(&repo, &env).chat_voice_probability, 100, "上越界 clamp 100");
+        // 下越界 clamp 0
+        repo.set("chat_voice_probability", "-5").unwrap();
+        assert_eq!(Config::effective(&repo, &env).chat_voice_probability, 0, "下越界 clamp 0");
+        // 非数字回退 0
+        repo.set("chat_voice_probability", "abc").unwrap();
+        assert_eq!(Config::effective(&repo, &env).chat_voice_probability, 0, "非数字回退 0");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

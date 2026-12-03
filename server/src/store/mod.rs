@@ -1103,7 +1103,8 @@ impl ConfigRepo {
             .unwrap_or(0)
     }
 
-    /// AA 轮做梦：当日（UTC8+ 自然日）已成功整理组数（status=done），供 LLM 调用突刺保护。
+    /// AA 轮做梦：当日（UTC 自然日；宿主机 UTC8+ 时对应本地 08:00 界）已成功整理组数
+    /// （status=done），供 LLM 调用突刺保护。粗粒度突刺保护闸门，不作为业务日界。
     pub fn dream_count_today(&self, now: i64) -> i64 {
         let Ok(conn) = self.conn.lock() else { return 0 };
         let day_start = now - now % 86400;

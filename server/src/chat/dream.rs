@@ -80,6 +80,17 @@ enum GroupOutcome {
 pub async fn check_and_dream(state: &Arc<AppState>, permits: &Arc<Semaphore>, force: bool) -> usize {
     let now = now_secs();
 
+    // RES 轮：单飞锁（AA-c4）——同一时刻至多一轮整理；try_lock 失败 → skipped 行 + 0。
+    // guard 持有至函数结束（函数末尾 drop 释锁；各 return 路径均自动 drop）。
+    let _gate = match state.dream_gate.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            state.store.dream_insert("", "skipped", 0, 0, 0, "已有整理进行中", now);
+            tracing::info!("做梦单飞锁未获（已有整理进行中），本轮跳过");
+            return 0;
+        }
+    };
+
     // a) 节流（force 跳过）
     if !force {
         let last: i64 = state.store.get(DREAM_LAST_AT_KEY).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -693,6 +704,96 @@ mod tests {
         // 第 5 个应立即失败（容量已满）
         assert!(permits.try_acquire().is_err(), "容量 4 已满，第 5 个应拿不到");
         drop(acquired);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// RES 轮（AA-c4）：单飞锁——并发两次 force=true，恰一次处理、一次 skipped 行含"已有整理进行中"，
+    /// 记忆一致（跳过者不改动）。用阻塞 mock（hold 住第一调用 LLM）+ 轮询 released 标志，确定性无竞态。
+    #[tokio::test]
+    async fn dream_single_flight_lock() {
+        crate::logging::init();
+        // 阻塞 mock：handler 内轮询 released，第一调用持有 gate 时不返回，第二调用 try_lock 必失败
+        use axum::Json;
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rel2 = Arc::clone(&released);
+        let seen2 = Arc::clone(&seen);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |Json(body): axum::Json<serde_json::Value>| {
+                let rel = Arc::clone(&rel2);
+                let se = Arc::clone(&seen2);
+                async move {
+                    let n = se.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let ids: Vec<serde_json::Value> = body["messages"]
+                        .as_array()
+                        .and_then(|m| m.iter().find(|t| t["role"] == "user"))
+                        .and_then(|u| u["content"].as_str())
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default();
+                    // 仅第一调用 hold（阻塞直到 released）；第二调用（若发生）立即返回 keep-all
+                    if n == 0 {
+                        while !rel.load(std::sync::atomic::Ordering::SeqCst) {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    }
+                    let actions: Vec<serde_json::Value> = ids
+                        .iter()
+                        .map(|o| serde_json::json!({ "op": "keep", "id": o["id"] }))
+                        .collect();
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({ "choices": [{ "message": { "content": serde_json::json!({ "actions": actions }).to_string() } }] })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = std::env::temp_dir().join(format!("yuwo-dream-singleflight-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let store0 = crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        for i in 0..6 {
+            store0.memory_insert(&format!("c2c:SF-fact-{i}"), "c2c:SF", 1.0, 100 + i, crate::store::MEMORY_CAP);
+        }
+        drop(store0);
+        let before = {
+            let s = crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+            s.memory_count()
+        };
+        let state = make_dream_state(&dir, &format!("http://{addr}")).await;
+        let permits = Arc::clone(&state.llm_permits);
+
+        // 第一调用（阻塞在 LLM 期间持有 dream_gate）
+        let s1 = Arc::clone(&state);
+        let p1 = Arc::clone(&permits);
+        let j1 = tokio::spawn(async move { check_and_dream(&s1, &p1, true).await });
+        // 等第一调用已进入 LLM（seen>=1）再放第二调用——此时 gate 被持有
+        while seen.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // 第二调用并发进入 → try_lock 必失败
+        let s2 = Arc::clone(&state);
+        let p2 = Arc::clone(&permits);
+        let j2 = tokio::spawn(async move { check_and_dream(&s2, &p2, true).await });
+        // 放行第一调用（LLM hold 结束）
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        let n1 = j1.await.unwrap();
+        let n2 = j2.await.unwrap();
+        assert_eq!(n1, 1, "第一调用应处理 1 组");
+        assert_eq!(n2, 0, "第二调用应被单飞锁跳过（0 组）");
+        // 记忆原状（第一调用全 keep，净 0 变化）
+        let s3 = crate::store::ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        assert_eq!(s3.memory_count(), before, "单飞锁跳过者不应改动记忆");
+        // 梦日志：恰一行 skipped 且 detail="已有整理进行中"
+        let skipped = s3
+            .dream_list_recent(10)
+            .into_iter()
+            .filter(|r| r.status == "skipped" && r.detail == "已有整理进行中")
+            .count();
+        assert_eq!(skipped, 1, "应恰一行 skipped（已有整理进行中）");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

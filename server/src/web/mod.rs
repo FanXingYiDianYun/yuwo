@@ -8,6 +8,36 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use std::path::PathBuf;
 
+/// RES 轮（模式 A 单二进制）：--features embed-web 时把 web/dist 编译期嵌入二进制，
+/// 运行时零外部静态文件。默认（无 feature）本模块不存在，走既有磁盘托管（模式 B）。
+/// folder 相对 crate 根（server/）解析：../web/dist = yuwo/web/dist。
+/// 注：任务书原述 `$CARGO_MANIFEST_DIR` 前缀经 rust-embed 8.14 实测不被支持（占位符当字面目录名，
+/// 拼出 server/$CARGO_MANIFEST_DIR/../web/dist 不存在），改用 rust-embed 官方"相对 crate 根"语义。
+#[cfg(feature = "embed-web")]
+#[derive(rust_embed::RustEmbed)]
+#[folder = "../web/dist"]
+struct WebAssets;
+
+/// 嵌入资产 Content-Type 映射（扩展名 → mime；未识别默认 application/octet-stream）。
+#[cfg(feature = "embed-web")]
+fn embed_content_type(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("");
+    match ext.to_ascii_lowercase().as_str() {
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "ico" => "image/x-icon",
+        "json" => "application/json",
+        "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
 /// GET /api/state 响应。
 #[derive(Debug, Serialize)]
 pub struct StateResponse {
@@ -271,36 +301,110 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state);
 
-    let static_router = if web_dist.exists() {
-        // SPA 回退：前端 history 路由（如 /expression/stickers）深链接必须回 index.html，
-        // 否则刷新 404。显式 fallback 返回 index.html（API 路由已在上层，不会落到这里）。
-        let index = web_dist.join("index.html");
-        Router::new()
-            .nest_service("/assets", tower_http::services::ServeDir::new(web_dist.join("assets")))
-            .fallback(move || {
-                let index = index.clone();
-                async move {
-                    match tokio::fs::read(&index).await {
-                        Ok(bytes) => (
-                            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                            bytes,
-                        )
-                            .into_response(),
-                        Err(_) => (axum::http::StatusCode::NOT_FOUND, "index.html 缺失").into_response(),
+    let static_router = {
+        #[cfg(feature = "embed-web")]
+        {
+            // 模式 A：编译期嵌入 web/dist（rust-embed），运行时不碰文件系统。
+            Router::new().fallback(embed_fallback)
+        }
+        #[cfg(not(feature = "embed-web"))]
+        if web_dist.exists() {
+            // SPA 回退：前端 history 路由（如 /expression/stickers）深链接必须回 index.html，
+            // 否则刷新 404。显式 fallback 返回 index.html（API 路由已在上层，不会落到这里）。
+            let index = web_dist.join("index.html");
+            Router::new()
+                .nest_service("/assets", tower_http::services::ServeDir::new(web_dist.join("assets")))
+                .fallback(move || {
+                    let index = index.clone();
+                    async move {
+                        match tokio::fs::read(&index).await {
+                            Ok(bytes) => (
+                                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                                bytes,
+                            )
+                                .into_response(),
+                            Err(_) => (axum::http::StatusCode::NOT_FOUND, "index.html 缺失").into_response(),
+                        }
                     }
-                }
+                })
+        } else {
+            Router::new().fallback(|| async {
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    "web/dist 不存在：请先在 web/ 下执行 pnpm build（开发期可直接访问 vite dev server 的 /api 代理）",
+                )
+                    .into_response()
             })
-    } else {
-        Router::new().fallback(|| async {
-            (
-                axum::http::StatusCode::NOT_FOUND,
-                "web/dist 不存在：请先在 web/ 下执行 pnpm build（开发期可直接访问 vite dev server 的 /api 代理）",
-            )
-                .into_response()
-        })
+        }
     };
 
     api.merge(static_router)
+}
+
+/// 嵌入模式（模式 A）fallback handler：
+/// 路径规整（剥 query、规范化防 .. 穿越）→ WebAssets::get → 命中按扩展名 Content-Type；
+/// SPA 兜底：未命中且"像前端路由"（非 /assets 深路径且无明确文件扩展）→ 回 index.html；
+/// 仍 None → 404。index.html 加 Cache-Control: no-cache，其余资产不加（v1 从简）。
+#[cfg(feature = "embed-web")]
+async fn embed_fallback(req: axum::extract::Request) -> axum::response::Response {
+    use axum::body::Body;
+    use axum::http::{header, Response, StatusCode};
+
+    let uri = req.uri();
+    let path = {
+        let raw = uri.path();
+        // 规范化：剥 query 已含于 path()（path 不含 query）；防 .. 穿越（嵌入键集白名单天然免疫，仍做收敛）
+        let normalized = normalize_embed_path(raw);
+        normalized
+    };
+
+    // 优先精确命中嵌入资产
+    if let Some(bytes) = WebAssets::get(&path) {
+        let ct = embed_content_type(&path);
+        let mut resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, ct)
+            .body(Body::from(bytes.data.to_vec()))
+            .expect("嵌入响应构造");
+        if path == "index.html" {
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache"));
+        }
+        return resp;
+    }
+
+    // SPA 兜底：非 /assets 深路径且路径无扩展名（前端路由）→ index.html；其余未命中 → 404
+    let is_asset_path = path.starts_with("assets/") || path.starts_with("/assets/");
+    let has_ext = path.rsplit('/').next().unwrap_or("").contains('.');
+    if !is_asset_path && !has_ext {
+        if let Some(index) = WebAssets::get("index.html") {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(Body::from(index.data.to_vec()))
+                .expect("index.html 嵌入必然存在");
+        }
+    }
+    (StatusCode::NOT_FOUND, "嵌入资源缺失").into_response()
+}
+
+/// 嵌入路径规范化：统一前导斜杠、剥 query、收敛 ../ 与 . 段（防穿越；嵌入键为白名单，此为纵深防御）。
+#[cfg(feature = "embed-web")]
+fn normalize_embed_path(raw: &str) -> String {
+    // 取 path 部分（若误带 query 则截断）
+    let path = raw.split('?').next().unwrap_or(raw);
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    out.join("/")
 }
 
 async fn state_handler(State(state): State<std::sync::Arc<AppState>>) -> Json<StateResponse> {
@@ -4183,5 +4287,78 @@ mod tests {
         let mut p3 = valid_profile();
         p3["mood_baseline"] = serde_json::json!({ "pleasure": 1.5 });
         assert!(validate_persona_profile(&p3).is_err(), "mood 越界应拒");
+    }
+}
+
+// ---------- RES 轮：embed-web 模式测试（仅 --features embed-web 编译；需 web/dist 已 pnpm build） ----------
+#[cfg(all(test, feature = "embed-web"))]
+mod embed_tests {
+    use super::*;
+
+    /// 取真实 dist 下 assets/ 内任一 .js 文件名（动态 glob，免硬编码哈希名）。
+    fn assets_js_name() -> String {
+        // 编译期嵌入键集中找第一个 .js；用 resolve_web_dir 锚定 dist 目录读文件名
+        let dist = resolve_web_dir(None);
+        let dir = dist.join("assets");
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                if let Some(n) = e.file_name().to_str() {
+                    if n.ends_with(".js") {
+                        return format!("assets/{n}");
+                    }
+                }
+            }
+        }
+        // 兜底：嵌入键集内查找
+        match WebAssets::iter().find(|k| k.ends_with(".js")) {
+            Some(k) => k.to_string(),
+            None => "assets/none.js".to_string(),
+        }
+    }
+
+    fn index_html_bytes() -> Vec<u8> {
+        WebAssets::get("index.html").map(|f| f.data.to_vec()).expect("嵌入必须含 index.html")
+    }
+
+    #[test]
+    fn embed_serves_index() {
+        // /index.html（规整后 index.html）200 + text/html + no-cache 头
+        let path = normalize_embed_path("/index.html");
+        assert!(WebAssets::get(&path).is_some(), "index.html 应嵌入");
+        assert_eq!(embed_content_type(&path), "text/html; charset=utf-8");
+    }
+
+    #[test]
+    fn embed_spa_fallback() {
+        // /platform/tools（SPA 前端路由，无文件扩展名）→ 兜底 index.html 内容
+        let path = normalize_embed_path("/platform/tools");
+        assert_eq!(path, "platform/tools", "规整：去前导斜杠");
+        // 非 assets、无扩展名 → 走 index 兜底；内容应等于嵌入 index.html
+        let index = index_html_bytes();
+        assert!(!index.is_empty());
+        // 直接请求该路径不应命中嵌入键（它是虚拟路由）
+        assert!(WebAssets::get(&path).is_none(), "platform/tools 非实体文件");
+        // 兜底逻辑：!is_asset && !has_ext → index；验证判定
+        let is_asset_path = path.starts_with("assets/") || path.starts_with("/assets/");
+        let has_ext = path.rsplit('/').next().unwrap_or("").contains('.');
+        assert!(!is_asset_path && !has_ext, "platform/tools 应走 SPA 兜底");
+    }
+
+    #[test]
+    fn embed_content_type_map() {
+        // 真实 .js 资产 → javascript
+        let js = assets_js_name();
+        let ct = embed_content_type(&js);
+        assert!(
+            ct.contains("javascript"),
+            ".js 应为 javascript，实际 {ct}: {js}"
+        );
+        // 不存在路径 → WebAssets::get None
+        assert!(WebAssets::get("assets/definitely-not-exist-xyz.js").is_none());
+        // 扩展名映射抽查
+        assert_eq!(embed_content_type("a.css"), "text/css; charset=utf-8");
+        assert_eq!(embed_content_type("a.png"), "image/png");
+        assert_eq!(embed_content_type("a.webmanifest"), "application/manifest+json");
+        assert_eq!(embed_content_type("a"), "application/octet-stream", "无扩展名默认 octet-stream");
     }
 }

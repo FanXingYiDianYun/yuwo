@@ -64,6 +64,8 @@ pub struct AppState {
     pub imagegen: Arc<crate::chat::imagegen::ImageGenService>,
     /// AA 轮：LLM 并发信号量（主对话/后台提取/做梦整理共享；容量 LLM_CONCURRENCY）
     pub llm_permits: Arc<Semaphore>,
+    /// RES 轮：做梦单飞锁（同一时刻至多一轮整理；入口 try_lock 失败即跳过）
+    pub dream_gate: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -116,6 +118,7 @@ impl AppState {
             bili,
             imagegen,
             llm_permits: Arc::new(Semaphore::new(crate::chat::hub::LLM_CONCURRENCY)),
+            dream_gate: Arc::new(Mutex::new(())),
         }
     }
 

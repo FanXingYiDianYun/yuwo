@@ -1413,7 +1413,7 @@ fn strip_voice_tone(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::{Json, Router};
     use axum::extract::Query;
     use base64::Engine as _;
