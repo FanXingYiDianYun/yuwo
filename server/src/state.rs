@@ -16,7 +16,7 @@ use crate::store::ConfigRepo;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 
 /// 访问日志条目（权限闸每条消息记录）。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -62,6 +62,8 @@ pub struct AppState {
     pub bili: Arc<crate::bilibili::BiliClient>,
     /// 生图服务
     pub imagegen: Arc<crate::chat::imagegen::ImageGenService>,
+    /// AA 轮：LLM 并发信号量（主对话/后台提取/做梦整理共享；容量 LLM_CONCURRENCY）
+    pub llm_permits: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -113,6 +115,7 @@ impl AppState {
             voice,
             bili,
             imagegen,
+            llm_permits: Arc::new(Semaphore::new(crate::chat::hub::LLM_CONCURRENCY)),
         }
     }
 
@@ -133,6 +136,11 @@ impl AppState {
     /// 总开关是否开启。
     pub fn master_enabled(&self) -> bool {
         self.master.load(Ordering::SeqCst)
+    }
+
+    /// 数据目录（备份/文件型存储锚点；配置热更新可能覆盖，每次现读）。
+    pub async fn data_dir(&self) -> String {
+        self.cfg.read().await.data_dir.clone()
     }
 
     /// 是否试运行。

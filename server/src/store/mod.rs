@@ -168,6 +168,25 @@ fn migrate(conn: &Connection) -> Result<(), anyhow::Error> {
              COMMIT;",
         )?;
     }
+    if version < 10 {
+        // AA 轮：记忆做梦（dream_log 梦日志；memories 表结构不变，整理经既有读写方法）
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS dream_log(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 chat_id TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 kept INTEGER NOT NULL DEFAULT 0,
+                 merged INTEGER NOT NULL DEFAULT 0,
+                 dropped INTEGER NOT NULL DEFAULT 0,
+                 detail TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_dream_created ON dream_log(created_at, id);
+             PRAGMA user_version = 10;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -718,12 +737,68 @@ pub struct MemoryItem {
     pub hit_count: i64,
 }
 
+/// 做梦（记忆整理）日志行（AA 轮）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DreamLogRow {
+    pub id: i64,
+    pub chat_id: String,
+    pub status: String,
+    pub kept: i64,
+    pub merged: i64,
+    pub dropped: i64,
+    pub detail: String,
+    pub created_at: i64,
+}
+
 /// LIKE 查询转义：% _ \。
 pub fn escape_like(q: &str) -> String {
     q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
 impl ConfigRepo {
+    /// 容量淘汰（锁内执行；调用方需已持有 conn）：按 score = weight/(1+距 last_hit 天数)
+    /// 反复删除最低者直至总数 ≤ cap。返回是否全程成功。
+    fn memory_evict(conn: &Connection, now: i64, cap: usize) -> bool {
+        loop {
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+                .unwrap_or(0);
+            if count <= cap as i64 {
+                return true;
+            }
+            let overflow = (count - cap as i64) as usize;
+            let take = (overflow * 2).to_string();
+            let mut stmt = match conn.prepare(
+                "SELECT id, weight, last_hit_at FROM memories ORDER BY last_hit_at ASC LIMIT ?1",
+            ) {
+                Ok(s) => s,
+                Err(_) => return false,
+            };
+            let candidates: Vec<(i64, f64, i64)> = stmt
+                .query_map([&take], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map(|rows| rows.flatten().collect::<Vec<_>>())
+                .unwrap_or_default();
+            drop(stmt);
+            if candidates.is_empty() {
+                return false;
+            }
+            let mut scored: Vec<(f64, i64)> = candidates
+                .into_iter()
+                .map(|(id, weight, last_hit)| {
+                    let days = (now - last_hit).max(0) as f64 / 86400.0;
+                    (weight / (1.0 + days), id)
+                })
+                .collect();
+            scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let victims = scored.into_iter().take(overflow).map(|(_, id)| id).collect::<Vec<_>>();
+            for vid in victims {
+                if conn.execute("DELETE FROM memories WHERE id = ?1", [vid]).is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+
     /// 插入记忆（同 chat 同 content 精确匹配存在 → false）。
     /// 插入后 count > cap → 按 score = weight/(1+距 last_hit 天数) 反复淘汰最低者直至 ≤ cap。
     pub fn memory_insert(
@@ -756,44 +831,7 @@ impl ConfigRepo {
         {
             return false;
         }
-        // 容量淘汰：取 last_hit_at 最旧的前 2*超出数条，在 Rust 算分删最低，直至 ≤ cap
-        loop {
-            let count: i64 = conn
-                .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
-                .unwrap_or(0);
-            if count <= cap as i64 {
-                break;
-            }
-            let overflow = (count - cap as i64) as usize;
-            let take = (overflow * 2).to_string();
-            let mut stmt = match conn.prepare(
-                "SELECT id, weight, last_hit_at FROM memories ORDER BY last_hit_at ASC LIMIT ?1",
-            ) {
-                Ok(s) => s,
-                Err(_) => break,
-            };
-            let candidates: Vec<(i64, f64, i64)> = stmt
-                .query_map([&take], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .map(|rows| rows.flatten().collect::<Vec<_>>())
-                .unwrap_or_default();
-            drop(stmt);
-            if candidates.is_empty() {
-                break;
-            }
-            let mut scored: Vec<(f64, i64)> = candidates
-                .into_iter()
-                .map(|(id, weight, last_hit)| {
-                    let days = (now - last_hit).max(0) as f64 / 86400.0;
-                    (weight / (1.0 + days), id)
-                })
-                .collect();
-            scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            let victims = scored.into_iter().take(overflow).map(|(_, id)| id).collect::<Vec<_>>();
-            for vid in victims {
-                let _ = conn.execute("DELETE FROM memories WHERE id = ?1", [vid]);
-            }
-        }
-        true
+        ConfigRepo::memory_evict(&conn, now, cap)
     }
 
     /// 搜索/分页（q 非空 → content LIKE；chat_id Some → 过滤；新在前）。
@@ -877,6 +915,206 @@ impl ConfigRepo {
                 [now.to_string(), id.to_string()],
             );
         }
+    }
+
+    /// AA 轮做梦：某会话全部记忆行（id/content/created_at，created_at DESC cap 50）。
+    pub fn memory_all_ids_by_chat(&self, chat_id: &str, cap: usize) -> Vec<(i64, String, i64)> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let take = cap.to_string();
+        let mut stmt = match conn.prepare(
+            "SELECT id, content, created_at FROM memories WHERE chat_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([chat_id, &take], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// AA 轮做梦：记忆表出现过的全部会话作用域（'' 空串排除）。
+    pub fn memory_distinct_chats(&self) -> Vec<String> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let mut stmt = match conn.prepare(
+            "SELECT DISTINCT chat_id FROM memories WHERE chat_id <> '' ORDER BY chat_id",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([], |r| r.get(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// AA 轮做梦：全表导出（备份用；[{id,content,chat_id,weight,created_at,last_hit_at,hit_count}]）。
+    pub fn memory_dump_all(&self) -> Vec<MemoryItem> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let mut stmt = match conn.prepare(
+            "SELECT id, content, chat_id, weight, created_at, last_hit_at, hit_count FROM memories ORDER BY id",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([], |r| {
+            Ok(MemoryItem {
+                id: r.get(0)?,
+                content: r.get(1)?,
+                chat_id: r.get(2)?,
+                weight: r.get(3)?,
+                created_at: r.get(4)?,
+                last_hit_at: r.get(5)?,
+                hit_count: r.get(6)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// AA 轮做梦：按 id 批量删除（事务；全成功才提交）。
+    pub fn memory_delete_many(&self, ids: &[i64]) -> bool {
+        if ids.is_empty() {
+            return true;
+        }
+        let Ok(conn) = self.conn.lock() else { return false };
+        if conn.execute("BEGIN", []).is_err() {
+            return false;
+        }
+        let mut all_ok = true;
+        for id in ids {
+            let n = conn.execute("DELETE FROM memories WHERE id = ?1", [id.to_string()]);
+            if n.is_err() || n.unwrap() == 0 {
+                all_ok = false;
+            }
+        }
+        if all_ok {
+            conn.execute("COMMIT", []).ok();
+        } else {
+            conn.execute("ROLLBACK", []).ok();
+        }
+        all_ok
+    }
+
+    /// AA 轮做梦：合并行插入（保留最旧 created_at 与最新 last_hit_at；容量淘汰与
+    /// memory_insert 同规则，now 取 last_hit_at 供 score 计算；hit_count 归零重记）。
+    pub fn memory_insert_keep_time(
+        &self,
+        content: &str,
+        chat_id: &str,
+        weight: f64,
+        created_at: i64,
+        last_hit_at: i64,
+        cap: usize,
+    ) -> Option<i64> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        if conn
+            .execute(
+                "INSERT INTO memories(content, chat_id, weight, created_at, last_hit_at, hit_count)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 0)",
+                [
+                    content,
+                    chat_id,
+                    &weight.to_string(),
+                    &created_at.to_string(),
+                    &last_hit_at.to_string(),
+                ],
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let new_id = conn.last_insert_rowid();
+        ConfigRepo::memory_evict(&conn, last_hit_at, cap).then_some(new_id)
+    }
+
+    /// AA 轮做梦：按 id 取整行（合并行需源行 weight/last_hit_at；缺失 id 静默跳过）。
+    pub fn memory_rows_by_ids(&self, ids: &[i64]) -> Vec<MemoryItem> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let sql = format!(
+            "SELECT id, content, chat_id, weight, created_at, last_hit_at, hit_count
+             FROM memories WHERE id IN ({})",
+            (0..ids.len()).map(|_| "?".to_string()).collect::<Vec<_>>().join(",")
+        );
+        let params: Vec<Box<dyn rusqlite::types::ToSql>> =
+            ids.iter().map(|id| Box::new(*id) as Box<dyn rusqlite::types::ToSql>).collect();
+        let mut stmt = match conn.prepare(&sql) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(rusqlite::params_from_iter(&params), |r| {
+            Ok(MemoryItem {
+                id: r.get(0)?,
+                content: r.get(1)?,
+                chat_id: r.get(2)?,
+                weight: r.get(3)?,
+                created_at: r.get(4)?,
+                last_hit_at: r.get(5)?,
+                hit_count: r.get(6)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// AA 轮做梦：梦日志写入（detail 由调用方截 300）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn dream_insert(&self, chat_id: &str, status: &str, kept: i64, merged: i64, dropped: i64, detail: &str, now: i64) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "INSERT INTO dream_log(chat_id, status, kept, merged, dropped, detail, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![chat_id, status, kept, merged, dropped, detail, now],
+        );
+    }
+
+    /// AA 轮做梦：梦日志最近 N 条（新在前）。
+    pub fn dream_list_recent(&self, limit: i64) -> Vec<DreamLogRow> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let n = limit.to_string();
+        let mut stmt = match conn.prepare(
+            "SELECT id, chat_id, status, kept, merged, dropped, detail, created_at
+             FROM dream_log ORDER BY created_at DESC, id DESC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([&n], |r| {
+            Ok(DreamLogRow {
+                id: r.get(0)?,
+                chat_id: r.get(1)?,
+                status: r.get(2)?,
+                kept: r.get(3)?,
+                merged: r.get(4)?,
+                dropped: r.get(5)?,
+                detail: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// AA 轮做梦：梦日志总行数（面板轮次 diff 统计用）。
+    pub fn dream_count(&self) -> i64 {
+        let Ok(conn) = self.conn.lock() else { return 0 };
+        conn.query_row("SELECT COUNT(*) FROM dream_log", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    /// AA 轮做梦：当日（UTC8+ 自然日）已成功整理组数（status=done），供 LLM 调用突刺保护。
+    pub fn dream_count_today(&self, now: i64) -> i64 {
+        let Ok(conn) = self.conn.lock() else { return 0 };
+        let day_start = now - now % 86400;
+        let day_end = day_start + 86400;
+        conn.query_row(
+            "SELECT COUNT(*) FROM dream_log
+             WHERE created_at >= ?1 AND created_at < ?2 AND status = 'done'",
+            rusqlite::params![day_start, day_end],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
     }
 
     /// 心情读取（无记录 → baseline, updated_at=0）。
@@ -1324,7 +1562,7 @@ mod tests {
         // 幂等迁移
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 9);
+        assert_eq!(v, 10);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1361,7 +1599,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 9, "open 后应迁移至 v9");
+        assert_eq!(v, 10, "open 后应迁移至 v10");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1455,7 +1693,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 9, "open 后应迁移至 v9");
+        assert_eq!(v, 10, "open 后应迁移至 v10");
         // memories 表可写
         assert!(repo.memory_insert("x", "c2c:U", 1.0, 1, 3000));
         std::fs::remove_dir_all(&dir).ok();
@@ -1545,7 +1783,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 9, "v3 旧库应升级到 v9");
+        assert_eq!(v, 10, "v3 旧库应升级到 v10");
         // proactive_log 可写可查
         repo.proactive_insert("c2c:U1", "hello", "sent", 123);
         assert_eq!(repo.proactive_count("c2c:U1", 0, 1000), 1);
@@ -1571,7 +1809,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 9, "v4 旧库应升级到 v9");
+        assert_eq!(v, 10, "v4 旧库应升级到 v10");
         // person_memories 可写
         assert!(repo.person_insert("自称测试", "U1", 1.0, 123));
         assert_eq!(repo.person_count(), 1);
@@ -1670,7 +1908,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 9, "v5 旧库应升级到 v9");
+        assert_eq!(v, 10, "v5 旧库应升级到 v10");
         // 两张新表可写
         assert!(repo.keyword_insert("", "p", "r", 1) > 0);
         repo.violation_insert("c2c:U1", "U1", "w", "remind", 1);
@@ -1698,7 +1936,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 9, "v6 旧库应升级到 v9");
+            assert_eq!(v, 10, "v6 旧库应升级到 v10");
         }
         // 旧行 description 默认空串
         repo.sticker_insert("h1", "png", 10, "c2c:U1", "U1", 1);
@@ -1795,7 +2033,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 9, "v7 旧库应升级到 v9");
+            assert_eq!(v, 10, "v7 旧库应升级到 v10");
         }
         // 队列表可写
         assert!(repo.label_enqueue("h1", 100));
@@ -1825,7 +2063,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 9, "v8 旧库应升级到 v9");
+            assert_eq!(v, 10, "v8 旧库应升级到 v10");
         }
         // bush_allowlist 可写
         let id = repo.bush_add("echo hi", "note", 1000);
@@ -1840,6 +2078,78 @@ mod tests {
         assert_eq!(rows[0].exit_code, None, "Order 工具无 exit_code");
         assert_eq!(rows[1].tool, "bash");
         assert_eq!(rows[1].exit_code, Some(0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_v9_to_v10_creates_dream_log() {
+        // 手工建 v9 库（无 dream_log）→ open 升级 v10 → dream_log 可写
+        let dir = std::env::temp_dir().join(format!("yuwo-mig910-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("yuwo.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE stickers(content_hash TEXT PRIMARY KEY, ext TEXT NOT NULL, bytes INTEGER NOT NULL, chat_id TEXT NOT NULL, sender TEXT NOT NULL, first_seen INTEGER NOT NULL, use_count INTEGER NOT NULL DEFAULT 0, description TEXT NOT NULL DEFAULT '');
+                 CREATE TABLE label_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE bush_allowlist(id INTEGER PRIMARY KEY AUTOINCREMENT, tokens TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+                 CREATE TABLE tool_log(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, sender TEXT NOT NULL, tool TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', allowed INTEGER NOT NULL, exit_code INTEGER, output TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+                 PRAGMA user_version = 9;",
+            )
+            .unwrap();
+        }
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        {
+            let conn = open(dir.to_str().unwrap()).unwrap();
+            let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(v, 10, "v9 旧库应升级到 v10");
+        }
+        // dream_log 可写可查（倒序）
+        repo.dream_insert("c2c:U1", "done", 3, 1, 2, "ok", 1000);
+        repo.dream_insert("", "skipped", 0, 0, 0, "节流内跳过", 2000);
+        let rows = repo.dream_list_recent(10);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status, "skipped", "倒序：最新在前");
+        assert_eq!(rows[1].status, "done");
+        assert_eq!(rows[1].chat_id, "c2c:U1");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dream_count_today_and_memory_batch() {
+        let dir = std::env::temp_dir().join(format!("yuwo-dream-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        // 同一天（86400 边界内）两行 → 计 2；跨日一行不计
+        let day = 86400i64 * 100; // 任意整日
+        repo.dream_insert("c", "done", 0, 0, 0, "", day + 100);
+        repo.dream_insert("c", "done", 0, 0, 0, "", day + 200);
+        repo.dream_insert("c", "done", 0, 0, 0, "", day + 86400 + 5); // 次日
+        assert_eq!(repo.dream_count_today(day + 100), 2, "当日两行");
+        assert_eq!(repo.dream_count_today(day + 86400 + 5), 1, "次日一行");
+
+        // memory 批量：按 chat 取组、全表导出、批量删、keep_time 插入
+        for i in 0..3 {
+            assert!(repo.memory_insert(&format!("a-{i}"), "c2c:A", 1.0, 100 + i, 3000));
+        }
+        assert!(repo.memory_insert("b-0", "c2c:B", 1.0, 200, 3000));
+        let chs = repo.memory_distinct_chats();
+        assert_eq!(chs, vec!["c2c:A".to_string(), "c2c:B".to_string()]);
+        let group = repo.memory_all_ids_by_chat("c2c:A", 50);
+        assert_eq!(group.len(), 3, "created_at DESC 取 3");
+        assert_eq!(group[0].1, "a-2", "最新在前");
+        let dump = repo.memory_dump_all();
+        assert_eq!(dump.len(), 4, "全表 4 行");
+        // 批量删 c2c:A 全部
+        let ids: Vec<i64> = repo.memory_all_ids_by_chat("c2c:A", 50).into_iter().map(|x| x.0).collect();
+        assert!(repo.memory_delete_many(&ids));
+        assert_eq!(repo.memory_count(), 1, "只剩 c2c:B 一行");
+        // keep_time 插入（保留最旧 created_at；返回新行 id）
+        let nid = repo.memory_insert_keep_time("merged", "c2c:B", 1.0, 50, 999, 3000);
+        assert!(nid.is_some(), "keep_time 应成功返回新行 id");
+        let (_, items) = repo.memory_search(Some("c2c:B"), None, 10, 0);
+        assert!(items.iter().any(|m| m.content == "merged" && m.created_at == 50 && m.last_hit_at == 999), "keep_time 保留最旧 created_at 与最新 last_hit");
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -262,6 +262,10 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/persona_profile/regenerate", axum::routing::post(persona_profile_regenerate))
         .route("/api/persona_presets", get(get_persona_presets))
         .route("/api/persona_presets/{id}", axum::routing::post(load_persona_preset))
+        // AA 轮：记忆整理（做梦）手动触发 / 梦日志 / 状态
+        .route("/api/memory/dream", axum::routing::post(dream_run))
+        .route("/api/memory/dream/log", get(dream_log))
+        .route("/api/memory/dream/status", get(dream_status))
         // 表情导入 base64 内联（单项 ≤5MB → 体 ≈6.7MB）超出 axum 默认 2MB；抬至 32MB（axum 内置，无新依赖）。
         // 其余端点 body 极小，抬上限无副作用；handler 内仍有逐项 5MB / 500 项校验兜底。
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
@@ -1408,6 +1412,57 @@ async fn load_persona_preset(
     let compiled = crate::chat::persona_compiler::compile_profile(&profile);
     // 预设卡只写档案，不自动 apply（面板手动确认）
     Ok(Json(serde_json::json!({ "ok": true, "compiled": compiled })))
+}
+
+// ---------- AA 轮：记忆整理（做梦）——手动触发 / 梦日志 / 状态 ----------
+
+/// POST /api/memory/dream {"force"}：手动强制整理（跳过节流）。返回当次统计。
+async fn dream_run(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let force = body["force"].as_bool().unwrap_or(true);
+    let before = state.store.dream_count();
+    let groups = crate::chat::dream::check_and_dream(&state, &state.llm_permits, force).await;
+    let after = state.store.dream_count();
+    // 当次新增行统计（dream_count diff → 取最近 after-before 行）
+    let fresh = state.store.dream_list_recent(after - before);
+    let merged: i64 = fresh.iter().map(|r| r.merged).sum();
+    let dropped: i64 = fresh.iter().map(|r| r.dropped).sum();
+    let rejected: i64 = fresh.iter().filter(|r| r.status == "rejected").count() as i64;
+    Json(serde_json::json!({ "ok": true, "groups": groups, "merged": merged, "dropped": dropped, "rejected": rejected }))
+}
+
+/// GET /api/memory/dream/log?limit：梦日志最近 N 条（新在前）。
+async fn dream_log(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let limit: i64 = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50).clamp(1, 200);
+    let items = state.store.dream_list_recent(limit);
+    Json(serde_json::json!({ "items": items }))
+}
+
+/// GET /api/memory/dream/status：上次整理 / 节流秒 / 备份文件清单。
+async fn dream_status(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let last_at: i64 = state.store.get(crate::chat::dream::DREAM_LAST_AT_KEY).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let data_dir = state.data_dir().await;
+    let backup_dir = std::path::Path::new(&data_dir).join(crate::chat::dream::DREAM_BACKUP_DIR);
+    let mut backups: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&backup_dir) {
+        for e in rd.flatten() {
+            if let Some(n) = e.file_name().to_str() {
+                backups.push(n.to_string());
+            }
+        }
+    }
+    backups.sort();
+    Json(serde_json::json!({
+        "last_at": last_at,
+        "throttle_secs": crate::chat::dream::DREAM_THROTTLE_SECS,
+        "backups": backups,
+        "backup_dir": backup_dir.display().to_string(),
+    }))
 }
 
 /// POST /api/image/test {"prompt"}：用当前配置生成（不发送 QQ）。prompt 1..=100 字。

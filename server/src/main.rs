@@ -105,6 +105,18 @@ async fn async_main(env_cfg: config::Config) {
     // 打标 worker（U 轮）：持久队列串行消费（启动时 running 复位 pending）
     tokio::spawn(chat::labeler::run_label_worker(Arc::clone(&state)));
 
+    // 记忆做梦（AA 轮）：启动一次性检查（24h 节流内跳过；面板"整理一次"走 API 强制）
+    {
+        let dream_state = Arc::clone(&state);
+        let dream_permits = Arc::clone(&state.llm_permits);
+        tokio::spawn(async move {
+            let n = chat::dream::check_and_dream(&dream_state, &dream_permits, false).await;
+            if n > 0 {
+                tracing::info!("记忆做梦：启动整理处理 {n} 组");
+            }
+        });
+    }
+
     // HTTP 面板（静态目录锚定：env 优先，其次 current_exe 上溯，最后相对 cwd）
     let web_dist = web::resolve_web_dir(std::env::var("YUWO_WEB_DIR").ok().as_deref());
     let app = web::router(Arc::clone(&state), web_dist);

@@ -1,5 +1,6 @@
 pub mod access;
 pub mod chatlog;
+pub mod dream;
 pub mod hub;
 pub mod imagegen;
 pub mod labeler;

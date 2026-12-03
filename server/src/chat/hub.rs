@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::broadcast;
 use crate::api::message::{send_c2c, send_group, SendMessageBody};
 use crate::chat::access::Decision;
 use crate::chat::llm::{ChatTurn, LlmClient, LlmError};
@@ -14,8 +14,8 @@ use crate::gateway::events::DispatchEvent;
 use crate::modules::{CommandAction, ModuleRegistry};
 use crate::state::{AccessLogEntry, AppState};
 
-/// 全局 LLM 并发上限。
-const LLM_CONCURRENCY: usize = 4;
+/// 全局 LLM 并发上限（主对话 / 后台记忆提取 / 做梦整理共享同一信号量；AA 轮提入 AppState）。
+pub const LLM_CONCURRENCY: usize = 4;
 
 /// /sing 念唱最大语音条数（被动窗口每事件 5 条，留 1 条余量给降级提示；红线不突破）。
 pub(crate) const SING_MAX_LINES: usize = 4;
@@ -23,12 +23,11 @@ pub(crate) const SING_MAX_LINES: usize = 4;
 pub struct Hub {
     state: Arc<AppState>,
     modules: Arc<ModuleRegistry>,
-    llm_permits: Arc<Semaphore>,
 }
 
 impl Hub {
     pub fn new(state: Arc<AppState>, modules: Arc<ModuleRegistry>) -> Self {
-        Self { state, modules, llm_permits: Arc::new(Semaphore::new(LLM_CONCURRENCY)) }
+        Self { state, modules }
     }
 
     /// 主循环：消费 gateway 广播事件。
@@ -212,7 +211,7 @@ impl Hub {
                 return;
             }
         };
-        let _permit = self.llm_permits.acquire().await;
+        let _permit = self.state.llm_permits.acquire().await;
 
         // 7) 组装 messages：system = 心情行 → 会话记忆块 → 人物记忆块 → 表情包目录 → 人格 → 行为边界（边界最后=最高遵从显著性）
         let persona = self.state.policies.read_persona();
@@ -281,6 +280,9 @@ impl Hub {
             b
         };
         let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: build_system(&persona, &boundary, &mood_text, &memory_block, &person_block, &sticker_block_with_tools) }];
+        // AA 轮：时间感知——主对话 system 末尾追加当前时间行（位置在一切指令段之后；
+        // 语音指令行在下方分支再追加，仍居其后。记忆提取/歌词/工具等独立调用不追加。）
+        messages[0].content.push_str(&format!("\n\n{}", crate::chat::dream::current_time_line(chrono::Local::now())));
         for m in recent {
             messages.push(ChatTurn {
                 role: match m.role {
@@ -411,7 +413,7 @@ impl Hub {
             && let Some(llm) = &*self.state.llm.read().await {
                 let llm = Arc::clone(llm);
                 let memory = Arc::clone(&self.state.memory);
-                let permits = Arc::clone(&self.llm_permits);
+                let permits = Arc::clone(&self.state.llm_permits);
                 let chat_id = chat.to_string();
                 let user_openid = sender_openid.clone();
                 let user_text = text;
@@ -723,7 +725,7 @@ impl Hub {
                 return;
             }
         };
-        let _permit = self.llm_permits.acquire().await;
+        let _permit = self.state.llm_permits.acquire().await;
         let messages = [
             ChatTurn {
                 role: "system",
@@ -1517,6 +1519,45 @@ mod tests {
         // 关闭通道让 run 退出
         drop(tx);
         tokio::time::timeout(Duration::from_secs(3), h).await.expect("hub 应正常退出").unwrap();
+    }
+
+    #[tokio::test]
+    async fn hub_time_line_in_system() {
+        // AA 轮：主对话 system 末尾含时间行（"当前时间：" + "（周"）；提取/歌词调用不追加（语义隔离）
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-time-line-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, _sent) = spawn_llm_and_send_mocks(serde_json::json!({ "memories": [], "person": [], "mood": {} }), "好嘞", None, false).await;
+        let (state, modules) = test_state_full(dir.clone(), llm_base, send_base, false, None).await;
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), modules);
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(c2c_event("m1", "在吗"));
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !llm_seen.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let seen = llm_seen.lock().unwrap();
+        let main_calls = seen
+            .iter()
+            .filter(|b| {
+                let sys = b["messages"].as_array().and_then(|m| m.first()).and_then(|s| s["content"].as_str()).unwrap_or("");
+                sys.contains("当前时间：")
+            })
+            .count();
+        assert!(main_calls >= 1, "主对话 system 应含时间行: {main_calls}");
+        // 主对话 system 的完整格式锚（"（周" 在时间行内）
+        let first_main = seen.iter().find(|b| {
+            let sys = b["messages"].as_array().and_then(|m| m.first()).and_then(|s| s["content"].as_str()).unwrap_or("");
+            sys.contains("当前时间：")
+        }).unwrap();
+        let sys = first_main["messages"].as_array().and_then(|m| m.first()).and_then(|s| s["content"].as_str()).unwrap();
+        assert!(sys.contains("（周"), "时间行应含中文星期: {sys}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
