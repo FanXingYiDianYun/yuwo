@@ -198,7 +198,10 @@ impl Hub {
         }
 
         // 6.6) 链接自动解析（内置模块专属；触发面白名单见 docs/policies.md）
-        if let Some(action) = self.modules.handle_auto(&self.state.bili, &ctx).await {
+        // BI 轮：调用点读 store kv 现值注入可选 Cookie（binding-is-truth；未配置 → with_cookie(None) 零漂移）
+        let bili_cookie = self.state.store.get("bili_cookie");
+        let bili_client = self.state.bili.with_cookie(bili_cookie.as_deref());
+        if let Some(action) = self.modules.handle_auto(&bili_client, &ctx).await {
             self.execute_action_log(&chat, &action).await;
             let trial = self.state.trial_enabled();
             self.state.chatlog.record_trial(&chat.to_string(), "yuwo", "assistant", "[bilibili]", trial).await;

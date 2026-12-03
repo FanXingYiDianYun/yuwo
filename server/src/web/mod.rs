@@ -277,6 +277,9 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/tools/bush", get(list_bush).post(add_bush))
         .route("/api/tools/bush/{id}", axum::routing::delete(delete_bush))
         .route("/api/tools/log", get(tool_log))
+        // BI 轮：B 站凭据托管与健康检查（脱敏；GET 永不回显 cookie）
+        .route("/api/bili/credential", get(get_bili_credential).put(put_bili_credential))
+        .route("/api/bili/credential/check", post(check_bili_credential))
         .route("/api/keywords", get(list_keywords).post(add_keyword))
         // 工具总线（Y 轮）API：bash 白名单 CRUD + 工具审计日志（handler 定义见下方 tools 区）
         .route("/api/keywords/{id}/enabled", put(keyword_enabled))
@@ -1592,6 +1595,110 @@ async fn image_test(
         Ok(bytes) => Json(serde_json::json!({ "ok": true, "bytes": bytes.len() })),
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
     }
+}
+
+// ---------- BI 轮：B 站凭据托管与健康检查（专用 kv，不入 Config；GET 永不回显 cookie） ----------
+
+/// GET /api/bili/credential：脱敏视图（has_cookie / 上次检查 / 结果 / uname / reason）。
+/// 响应序列化串严禁含 cookie 原文（测试锚：credential_get_no_leak）。
+async fn get_bili_credential(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let has_cookie = state
+        .store
+        .get_raw("bili_cookie")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let last_check_at = state
+        .store
+        .get_raw("bili_last_check_at")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let last_ok = state.store.get_raw("bili_last_ok").map(|s| s == "true").unwrap_or(false);
+    let uname = state.store.get_raw("bili_uname").unwrap_or_default();
+    let reason = state.store.get_raw("bili_last_reason").unwrap_or_default();
+    Json(serde_json::json!({
+        "has_cookie": has_cookie,
+        "last_check_at": last_check_at,
+        "last_ok": last_ok,
+        "uname": uname,
+        "reason": reason,
+    }))
+}
+
+/// PUT /api/bili/credential {"cookie"}：trim 空 = 清除（删全部状态 kv）；含 SESSDATA= 且 ≤2048 → 存；
+/// 否则 400。存原文（面板粘贴完整 Cookie 或仅 SESSDATA=…）。
+async fn put_bili_credential(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let cookie = body["cookie"].as_str().unwrap_or("").trim().to_string();
+    if cookie.is_empty() {
+        for k in ["bili_cookie", "bili_last_check_at", "bili_last_ok", "bili_uname", "bili_last_reason"] {
+            let _ = state.store.delete_raw(k);
+        }
+        return Ok(Json(serde_json::json!({ "ok": true, "has_cookie": false })));
+    }
+    if !cookie.contains("SESSDATA=") || cookie.chars().count() > 2048 {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            "需完整 Cookie 或 SESSDATA=… 开头，长度 ≤2048".to_string(),
+        ));
+    }
+    state
+        .store
+        .set_raw("bili_cookie", &cookie)
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "has_cookie": true })))
+}
+
+/// POST /api/bili/credential/check：无 cookie → 不触网 {ok:false,reason:"未配置 Cookie"}；
+/// 有 → check_credential → 更新状态 kv；失效 WARN（不含 cookie）。响应不含 cookie。
+async fn check_bili_credential(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let cookie = state.store.get_raw("bili_cookie").unwrap_or_default();
+    if cookie.trim().is_empty() {
+        return Json(serde_json::json!({ "ok": false, "reason": "未配置 Cookie" }));
+    }
+    let res = crate::bilibili::check_credential(&cookie).await;
+    Json(finish_bili_check(&state, res))
+}
+
+/// 检查结果落库 + 组装响应（生产/测试共用；响应不含 cookie）。
+fn finish_bili_check(
+    state: &std::sync::Arc<AppState>,
+    res: Result<crate::bilibili::BiliIdentity, String>,
+) -> serde_json::Value {
+    let now = crate::chat::memory::now_secs();
+    match res {
+        Ok(id) => {
+            let _ = state.store.set_raw("bili_last_check_at", &now.to_string());
+            let _ = state.store.set_raw("bili_last_ok", "true");
+            let _ = state.store.set_raw("bili_uname", &id.uname);
+            let _ = state.store.delete_raw("bili_last_reason");
+            serde_json::json!({ "ok": true, "uname": id.uname, "mid": id.mid })
+        }
+        Err(reason) => {
+            let _ = state.store.set_raw("bili_last_check_at", &now.to_string());
+            let _ = state.store.set_raw("bili_last_ok", "false");
+            let truncated: String = reason.chars().take(100).collect();
+            let _ = state.store.set_raw("bili_last_reason", &truncated);
+            // 只记 code/摘要，不含 cookie 原文
+            tracing::warn!("B 站凭据检查失败: {truncated}");
+            serde_json::json!({ "ok": false, "reason": reason })
+        }
+    }
+}
+
+/// 测试可注入基址的检查实现（不触网当无 cookie；与生产 check 共用 finish 逻辑）。
+#[cfg(test)]
+async fn check_bili_credential_at(
+    state: &std::sync::Arc<AppState>,
+    url: &str,
+) -> serde_json::Value {
+    let cookie = state.store.get_raw("bili_cookie").unwrap_or_default();
+    if cookie.trim().is_empty() {
+        return serde_json::json!({ "ok": false, "reason": "未配置 Cookie" });
+    }
+    let res = crate::bilibili::check_credential_at(url, &cookie).await;
+    finish_bili_check(state, res)
 }
 
 async fn llm_test(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
@@ -4287,6 +4394,132 @@ mod tests {
         let mut p3 = valid_profile();
         p3["mood_baseline"] = serde_json::json!({ "pleasure": 1.5 });
         assert!(validate_persona_profile(&p3).is_err(), "mood 越界应拒");
+    }
+
+    // ---------- BI 轮：B 站凭据托管与健康检查 ----------
+
+    const TEST_COOKIE: &str = "SESSDATA=abc123def456; bili_jct=xyz789";
+
+    #[tokio::test]
+    async fn credential_set_clear_400() {
+        let state = test_state().await;
+        let base = serve(state).await;
+        let client = reqwest::Client::new();
+        // 空 → 清除（首次本无 cookie）
+        let r: serde_json::Value = client
+            .put(format!("{base}/api/bili/credential"))
+            .json(&serde_json::json!({ "cookie": "" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["has_cookie"], false);
+        // 缺 SESSDATA → 400
+        let resp = client
+            .put(format!("{base}/api/bili/credential"))
+            .json(&serde_json::json!({ "cookie": "just-some-text" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // 超 2048 → 400
+        let long = format!("SESSDATA={}", "a".repeat(2100));
+        let resp = client
+            .put(format!("{base}/api/bili/credential"))
+            .json(&serde_json::json!({ "cookie": long }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // 合法 → 存
+        let r: serde_json::Value = client
+            .put(format!("{base}/api/bili/credential"))
+            .json(&serde_json::json!({ "cookie": TEST_COOKIE }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["has_cookie"], true);
+        // 再清除
+        let r: serde_json::Value = client
+            .put(format!("{base}/api/bili/credential"))
+            .json(&serde_json::json!({ "cookie": "  " }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["has_cookie"], false);
+    }
+
+    #[tokio::test]
+    async fn credential_get_no_leak() {
+        let state = test_state().await;
+        state.store.set_raw("bili_cookie", TEST_COOKIE).unwrap();
+        state.store.set_raw("bili_last_ok", "true").unwrap();
+        state.store.set_raw("bili_uname", "测试UP").unwrap();
+        let base = serve(state).await;
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/bili/credential")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["has_cookie"], true);
+        assert_eq!(body["last_ok"], true);
+        assert_eq!(body["uname"], "测试UP");
+        // 响应序列化串严禁含 cookie 值（SESSDATA=abc123def456 / bili_jct=xyz789 任一）
+        let s = body.to_string();
+        assert!(!s.contains("abc123def456"), "响应不得含 cookie 片段: {s}");
+        assert!(!s.contains("xyz789"), "响应不得含 cookie 片段: {s}");
+        assert!(!s.contains("SESSDATA="), "响应不得含 SESSDATA 明文: {s}");
+    }
+
+    /// mock nav 端点（GET），返回固定 JSON 并计数请求次数。
+    async fn spawn_nav_mock(json_body: serde_json::Value) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cnt = std::sync::Arc::new(AtomicUsize::new(0));
+        let c2 = std::sync::Arc::clone(&cnt);
+        let app = Router::new().route(
+            "/x/web-interface/nav",
+            axum::routing::get(move || {
+                let c = std::sync::Arc::clone(&c2);
+                let body = json_body.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Json(body)
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (format!("http://{addr}/x/web-interface/nav"), cnt)
+    }
+
+    #[tokio::test]
+    async fn bili_check_three_paths() {
+        use std::sync::atomic::Ordering;
+        let state = test_state().await;
+        // 形态 A：code0 + isLogin + uname → ok
+        let (url_a, cnt_a) = spawn_nav_mock(serde_json::json!({
+            "code": 0, "data": { "isLogin": true, "mid": 12345, "uname": "真UP" }
+        })).await;
+        state.store.set_raw("bili_cookie", TEST_COOKIE).unwrap();
+        let r = check_bili_credential_at(&state, &url_a).await;
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["uname"], "真UP");
+        assert_eq!(r["mid"], "12345");
+        assert_eq!(cnt_a.load(Ordering::SeqCst), 1, "形态A 应触网 1 次");
+        assert_eq!(state.store.get_raw("bili_last_ok").as_deref(), Some("true"));
+        assert_eq!(state.store.get_raw("bili_uname").as_deref(), Some("真UP"));
+
+        // 形态 B：code -101 → 凭据失效
+        let (url_b, _cnt_b) = spawn_nav_mock(serde_json::json!({
+            "code": -101, "message": "账号未登录", "data": { "isLogin": false }
+        })).await;
+        let r = check_bili_credential_at(&state, &url_b).await;
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["reason"], "凭据失效或未登录");
+        assert_eq!(state.store.get_raw("bili_last_ok").as_deref(), Some("false"));
+        assert!(state.store.get_raw("bili_last_reason").unwrap().contains("失效"));
+
+        // 形态 C：连接拒绝（127.0.0.1:1 不可达）→ 网络错误
+        let r = check_bili_credential_at(&state, "http://127.0.0.1:1/x/web-interface/nav").await;
+        assert_eq!(r["ok"], false);
+        assert!(r["reason"].as_str().unwrap().contains("网络错误"), "连接拒绝应为网络错误: {r}");
+        assert_eq!(state.store.get_raw("bili_last_ok").as_deref(), Some("false"));
+
+        // 无 cookie → 不触网（mock 请求计数不增）
+        state.store.delete_raw("bili_cookie").unwrap();
+        let (url_d, cnt_d) = spawn_nav_mock(serde_json::json!({ "code": 0, "data": { "isLogin": true } })).await;
+        let r = check_bili_credential_at(&state, &url_d).await;
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["reason"], "未配置 Cookie");
+        assert_eq!(cnt_d.load(Ordering::SeqCst), 0, "无 cookie 不得触网（mock 收 0 请求）");
     }
 }
 

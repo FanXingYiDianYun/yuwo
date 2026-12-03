@@ -1,9 +1,20 @@
 //! B站只读客户端：视频信息（web-interface/view）与直播状态（room_init/getInfoByRoom）。
 //!
-//! 合规边界：仅浏览器样 UA + Referer 的公开只读访问；严禁携带 Cookie/SESSDATA/buvid、
-//! 严禁代理伪装、严禁重试轰炸（单次解析失败即降级文案）。无 B站凭据，不做动态/弹幕流。
+//! 合规边界：仅浏览器样 UA + Referer 的公开只读访问；严禁代理伪装、严禁重试轰炸
+//! （单次解析失败即降级文案）。不做动态/弹幕流。
+//!
+//! BI 轮凭据托管：默认无凭据（`cookie=None`，出站与既往逐字节一致，零漂移）。可选
+//! B 站 Cookie 仅由面板托管于 kv（bili_cookie），调用点读现值经 `with_cookie` 注入；
+//! 出站请求头 `Cookie: <原文>`，未配置则完全不加该头。健康检查 `check_credential` 校验 nav 端点。
 
 use serde::Deserialize;
+
+/// B 站账号身份（健康检查成功时返回；不含 cookie）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BiliIdentity {
+    pub mid: String,
+    pub uname: String,
+}
 
 /// 解析目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +43,8 @@ pub struct BiliClient {
     live_base: String,
     /// b23 短链基址（测试可指向本地 mock；生产 https://b23.tv）
     b23_base: String,
+    /// BI 轮：可选 B 站 Cookie（None = 无凭据，零漂移；Some = 出站加 Cookie 头）
+    cookie: Option<String>,
 }
 
 impl BiliClient {
@@ -59,14 +72,35 @@ impl BiliClient {
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("bili client");
-        Self { http, api_base: api_base.trim_end_matches('/').into(), live_base: live_base.trim_end_matches('/').into(), b23_base: b23_base.trim_end_matches('/').into() }
+        Self {
+            http,
+            api_base: api_base.trim_end_matches('/').into(),
+            live_base: live_base.trim_end_matches('/').into(),
+            b23_base: b23_base.trim_end_matches('/').into(),
+            cookie: None,
+        }
+    }
+
+    /// BI 轮：以现 cookie 派生新 client（调用点读 store kv 现值传入；None/空 = 无凭据，零漂移）。
+    pub fn with_cookie(&self, cookie: Option<&str>) -> Self {
+        let mut c = self.clone();
+        c.cookie = cookie.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        c
+    }
+
+    /// 出站 GET：有 cookie → 加 `Cookie` 头；无 → 与既往逐字节一致（零漂移）。
+    fn get_req(&self, url: &str) -> reqwest::RequestBuilder {
+        let rb = self.http.get(url);
+        match &self.cookie {
+            Some(c) => rb.header("Cookie", c.clone()),
+            None => rb,
+        }
     }
 
     /// b23.tv 短链解析：跟随 302 重定向，返回最终 URL 字符串。
     pub async fn resolve_b23(&self, code: &str) -> Result<String, BiliError> {
         let resp = self
-            .http
-            .get(format!("{}/{}", self.b23_base, code))
+            .get_req(&format!("{}/{}", self.b23_base, code))
             .send()
             .await
             .map_err(|e| BiliError::Network(e.to_string()))?;
@@ -81,8 +115,7 @@ impl BiliClient {
             format!("{}/x/web-interface/view?bvid={id}", self.api_base)
         };
         let resp = self
-            .http
-            .get(&url)
+            .get_req(&url)
             .send()
             .await
             .map_err(|e| BiliError::Network(e.to_string()))?;
@@ -116,8 +149,7 @@ impl BiliClient {
     pub async fn fetch_live(&self, room_id: &str) -> Result<LiveCard, BiliError> {
         let init_url = format!("{}/room/v1/Room/room_init?id={room_id}", self.live_base);
         let resp = self
-            .http
-            .get(&init_url)
+            .get_req(&init_url)
             .send()
             .await
             .map_err(|e| BiliError::Network(e.to_string()))?;
@@ -137,7 +169,7 @@ impl BiliClient {
             "{}/xlive/web-room/v1/index/getInfoByRoom?room_id={real_room}",
             self.live_base
         );
-        let resp = self.http.get(&info_url).send().await.map_err(|e| BiliError::Network(e.to_string()))?;
+        let resp = self.get_req(&info_url).send().await.map_err(|e| BiliError::Network(e.to_string()))?;
         let v: serde_json::Value = resp.json().await.map_err(|e| BiliError::Network(e.to_string()))?;
         // getInfoByRoom 可能整体风控（-352，无 Cookie 场景实测）：标题/主播名全部容错；
         // 主播名从 room_init 的 uid + live_user/v1/Master/info 兜底。
@@ -145,7 +177,7 @@ impl BiliClient {
         let mut uname = v["data"]["anchorinfo"]["base_info"]["uname"].as_str().unwrap_or("").to_string();
         if uname.is_empty() && init_uid != 0 {
             let master_url = format!("{}/live_user/v1/Master/info?uid={init_uid}", self.live_base);
-            if let Ok(resp) = self.http.get(&master_url).send().await
+            if let Ok(resp) = self.get_req(&master_url).send().await
                 && let Ok(mv) = resp.json::<serde_json::Value>().await {
                     uname = mv["data"]["info"]["uname"].as_str().unwrap_or("").to_string();
                 }
@@ -155,6 +187,60 @@ impl BiliClient {
         }
         Ok(LiveCard { status, title, uname })
     }
+}
+
+/// nav 健康检查基址（测试可指向本地 mock；通过 `_CHECK_BASE` 环境变量覆盖）。
+const NAV_URL: &str = "https://api.bilibili.com/x/web-interface/nav";
+
+/// BI 轮健康检查：GET nav（带 Cookie），校验凭据有效。
+/// 成功 → Ok(BiliIdentity)；凭据失效（code -101 / isLogin=false）→ Err("凭据失效或未登录")；
+/// 其他非 0 code → Err("B 站返回 code {code}")；网络/非 200 → Err 摘要。响应体不落日志全文。
+pub async fn check_credential(cookie: &str) -> Result<BiliIdentity, String> {
+    check_credential_at(NAV_URL, cookie).await
+}
+
+/// 可注入基址的检查实现（测试指向本地 mock）。
+pub async fn check_credential_at(url: &str, cookie: &str) -> Result<BiliIdentity, String> {
+    let cookie = cookie.trim();
+    if cookie.is_empty() {
+        return Err("未配置 Cookie".to_string());
+    }
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .default_headers({
+            use reqwest::header::{HeaderMap, HeaderValue};
+            let mut h = HeaderMap::new();
+            h.insert(
+                "User-Agent",
+                HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
+            );
+            h.insert("Referer", HeaderValue::from_static("https://www.bilibili.com/"));
+            h
+        })
+        .build()
+        .map_err(|e| format!("客户端构造失败: {e}"))?;
+    let resp = http
+        .get(url)
+        .header("Cookie", cookie)
+        .send()
+        .await
+        .map_err(|e| format!("网络错误: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    let v: serde_json::Value = resp.json().await.map_err(|e| format!("响应解析失败: {e}"))?;
+    let code = v["code"].as_i64().unwrap_or(-1);
+    let is_login = v["data"]["isLogin"].as_bool().unwrap_or(false);
+    if code == 0 && is_login {
+        let mid = v["data"]["mid"].as_i64().map(|n| n.to_string()).unwrap_or_default();
+        let uname = v["data"]["uname"].as_str().unwrap_or("").to_string();
+        return Ok(BiliIdentity { mid, uname });
+    }
+    if code == -101 || !is_login {
+        return Err("凭据失效或未登录".to_string());
+    }
+    Err(format!("B 站返回 code {code}"))
 }
 
 /// 视频信息卡。
@@ -388,5 +474,45 @@ mod tests {
         assert!(format_live(&off).ends_with("状态：未开播"));
         let replay = LiveCard { status: 2, title: card.title.clone(), uname: card.uname.clone() };
         assert!(format_live(&replay).ends_with("状态：轮播中"));
+    }
+
+    /// BI 轮零漂移：无 cookie → 出站无 Cookie 头；有 cookie → 头正确。mock view 端点收头记录。
+    #[tokio::test]
+    async fn bili_client_cookie_injection_zero_drift() {
+        use std::sync::Mutex;
+        // 记录每次请求的 Cookie 头（None 表示无该头）
+        let seen: std::sync::Arc<Mutex<Vec<Option<String>>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen2 = std::sync::Arc::clone(&seen);
+        let app = axum::Router::new().route(
+            "/x/web-interface/view",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let s = std::sync::Arc::clone(&seen2);
+                async move {
+                    let c = headers.get("cookie").and_then(|v| v.to_str().ok()).map(|x| x.to_string());
+                    s.lock().unwrap().push(c);
+                    axum::Json(serde_json::json!({
+                        "code": 0,
+                        "data": { "title": "T", "owner": { "name": "U" }, "duration": 1,
+                                  "stat": { "view": 1, "danmaku": 0, "reply": 0 }, "desc": "" }
+                    }))
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        // 无 cookie：零漂移——请求无 Cookie 头
+        let c_none = BiliClient::with_base(&base);
+        c_none.fetch_video("BV1xx411c7mD", false).await.unwrap();
+        // 有 cookie：注入头部
+        let c_some = BiliClient::with_base(&base).with_cookie(Some("SESSDATA=abc; bili_jct=def"));
+        c_some.fetch_video("BV1xx411c7mD", false).await.unwrap();
+
+        let got = seen.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], None, "无 cookie → 请求不得带 Cookie 头（零漂移）");
+        assert_eq!(got[1].as_deref(), Some("SESSDATA=abc; bili_jct=def"), "有 cookie → 头正确注入");
     }
 }
