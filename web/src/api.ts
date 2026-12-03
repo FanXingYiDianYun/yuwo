@@ -358,6 +358,42 @@ export function getMemories(q?: string, limit = 50, offset = 0): Promise<{ total
   return request<{ total: number; count: number; items: MemoryItem[] }>(`/memories?${params}`)
 }
 
+// ---------- 记忆整理（做梦，AA 轮） ----------
+
+export interface DreamLogRow {
+  id: number
+  chat_id: string
+  status: 'done' | 'rejected' | 'skipped' | 'error'
+  kept: number
+  merged: number
+  dropped: number
+  detail: string
+  created_at: number
+}
+
+export interface DreamStatus {
+  last_at: number
+  throttle_secs: number
+  backups: string[]
+  backup_dir: string
+}
+
+export function runMemoryDream(force = true): Promise<{ ok: boolean; groups: number; merged: number; dropped: number; rejected: number }> {
+  return request<{ ok: boolean; groups: number; merged: number; dropped: number; rejected: number }>('/memory/dream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force }),
+  })
+}
+
+export function getDreamLog(limit = 50): Promise<{ items: DreamLogRow[] }> {
+  return request<{ items: DreamLogRow[] }>(`/memory/dream/log?limit=${limit}`)
+}
+
+export function getDreamStatus(): Promise<DreamStatus> {
+  return request<DreamStatus>('/memory/dream/status')
+}
+
 export function addMemory(content: string): Promise<{ ok: boolean; error?: string }> {
   return request<{ ok: boolean; error?: string }>('/memory', {
     method: 'POST',

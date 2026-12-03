@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Brain, User } from 'lucide-vue-next'
-import { addMemory, deleteMemory, deletePerson, getConfig, getMemories, getPersons, putConfig, type MemoryItem, type PersonItem } from '../api'
+import { addMemory, deleteMemory, deletePerson, getDreamLog, getDreamStatus, getConfig, getMemories, getPersons, putConfig, runMemoryDream, type DreamLogRow, type DreamStatus, type MemoryItem, type PersonItem } from '../api'
 import { toast } from '../components/toast'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -15,6 +15,51 @@ const search = ref('')
 const newContent = ref('')
 const extractOn = ref(true)
 const extractLoaded = ref(false)
+
+// 记忆整理（做梦，AA 轮）
+const dreamStatus = ref<DreamStatus | null>(null)
+const dreamLog = ref<DreamLogRow[]>([])
+const dreaming = ref(false)
+
+const DREAM_STATUS: Record<string, { label: string; cls: string }> = {
+  done: { label: '已完成', cls: 'chip-ok' },
+  rejected: { label: '已拒收', cls: 'chip-bad' },
+  skipped: { label: '已跳过', cls: 'chip-muted' },
+  error: { label: '出错', cls: 'chip-bad' },
+}
+
+function lastDreamText(s: DreamStatus | null): string {
+  if (!s || !s.last_at) return '从未'
+  const sec = Math.max(0, Math.floor(Date.now() / 1000) - s.last_at)
+  if (sec < 3600) return `${sec} 秒前`
+  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时前`
+  if (sec < 86400 * 30) return `${Math.floor(sec / 86400)} 天前`
+  if (sec < 86400 * 365) return `${Math.floor(sec / (86400 * 30))} 个月前`
+  return '超过一年'
+}
+
+async function loadDream() {
+  try {
+    const [st, lg] = await Promise.all([getDreamStatus(), getDreamLog(30)])
+    dreamStatus.value = st
+    dreamLog.value = lg.items
+  } catch { /* toast 已提示 */ }
+}
+
+async function runDream() {
+  dreaming.value = true
+  try {
+    const r = await runMemoryDream(true)
+    if (r.groups > 0) {
+      toast(`整理完成：合并 ${r.merged} 条、删除 ${r.dropped} 条`)
+    } else {
+      toast('已跳过（24h 内）')
+    }
+    await loadDream()
+  } catch { /* toast 已提示 */ } finally {
+    dreaming.value = false
+  }
+}
 
 // 人物记忆（卡3）
 const personItems = ref<PersonItem[]>([])
@@ -123,12 +168,42 @@ onMounted(() => {
   load(true)
   loadExtractFlag()
   loadPersons(true)
+  loadDream()
 })
 </script>
 
 <template>
   <div>
     <h1 class="page-title">记忆库</h1>
+
+    <div class="card" style="margin-bottom: 12px">
+      <div class="card-title-row">
+        <div class="card-title">记忆整理（做梦）</div>
+        <span class="dream-status">
+          上次整理：{{ lastDreamText(dreamStatus) }} · 备份 {{ dreamStatus?.backups.length ?? 0 }} 份
+        </span>
+        <button class="btn btn-primary dream-btn" :disabled="dreaming" @click="runDream">整理一次</button>
+      </div>
+      <div class="hint">
+        整理在服务启动时自动进行（距上次 ≥24 小时）；整理前自动备份最近 5 份，LLM 输出经三重校验（覆盖完整/删减限比/失败回滚），任何校验不过该组保持原状。
+      </div>
+      <table v-if="dreamLog.length" class="table">
+        <thead>
+          <tr><th class="th">时间</th><th class="th">会话</th><th class="th">状态</th><th class="th">保留</th><th class="th">合并</th><th class="th">删除</th><th class="th">摘要</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="row in dreamLog" :key="row.id">
+            <td class="td">{{ fmtTime(row.created_at) }}</td>
+            <td class="td mono">{{ row.chat_id || '（全局）' }}</td>
+            <td class="td"><span class="chip" :class="DREAM_STATUS[row.status]?.cls ?? 'chip-muted'">{{ DREAM_STATUS[row.status]?.label ?? row.status }}</span></td>
+            <td class="td">{{ row.kept }}</td>
+            <td class="td">{{ row.merged }}</td>
+            <td class="td">{{ row.dropped }}</td>
+            <td class="td detail" :title="row.detail">{{ row.detail || '—' }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
 
     <div class="card" style="margin-bottom: 12px">
       <div class="card-title-row">
@@ -255,4 +330,15 @@ onMounted(() => {
 .hint { font-size: var(--font-13); color: var(--text-2); }
 .switch-wrap { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .switch-label { font-size: var(--font-13); color: var(--text-2); }
+.dream-status { font-size: var(--font-13); color: var(--text-2); }
+.dream-btn { margin-left: auto; }
+.detail {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chip-ok { color: var(--ok); }
+.chip-bad { color: var(--danger); }
+.chip-muted { color: var(--text-2); }
 </style>
