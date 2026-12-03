@@ -199,7 +199,8 @@ impl Hub {
 
         // 6.6) 链接自动解析（内置模块专属；触发面白名单见 docs/policies.md）
         // BI 轮：调用点读 store kv 现值注入可选 Cookie（binding-is-truth；未配置 → with_cookie(None) 零漂移）
-        let bili_cookie = self.state.store.get("bili_cookie");
+        // 凭据 kv 由 web 端 set_raw 无前缀写入，此处必须 get_raw 对称读取（get 带 cfg. 前缀将读不到）。
+        let bili_cookie = self.state.store.get_raw("bili_cookie");
         let bili_client = self.state.bili.with_cookie(bili_cookie.as_deref());
         if let Some(action) = self.modules.handle_auto(&bili_client, &ctx).await {
             self.execute_action_log(&chat, &action).await;
