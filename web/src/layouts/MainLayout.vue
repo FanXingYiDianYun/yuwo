@@ -76,6 +76,7 @@ const nav: NavGroup[] = [
     label: '平台',
     items: [
       { label: 'B站', to: '/platform/bilibili', icon: Cpu },
+      { label: 'B站凭据', to: '/platform/bili', icon: KeyRound },
       { label: '群管', to: '/platform/groupadmin', icon: ShieldCheck },
       { label: '工具总线', to: '/platform/tools', icon: Wrench },
     ],

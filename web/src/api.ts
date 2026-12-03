@@ -742,3 +742,35 @@ export function getPersonaPresets(): Promise<{ items: PersonaPresetItem[] }> {
 export function loadPersonaPreset(id: string): Promise<{ ok: boolean; compiled: string }> {
   return request(`/persona_presets/${encodeURIComponent(id)}`, { method: 'POST' })
 }
+
+// ---------- B 站凭据托管与健康检查（BI 轮） ----------
+
+export interface BiliCredentialView {
+  has_cookie: boolean
+  last_check_at: number
+  last_ok: boolean
+  uname: string
+  reason: string
+}
+
+export function getBiliCredential(): Promise<BiliCredentialView> {
+  return request<BiliCredentialView>('/bili/credential')
+}
+
+export function setBiliCookie(cookie: string): Promise<{ ok: boolean; has_cookie: boolean }> {
+  return request<{ ok: boolean; has_cookie: boolean }>('/bili/credential', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cookie }),
+  })
+}
+
+export function clearBiliCookie(): Promise<{ ok: boolean; has_cookie: boolean }> {
+  return setBiliCookie('')
+}
+
+export function checkBiliCredential(): Promise<{ ok: boolean; uname?: string; mid?: string; reason?: string }> {
+  return request<{ ok: boolean; uname?: string; mid?: string; reason?: string }>('/bili/credential/check', {
+    method: 'POST',
+  })
+}

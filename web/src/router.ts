@@ -15,6 +15,7 @@ import MoodView from './views/MoodView.vue'
 import VoiceView from './views/VoiceView.vue'
 import ProactiveView from './views/ProactiveView.vue'
 import BilibiliView from './views/BilibiliView.vue'
+import BiliView from './views/BiliView.vue'
 import GroupAdminView from './views/GroupAdminView.vue'
 import ImageView from './views/ImageView.vue'
 import ToolsView from './views/ToolsView.vue'
@@ -37,6 +38,7 @@ export const router = createRouter({
     { path: '/expression/image', component: ImageView },
     // 平台
     { path: '/platform/bilibili', component: BilibiliView },
+    { path: '/platform/bili', component: BiliView },
     { path: '/platform/groupadmin', component: GroupAdminView },
     { path: '/platform/tools', component: ToolsView },
     // 系统
