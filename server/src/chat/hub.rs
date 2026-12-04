@@ -217,85 +217,12 @@ impl Hub {
         };
         let _permit = self.state.llm_permits.acquire().await;
 
-        // 7) 组装 messages：system = 心情行 → 会话记忆块 → 人物记忆块 → 表情包目录 → 人格 → 行为边界（边界最后=最高遵从显著性）
-        let persona = self.state.policies.read_persona();
-        let boundary = self.state.policies.read_boundary();
-        let (mv, me) = self.state.get_mood().await;
-        let mood_text = if self.state.has_mood_record().await { mood_line(mv, me) } else { String::new() };
-        let mut memory_block = self.state.memory.inject_context(&chat).await;
-        let injects = self.modules.collect_injections(&ctx).await;
-        if !injects.is_empty() {
-            if !memory_block.is_empty() {
-                memory_block.push_str("\n\n");
-            }
-            memory_block.push_str(&injects.join("\n\n"));
-        }
-        let person_block = self.state.memory.inject_person_context(&sender_openid).await;
-        // T 轮：表情包目录注入（仅已标注表情；开关关或无已标注 → 空串，system 与旧逐字一致）
-        // V 轮：叠加目录注入概率掷签（probability>=100 恒注入零漂移；调低则按 entropy 掷签，未注入时
-        // 目录为空 → 既有"无目录剥离标记"路径自然兜底，防泄漏语义零新增）
-        let (catalog_on, catalog_prob) = {
-            let c = self.state.cfg.read().await;
-            (c.sticker_catalog_enabled, c.sticker_catalog_probability)
-        };
-        let catalog: Vec<(String, String)> =
-            if catalog_on && catalog_roll(catalog_prob, now_entropy()) {
-                self.state.store.sticker_catalog(30)
-            } else {
-                Vec::new()
-            };
-        let sticker_block = if catalog.is_empty() {
-            String::new()
-        } else {
-            let mut b = String::from(
-                "可用的表情包目录（如想发表情包，可在回复文本中写 [[表情:编号]]，至多一张；没有合适的就不要写）：",
-            );
-            for (i, (_hash, desc)) in catalog.iter().enumerate() {
-                b.push_str(&format!("\n{}. {}", i + 1, desc));
-            }
-            b
-        };
+        // 7) 组装 messages（UI-1 轮：提取为 build_main_messages 同源函数——主路径与调试对话台共用，
+        // 严禁第二实现；函数体与原内联代码逐段等价，零漂移）
         let recent = session.recent(12).await;
-        // Y 轮：工具总线——按 eligibility 组装工具说明段（默认全关 → 空串零漂移；
-        // 拼到 sticker_block 末尾 = build_system 段序 sticker→persona 之间，零改 build_system）。
+        let (messages, tool_active, catalog) =
+            crate::chat::hub::build_main_messages(&self.state, &self.modules, &chat, &sender_openid, &ctx, &recent).await;
         let is_group_chat = matches!(chat, ChatId::Group(_));
-        let (tool_section, tool_active) = {
-            let c = self.state.cfg.read().await.clone();
-            let bush_on = c.bush_enabled;
-            let order_on = c.order_tools_enabled;
-            // bash 仅 c2c 且 sender ∈ allowed∪{owner}（群聊永远无 bash）
-            let owner = c.owner_openid.clone();
-            let allowed: Vec<String> = c.bush_allowed_users.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-            let sender_allowed = !is_group_chat && (sender_openid == owner || allowed.iter().any(|a| a == &sender_openid));
-            let whitelist = if bush_on { self.state.store.bush_all() } else { Vec::new() };
-            let section = crate::chat::tools::tools_system_section(bush_on, sender_allowed, &whitelist, order_on);
-            // 有任一工具可用 → 激活两段式（关闭时零追加零漂移）
-            let active = !section.is_empty();
-            (section, active)
-        };
-        let sticker_block_with_tools = if tool_section.is_empty() {
-            sticker_block
-        } else {
-            let mut b = sticker_block;
-            if !b.is_empty() {
-                b.push_str("\n\n");
-            }
-            b.push_str(&tool_section);
-            b
-        };
-        let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: build_system(&persona, &boundary, &mood_text, &memory_block, &person_block, &sticker_block_with_tools) }];
-        // AA 轮：时间感知——主对话 system 末尾追加当前时间行（位置在一切指令段之后；
-        // 语音指令行在下方分支再追加，仍居其后。记忆提取/歌词/工具等独立调用不追加。）
-        messages[0].content.push_str(&format!("\n\n{}", crate::chat::dream::current_time_line(chrono::Local::now())));
-        for m in recent {
-            messages.push(ChatTurn {
-                role: match m.role {
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                },
-                content: m.content,
-            });
-        }
 
         // 12) LLM 调用与发送（X 轮三态：语音气泡优先 → W 轮流式 → 既有非流式；
         //     trial 下既不语音也不流式，走既有非流式零漂移）
@@ -323,8 +250,12 @@ impl Hub {
             (n, full, sent, false, t)
         } else if trial || !stream_on {
             // ===== 既有非流式路径（W 轮起逐字保留为关闭分支；H-G1 清洗先于拆条红线在此路径不变）=====
-            let reply_text = match llm.complete(&messages).await {
-                Ok(t) => t,
+            // UI-1 轮：Token 记账（caller=main；complete_with_usage 与 complete 同源实现，零漂移）
+            let reply_text = match llm.complete_with_usage(&messages).await {
+                Ok((t, usage)) => {
+                    note_usage(&self.state.store, &chat.to_string(), "main", llm.model(), usage, crate::chat::memory::now_secs());
+                    t
+                }
                 Err(e) => {
                     match &e {
                         LlmError::NotConfigured => tracing::warn!("LLM 未配置，不回复"),
@@ -737,8 +668,11 @@ impl Hub {
             },
             ChatTurn { role: "user", content: arg.to_string() },
         ];
-        let lyrics = match llm.complete(&messages).await {
-            Ok(t) => t,
+        let lyrics = match llm.complete_with_usage(&messages).await {
+            Ok((t, usage)) => {
+                note_usage(&self.state.store, &chat.to_string(), "sing", llm.model(), usage, crate::chat::memory::now_secs());
+                t
+            }
             Err(e) => {
                 tracing::warn!("歌词生成失败: {e}");
                 let _ = self.send_reply(chat, &[lyricsfail]).await;
@@ -826,28 +760,8 @@ impl Hub {
     /// 返回成功条数；messages_sent 在此计数。trial 判断由调用方负责。
     /// 人质感（T 轮）：仅气泡之间插 300..=1200ms 随机延迟（最后一个气泡后不睡）；单气泡零延迟。
     async fn send_reply(&self, chat: &ChatId, bubbles: &[String]) -> usize {
-        let mut sent = 0;
-        for (i, bubble) in bubbles.iter().enumerate() {
-            if i > 0 {
-                tokio::time::sleep(Duration::from_millis(bubble_delay_ms(now_entropy()))).await;
-            }
-            let Some((window_msg_id, seq)) = self.state.windows.acquire(chat).await else {
-                tracing::warn!("被动回复窗口耗尽/过期，停止余下气泡（{} 条未发）", bubbles.len() - i);
-                break;
-            };
-            let body = SendMessageBody::text(bubble, Some(&window_msg_id), Some(seq));
-            let r = match chat {
-                ChatId::Group(gid) => send_group(&self.state.rest, gid, &body).await,
-                ChatId::C2c(uid) => send_c2c(&self.state.rest, uid, &body).await,
-            };
-            if let Err(e) = r {
-                tracing::warn!("发送失败（{chat} seq={seq}），终止余下气泡: {e}");
-                break;
-            }
-            sent += 1;
-            self.state.stats.set(|s| s.messages_sent += 1);
-        }
-        sent
+        // UI-1 轮：委托 send_replies 自由函数（调试对话台真实发送同源复用，单一实现）
+        send_replies(&self.state, chat, bubbles).await
     }
 
     /// W 轮：发送单条气泡（send_reply 的单条体，行为零漂移）。
@@ -886,8 +800,11 @@ impl Hub {
         messages: &[ChatTurn],
     ) -> (Option<u32>, String, usize, bool) {
         // a) 一次性非流式 complete（语音模式严禁走流式）
-        let reply_text = match llm.complete(messages).await {
-            Ok(t) => t,
+        let reply_text = match llm.complete_with_usage(messages).await {
+            Ok((t, usage)) => {
+                note_usage(&self.state.store, &chat.to_string(), "main", llm.model(), usage, crate::chat::memory::now_secs());
+                t
+            }
             Err(e) => {
                 match &e {
                     LlmError::NotConfigured => tracing::warn!("LLM 未配置，不回复"),
@@ -1063,8 +980,12 @@ impl Hub {
                     },
                     ChatTurn { role: "user", content: theme.to_string() },
                 ];
-                let lyrics = match llm.complete(&ly_messages).await {
-                    Ok(t) => t,
+                let lyrics = match llm.complete_with_usage(&ly_messages).await {
+                    Ok((t, usage)) => {
+                        // UI-1 轮：工具内 sing 歌词记账（caller=sing；now/chat_str 由 run_tool 作用域提供）
+                        note_usage(&self.state.store, &chat_str, "sing", llm.model(), usage, now);
+                        t
+                    }
                     Err(_) => {
                         self.state
                             .store
@@ -1165,8 +1086,12 @@ impl Hub {
         trial: bool,
         is_group: bool,
     ) -> (Option<u32>, String, usize, bool) {
-        let phase1 = match llm.complete(messages).await {
-            Ok(t) => t,
+        let phase1 = match llm.complete_with_usage(messages).await {
+            Ok((t, usage)) => {
+                // UI-1 轮：工具两段式 phase1 记账（caller=tool）
+                note_usage(&self.state.store, &chat.to_string(), "tool", llm.model(), usage, crate::chat::memory::now_secs());
+                t
+            }
             Err(e) => {
                 match &e {
                     LlmError::NotConfigured => tracing::warn!("LLM 未配置，不回复"),
@@ -1204,8 +1129,10 @@ impl Hub {
         });
 
         // phase2：再出现任何工具标记一律剥离（无递归）；Err → 固定文案 + 照发 pending 媒体
-        let final_text = match llm.complete(&p2).await {
-            Ok(t) => {
+        let final_text = match llm.complete_with_usage(&p2).await {
+            Ok((t, usage)) => {
+                // UI-1 轮：工具两段式 phase2 记账（caller=tool）
+                note_usage(&self.state.store, &chat.to_string(), "tool", llm.model(), usage, crate::chat::memory::now_secs());
                 let cleaned = cleaning.apply(&crate::chat::tools::strip_all_tool_markers(&t), &secrets);
                 let (_, stripped) = extract_sticker_marker(&cleaned);
                 stripped
@@ -1341,6 +1268,12 @@ impl Hub {
         if stream_failed && sent_count > 0 {
             tracing::warn!("流式中途失败，已发 {sent_count} 条，不回落（防重复内容）");
         }
+        // UI-1 轮：流式路径记账（T0 实测当前端点流式帧不回 usage → 记 0 + no_usage=1；
+        // 回落分支 sent_count==0 不在此记，由 fallback_legacy_nonstream 记非流式真值）
+        if !stream_failed || sent_count > 0 {
+            let stream_usage = crate::chat::llm::UsageInfo { prompt_tokens: 0, completion_tokens: 0, no_usage: true };
+            note_usage(&self.state.store, &chat.to_string(), "main", llm.model(), stream_usage, crate::chat::memory::now_secs());
+        }
 
         // 全 raw 剥离表情标记（history/chatlog 用；与非流式 extract_sticker_marker(全文) 语义一致）
         let reply_full = extract_sticker_marker(&raw).1;
@@ -1357,7 +1290,9 @@ impl Hub {
         cleaning: &crate::policies::cleaning::CleaningConfig,
         secrets: &[&str],
     ) -> Option<(Option<u32>, String, usize)> {
-        let reply_text = llm.complete(messages).await.ok()?;
+        let (reply_text, usage) = llm.complete_with_usage(messages).await.ok()?;
+        // UI-1 轮：流式回落非流式记账（caller=main，真值）
+        note_usage(&self.state.store, &chat.to_string(), "main", llm.model(), usage, crate::chat::memory::now_secs());
         let cleaned = cleaning.apply(&reply_text, secrets);
         let (marker_num, marker_stripped) = extract_sticker_marker(&cleaned);
         let bubbles = parse_reply(&marker_stripped);
@@ -1365,6 +1300,18 @@ impl Hub {
         Some((marker_num, marker_stripped, sent_count))
     }
 
+}
+
+/// UI-1 轮：Token 记账落库辅助（store 写失败静默——记账是旁路，不得影响主流程）。
+pub(crate) fn note_usage(
+    store: &crate::store::ConfigRepo,
+    chat_id: &str,
+    caller: &str,
+    model: &str,
+    u: crate::chat::llm::UsageInfo,
+    now: i64,
+) {
+    store.token_insert(chat_id, caller, model, u.prompt_tokens, u.completion_tokens, u.no_usage, now);
 }
 
 /// 人质感（T 轮）：气泡间隔 300..=1200ms（纯函数，seed 由调用方注入；300 + seed%901）。
@@ -1380,6 +1327,125 @@ pub(crate) fn catalog_roll(probability: i64, entropy: u32) -> bool {
 /// X 轮：聊天语音气泡掷签（纯函数；0 恒假=零漂移生命线；100 恒真；介于其间按 entropy%100 掷签）。
 pub(crate) fn chat_voice_roll(probability: i64, entropy: u32) -> bool {
     probability > 0 && (entropy % 100) < probability as u32
+}
+
+/// UI-1 轮：主对话 system 组装同源函数（§2.3：调试对话台预览与真实对话**必须**共用此函数，
+/// 严禁复制粘贴第二实现）。段序与既有内联代码逐段等价：
+/// 心情行 → 会话记忆块（含模块注入）→ 人物记忆块 → 表情包目录（掷签）→ 工具段 → 人格 → 行为边界，
+/// 末尾追加当前时间行（AA 轮），history 追加 recent。返回 (messages, tool_active, catalog)
+/// ——catalog 与 system 段同一掷签结果（表情发送校验用第 N 项，须与注入目录一致）。
+pub(crate) async fn build_main_messages(
+    state: &crate::state::AppState,
+    modules: &crate::modules::ModuleRegistry,
+    chat: &ChatId,
+    sender_openid: &str,
+    ctx: &crate::modules::MsgCtx,
+    recent: &[ChatMessage],
+) -> (Vec<ChatTurn>, bool, Vec<(String, String)>) {
+    // 7) 组装 messages：system = 心情行 → 会话记忆块 → 人物记忆块 → 表情包目录 → 人格 → 行为边界（边界最后=最高遵从显著性）
+    let persona = state.policies.read_persona();
+    let boundary = state.policies.read_boundary();
+    let (mv, me) = state.get_mood().await;
+    let mood_text = if state.has_mood_record().await { mood_line(mv, me) } else { String::new() };
+    let mut memory_block = state.memory.inject_context(chat).await;
+    let injects = modules.collect_injections(ctx).await;
+    if !injects.is_empty() {
+        if !memory_block.is_empty() {
+            memory_block.push_str("\n\n");
+        }
+        memory_block.push_str(&injects.join("\n\n"));
+    }
+    let person_block = state.memory.inject_person_context(sender_openid).await;
+    // T 轮：表情包目录注入（仅已标注表情；开关关或无已标注 → 空串，system 与旧逐字一致）
+    // V 轮：叠加目录注入概率掷签（probability>=100 恒注入零漂移；调低则按 entropy 掷签）
+    let (catalog_on, catalog_prob) = {
+        let c = state.cfg.read().await;
+        (c.sticker_catalog_enabled, c.sticker_catalog_probability)
+    };
+    let catalog: Vec<(String, String)> =
+        if catalog_on && catalog_roll(catalog_prob, now_entropy()) {
+            state.store.sticker_catalog(30)
+        } else {
+            Vec::new()
+        };
+    let sticker_block = if catalog.is_empty() {
+        String::new()
+    } else {
+        let mut b = String::from(
+            "可用的表情包目录（如想发表情包，可在回复文本中写 [[表情:编号]]，至多一张；没有合适的就不要写）：",
+        );
+        for (i, (_hash, desc)) in catalog.iter().enumerate() {
+            b.push_str(&format!("\n{}. {}", i + 1, desc));
+        }
+        b
+    };
+    // Y 轮：工具总线——按 eligibility 组装工具说明段（默认全关 → 空串零漂移；
+    // 拼到 sticker_block 末尾 = build_system 段序 sticker→persona 之间，零改 build_system）。
+    let is_group_chat = matches!(chat, ChatId::Group(_));
+    let (tool_section, tool_active) = {
+        let c = state.cfg.read().await.clone();
+        let bush_on = c.bush_enabled;
+        let order_on = c.order_tools_enabled;
+        // bash 仅 c2c 且 sender ∈ allowed∪{owner}（群聊永远无 bash）
+        let owner = c.owner_openid.clone();
+        let allowed: Vec<String> = c.bush_allowed_users.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let sender_allowed = !is_group_chat && (sender_openid == owner || allowed.iter().any(|a| a == sender_openid));
+        let whitelist = if bush_on { state.store.bush_all() } else { Vec::new() };
+        let section = crate::chat::tools::tools_system_section(bush_on, sender_allowed, &whitelist, order_on);
+        // 有任一工具可用 → 激活两段式（关闭时零追加零漂移）
+        let active = !section.is_empty();
+        (section, active)
+    };
+    let sticker_block_with_tools = if tool_section.is_empty() {
+        sticker_block
+    } else {
+        let mut b = sticker_block;
+        if !b.is_empty() {
+            b.push_str("\n\n");
+        }
+        b.push_str(&tool_section);
+        b
+    };
+    let mut messages: Vec<ChatTurn> = vec![ChatTurn { role: "system", content: build_system(&persona, &boundary, &mood_text, &memory_block, &person_block, &sticker_block_with_tools) }];
+    // AA 轮：时间感知——主对话 system 末尾追加当前时间行（位置在一切指令段之后）
+    messages[0].content.push_str(&format!("\n\n{}", crate::chat::dream::current_time_line(chrono::Local::now())));
+    for m in recent {
+        messages.push(ChatTurn {
+            role: match m.role {
+                Role::User => "user",
+                Role::Assistant => "assistant",
+            },
+            content: m.content.clone(),
+        });
+    }
+    (messages, tool_active, catalog)
+}
+
+/// UI-1 轮：发送拆条气泡（自由函数形态——Hub::send_reply 与调试对话台真实发送同源复用，单一实现）。
+/// 循环 acquire 窗口→发送→气泡间 300..=1200ms 随机延迟→失败 break；messages_sent 在此计数。
+pub(crate) async fn send_replies(state: &crate::state::AppState, chat: &ChatId, bubbles: &[String]) -> usize {
+    let mut sent = 0;
+    for (i, bubble) in bubbles.iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(bubble_delay_ms(now_entropy()))).await;
+        }
+        let Some((window_msg_id, seq)) = state.windows.acquire(chat).await else {
+            tracing::warn!("被动回复窗口耗尽/过期，停止余下气泡（{} 条未发）", bubbles.len() - i);
+            break;
+        };
+        let body = SendMessageBody::text(bubble, Some(&window_msg_id), Some(seq));
+        let r = match chat {
+            ChatId::Group(gid) => send_group(&state.rest, gid, &body).await,
+            ChatId::C2c(uid) => send_c2c(&state.rest, uid, &body).await,
+        };
+        if let Err(e) = r {
+            tracing::warn!("发送失败（{chat} seq={seq}），终止余下气泡: {e}");
+            break;
+        }
+        sent += 1;
+        state.stats.set(|s| s.messages_sent += 1);
+    }
+    sent
 }
 
 /// 延迟随机源（SystemTime 亚秒纳秒；纯函数拿不到时钟，由调用方注入）。
@@ -1403,14 +1469,15 @@ pub(crate) fn extract_sticker_marker(text: &str) -> (Option<u32>, String) {
 }
 
 /// X 轮：语气标记 `[[语气:...]]`（1..=40 字符）取第一个；无则 None。
-fn extract_voice_tone(text: &str) -> Option<String> {
+/// UI-1 轮：提为 pub(crate)——调试对话台标记命中展示同源复用（严禁第二实现）。
+pub(crate) fn extract_voice_tone(text: &str) -> Option<String> {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::Regex::new(r"\[\[语气:([^\]]{1,40})\]\]").unwrap());
     re.captures(text).map(|c| c[1].to_string())
 }
 
 /// X 轮：剥离全文所有 `[[语气:...]]` 标记（语音文本与降级文本、history 均不得含）。
-fn strip_voice_tone(text: &str) -> String {
+pub(crate) fn strip_voice_tone(text: &str) -> String {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::Regex::new(r"\[\[语气:[^\]]{1,40}\]\]").unwrap());
     re.replace_all(text, "").to_string()

@@ -38,6 +38,14 @@ impl WindowStore {
         self.map.write().await.insert(chat.to_string(), ReplyWindow::from_event(chat, msg_id));
     }
 
+    /// UI-1 轮：窗口存在性预检（调试台真实发送前置；不消耗窗口配额——判定条件与 acquire 一致）。
+    pub async fn has_window(&self, chat: &ChatId) -> bool {
+        let map = self.map.read().await;
+        map.get(&chat.to_string())
+            .map(|w| Instant::now() < w.expires_at && w.used < w.max)
+            .unwrap_or(false)
+    }
+
     /// 申请一次被动回复：返回 (msg_id, msg_seq)（seq 从 1 递增）；过期/超次返回 None。
     pub async fn acquire(&self, chat: &ChatId) -> Option<(String, u32)> {
         let mut map = self.map.write().await;

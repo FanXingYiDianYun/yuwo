@@ -21,6 +21,31 @@ pub struct ChatTurn {
     pub content: String,
 }
 
+/// UI-1 轮：一次 LLM 调用的用量（供 Token 记账）。
+#[derive(Debug, Clone)]
+pub struct UsageInfo {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    /// 端点未返回 usage 字段（流式常见）记 1。
+    pub no_usage: bool,
+}
+
+impl UsageInfo {
+    fn zero_no_usage() -> Self {
+        Self { prompt_tokens: 0, completion_tokens: 0, no_usage: true }
+    }
+}
+
+/// 解析 OpenAI 兼容响应体 usage 字段（T0 实测：当前绑定供应商支持）。
+fn parse_usage(v: &serde_json::Value) -> UsageInfo {
+    let Some(u) = v.get("usage").and_then(|u| u.as_object()) else {
+        return UsageInfo::zero_no_usage();
+    };
+    let prompt = u.get("prompt_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
+    let completion = u.get("completion_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
+    UsageInfo { prompt_tokens: prompt, completion_tokens: completion, no_usage: false }
+}
+
 pub struct LlmClient {
     http: Client,
     base_url: String,
@@ -55,8 +80,16 @@ impl LlmClient {
         !self.api_key.is_empty()
     }
 
-    /// 一次补全。
-    pub async fn complete(&self, messages: &[ChatTurn]) -> Result<String, LlmError> {
+    /// 当前模型名（Token 记账记录用）。
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// 非流式内部实现（content + usage 一次请求取齐；T0 实测当前绑定供应商含 usage 真值）。
+    async fn complete_inner(
+        &self,
+        messages: &[ChatTurn],
+    ) -> Result<(String, UsageInfo), LlmError> {
         if !self.configured() {
             return Err(LlmError::NotConfigured);
         }
@@ -101,10 +134,27 @@ impl LlmClient {
         }
         let v: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| LlmError::Request(format!("响应解析失败: {e}")))?;
-        v["choices"][0]["message"]["content"]
+        let content = v["choices"][0]["message"]["content"]
             .as_str()
             .map(|s| s.to_string())
-            .ok_or_else(|| LlmError::Request(format!("响应缺少 choices[0].message.content: {}", truncate(&text, 200))))
+            .ok_or_else(|| LlmError::Request(format!("响应缺少 choices[0].message.content: {}", truncate(&text, 200))))?;
+        Ok((content, parse_usage(&v)))
+    }
+
+    /// 一次补全（既有签名逐字不动；委托 complete_inner 取 content，usage 丢弃——零漂移）。
+    /// UI-1 轮：生产调用面已全切 complete_with_usage（Token 记账）；本方法保留为既有
+    /// 公开 API 与测试锚点（零漂移红线——签名不删不改）。
+    #[allow(dead_code)]
+    pub async fn complete(&self, messages: &[ChatTurn]) -> Result<String, LlmError> {
+        Ok(self.complete_inner(messages).await?.0)
+    }
+
+    /// UI-1 轮：非流式 + 用量采集（Token 记账入口）。
+    pub async fn complete_with_usage(
+        &self,
+        messages: &[ChatTurn],
+    ) -> Result<(String, UsageInfo), LlmError> {
+        self.complete_inner(messages).await
     }
 
     /// SSE 流式补全（W 轮）：请求 body 同 complete 加 "stream": true；返回 mpsc receiver，
@@ -217,7 +267,26 @@ impl LlmClient {
     /// JSON 模式调用：请求体加 "response_format":{"type":"json_object"}；
     /// 请求失败（HTTP 4xx/传输错误）→ 去掉 response_format 降级重试一次。
     /// 响应 content 直接解析 JSON；失败 → 取第一个 '{' 到最后一个 '}' 子串再解析；仍失败 → Err。
+    /// UI-1 轮：生产调用面已全切 extract_json_with_usage（记忆提取记账）；本方法保留为既有
+    /// 公开 API 与测试锚点（零漂移红线）——仅测试使用。
+    #[allow(dead_code)]
     pub async fn extract_json(&self, messages: &[ChatTurn]) -> Result<serde_json::Value, LlmError> {
+        Ok(self.extract_json_inner(messages).await?.0)
+    }
+
+    /// UI-1 轮：JSON 模式 + 用量采集（记忆提取记账；extract_json 签名逐字不动）。
+    pub async fn extract_json_with_usage(
+        &self,
+        messages: &[ChatTurn],
+    ) -> Result<(serde_json::Value, UsageInfo), LlmError> {
+        self.extract_json_inner(messages).await
+    }
+
+    /// JSON 模式内部实现（content JSON + usage 一次请求取齐）。
+    async fn extract_json_inner(
+        &self,
+        messages: &[ChatTurn],
+    ) -> Result<(serde_json::Value, UsageInfo), LlmError> {
         if !self.configured() {
             return Err(LlmError::NotConfigured);
         }
@@ -267,7 +336,7 @@ impl LlmClient {
             .ok_or_else(|| LlmError::Request(format!("响应缺少 content: {}", truncate(&text, 200))))?;
         // 直接解析；失败 → 取 {..} 子串再解析
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(content) {
-            return Ok(parsed);
+            return Ok((parsed, parse_usage(&v)));
         }
         let first = content.find('{').ok_or_else(|| {
             LlmError::Request(format!("content 非 JSON: {}", truncate(content, 200)))
@@ -275,8 +344,9 @@ impl LlmClient {
         let last = content.rfind('}').ok_or_else(|| {
             LlmError::Request(format!("content 非 JSON: {}", truncate(content, 200)))
         })?;
-        serde_json::from_str(&content[first..=last])
-            .map_err(|e| LlmError::Request(format!("content JSON 解析失败: {e}")))
+        let parsed = serde_json::from_str(&content[first..=last])
+            .map_err(|e| LlmError::Request(format!("content JSON 解析失败: {e}")))?;
+        Ok((parsed, parse_usage(&v)))
     }
 }
 

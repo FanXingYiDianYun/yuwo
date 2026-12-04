@@ -160,6 +160,18 @@ pub fn strip_all_tool_markers(text: &str) -> String {
     strip_re().replace_all(text, "").to_string()
 }
 
+/// UI-1 轮：调试对话台工具标记**展示**用（仅报告命中种类，不执行——同源 extract_tool_marker 包装）。
+/// 返回首个工具标记短名（"bash"/"draw"/"sing"/"meme"）；无标记或畸形 → None。
+pub fn extract_tool_display(text: &str) -> Option<String> {
+    let name = match extract_tool_marker(text)? {
+        ToolRequest::Bash(_) => "bash",
+        ToolRequest::Draw(_) => "draw",
+        ToolRequest::Sing(_) => "sing",
+        ToolRequest::Meme => "meme",
+    };
+    Some(name.to_string())
+}
+
 /// 解析 LLM 回复中的**第一个**工具标记。无标记或畸形 → None。
 /// 说明：[[tool:meme]] 无参形态由正则 `[^\]]{1,200}` 捕获 "meme"（tool: 后紧跟 meme）。
 pub fn extract_tool_marker(text: &str) -> Option<ToolRequest> {

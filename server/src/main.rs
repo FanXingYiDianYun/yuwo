@@ -18,14 +18,25 @@ fn main() {
     // 加载 .env（存在才加载，不覆盖已有环境变量）
     let _ = dotenvy::dotenv();
 
-    logging::init();
-
     // 依赖树同时启用 rustls 的 aws-lc-rs 与 ring 两个 CryptoProvider
     //（reqwest 0.13 默认 aws-lc-rs；edge-tts-rust 的 reqwest 0.12/tokio-tungstenite 0.28 走 ring），
     // 不显式安装时 rustls 无法自动选择，WS/TLS 连接会 panic。这里固定用 aws-lc-rs。
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cfg = config::Config::from_env();
+
+    // UI-1 轮：先开配置仓库（kv 可指定日志目录），再初始化双层日志
+    let store = match store::ConfigRepo::open(&cfg.data_dir) {
+        Ok(r) => Arc::new(r),
+        Err(e) => {
+            eprintln!("配置仓库打开失败（{}/yuwo.db）: {e}", cfg.data_dir);
+            return;
+        }
+    };
+    let log_dir = resolve_log_dir(&store, &cfg.data_dir);
+    // 按天轮转文件层（stdout 零漂移）；WorkerGuard 必须持有至进程结束——
+    // 顶层变量在整个 main（含 block_on）期间存活，提前 drop 会静默丢失尾段日志。
+    let _log_guard = logging::init_with_file(&log_dir);
     tracing::info!("yuwo-server 启动: {cfg:?}");
 
     // UI-1 轮：YUWO_TOKIO_WORKERS 可配（1..=64；未设 = available_parallelism = 行为零漂移）
@@ -44,20 +55,25 @@ fn main() {
         )
         .build()
         .expect("tokio runtime");
-    runtime.block_on(async_main(cfg));
+    runtime.block_on(async_main(cfg, store));
 }
 
-async fn async_main(env_cfg: config::Config) {
+/// UI-1 轮：日志目录解析——kv `log_dir`（铁律 16：无前缀 raw kv，get_raw 对称读取）
+/// 非空且目录可创建 → 用之；否则默认 `data_dir/logs/`。
+fn resolve_log_dir(store: &store::ConfigRepo, data_dir: &str) -> std::path::PathBuf {
+    if let Some(dir) = store.get_raw("log_dir").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if std::path::Path::new(&dir).is_absolute() {
+            return std::path::PathBuf::from(dir);
+        }
+        return std::path::PathBuf::from(&dir);
+    }
+    std::path::Path::new(data_dir).join("logs")
+}
+
+async fn async_main(env_cfg: config::Config, store: Arc<store::ConfigRepo>) {
     let stats = gateway::StatsHandle::new();
 
-    // 配置仓库与生效配置（repo > env > 默认）
-    let store = match store::ConfigRepo::open(&env_cfg.data_dir) {
-        Ok(r) => Arc::new(r),
-        Err(e) => {
-            tracing::error!("配置仓库打开失败: {e}");
-            return;
-        }
-    };
+    // 生效配置（repo > env > 默认）
     let mut cfg = config::Config::effective(&store, &env_cfg);
     // LLM 绑定跨重启持久化：启动时按 providers.binding.llm 解析供应商覆盖 base/key/model（O-F2）
     chat::imagegen::apply_llm_binding(&mut cfg, &store);
@@ -111,7 +127,12 @@ async fn async_main(env_cfg: config::Config) {
 
     let bili = Arc::new(bilibili::BiliClient::new());
     let imagegen = Arc::new(chat::imagegen::ImageGenService::new(Arc::new(chat::imagegen::OpenAiImagesGen::new())));
-    let state = Arc::new(state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules), Arc::clone(&stickers), Arc::clone(&memory), voice, bili, imagegen));
+    // UI-1 轮：日志目录按 resolve_log_dir 现值覆写（与启动初始化文件层的目录同源；
+    // 面板修改 kv log_dir 需重启生效——/api/logs/dir 读侧同步反映 needs_restart 语义）
+    let state_log_dir = resolve_log_dir(&store, &cfg.data_dir);
+    let mut state = state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules), Arc::clone(&stickers), Arc::clone(&memory), voice, bili, imagegen);
+    state.log_dir = state_log_dir;
+    let state = Arc::new(state);
 
     // hub 主循环
     let hub = chat::hub::Hub::new(Arc::clone(&state), Arc::clone(&modules));

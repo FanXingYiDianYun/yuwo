@@ -299,6 +299,15 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/memory/dream", axum::routing::post(dream_run))
         .route("/api/memory/dream/log", get(dream_log))
         .route("/api/memory/dream/status", get(dream_status))
+        // UI-1 轮：Token 记账聚合 / 资源指标 / 日志文件端点族 / 调试对话台
+        .route("/api/tokens/summary", get(tokens_summary))
+        .route("/api/tokens/recent", get(tokens_recent))
+        .route("/api/metrics", get(metrics_handler))
+        .route("/api/logs/dates", get(logs_dates))
+        .route("/api/logs", get(logs_query))
+        .route("/api/logs/download", get(logs_download))
+        .route("/api/logs/dir", get(get_logs_dir).put(put_logs_dir))
+        .route("/api/debug/chat", post(debug_chat))
         // 表情导入 base64 内联（单项 ≤5MB → 体 ≈6.7MB）超出 axum 默认 2MB；抬至 32MB（axum 内置，无新依赖）。
         // 其余端点 body 极小，抬上限无副作用；handler 内仍有逐项 5MB / 500 项校验兜底。
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
@@ -1450,7 +1459,11 @@ async fn persona_profile_regenerate(
         crate::chat::llm::ChatTurn { role: "system", content: sys.into() },
         crate::chat::llm::ChatTurn { role: "user", content: user },
     ];
-    let draft_raw = llm.complete(&messages).await.map_err(|e| (axum::http::StatusCode::BAD_REQUEST, format!("LLM 调用失败: {e}")))?;
+    let (draft_raw, usage) = llm.complete_with_usage(&messages)
+        .await
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, format!("LLM 调用失败: {e}")))?;
+    // UI-1 轮：persona regenerate 记账（caller=regenerate；chat_id 为空串 = 非会话来源）
+    crate::chat::hub::note_usage(&state.store, "", "regenerate", llm.model(), usage, crate::chat::memory::now_secs());
     let cfg = state.cfg.read().await.clone();
     let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
     let cleaned = state.policies.read_cleaning().apply(&draft_raw, &secrets);
@@ -1701,6 +1714,468 @@ async fn check_bili_credential_at(
     finish_bili_check(state, res)
 }
 
+// ================= UI-1 轮：Token 记账 / 资源指标 / 日志文件端点族 =================
+
+#[derive(Debug, Deserialize)]
+struct TokensSummaryQuery {
+    #[serde(default)]
+    days: Option<usize>,
+}
+
+/// GET /api/tokens/summary?days=14 → 逐日 / 调用方 / 总计（days clamp 1..=365，默认 14）。
+async fn tokens_summary(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<TokensSummaryQuery>,
+) -> Json<serde_json::Value> {
+    let days = q.days.unwrap_or(14).clamp(1, 365);
+    let now = crate::chat::memory::now_secs();
+    let (daily, by_caller, total) = state.store.token_summary(now, days);
+    Json(serde_json::json!({ "daily": daily, "by_caller": by_caller, "total": total }))
+}
+
+#[derive(Debug, Deserialize)]
+struct TokensRecentQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// GET /api/tokens/recent?limit=50 → 原始行倒序（limit clamp 1..=500，默认 50）。
+async fn tokens_recent(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<TokensRecentQuery>,
+) -> Json<serde_json::Value> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let items = state.store.token_recent(limit);
+    Json(serde_json::json!({ "items": items }))
+}
+
+/// GET /api/metrics → {rss_kb, uptime_secs, workers, available_parallelism, build_mode, version}。
+/// rss_kb 读 /proc/self/status VmRSS（Linux；解析失败 → 0，报告注明）。
+async fn metrics_handler(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let rss_kb = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<i64>().ok())
+        })
+        .unwrap_or(0);
+    Json(serde_json::json!({
+        "rss_kb": rss_kb,
+        "uptime_secs": state.started_at.elapsed().as_secs(),
+        // YUWO_TOKIO_WORKERS 未设 = available_parallelism（main.rs 同规则解析，保持单一口径）
+        "workers": std::env::var("YUWO_TOKIO_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| (1..=64).contains(&n))
+            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)),
+        "available_parallelism": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+        "build_mode": if cfg!(feature = "embed-web") { "embed" } else { "disk" },
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// 日志文件名 → 日期（yuwo.log.YYYY-MM-DD，与 tracing-appender rolling daily 同命名模式）。
+fn log_file_date(name: &str) -> Option<String> {
+    name.strip_prefix("yuwo.log.")
+        .filter(|d| is_valid_date(d))
+        .map(|d| d.to_string())
+}
+
+/// GET /api/logs/dates → 日志目录文件名解析（降序）。
+async fn logs_dates(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let mut dates: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&state.log_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(d) = log_file_date(&name) {
+                dates.push(d);
+            }
+        }
+    }
+    dates.sort();
+    dates.reverse();
+    Json(serde_json::json!({ "dates": dates }))
+}
+
+#[derive(Debug, Deserialize)]
+struct LogsQuery {
+    date: String,
+    /// offset = 从**最新行**向前的偏移（终端式上翻；0 = 最新）。
+    #[serde(default)]
+    offset: usize,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// GET /api/logs?date=&offset=&limit= → {date, total_lines, rows}（rows 新→旧，
+/// 即"最新 500 行"为首屏，offset/limit 向上翻页）。limit clamp 1..=2000；
+/// 日期校验复用 is_valid_date（chatlog 同型）；文件缺失 → 404。
+async fn logs_query(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<LogsQuery>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    if !is_valid_date(&q.date) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "date 格式必须为 YYYY-MM-DD".into()));
+    }
+    let limit = q.limit.unwrap_or(500).clamp(1, 2000);
+    let path = state.log_dir.join(format!("yuwo.log.{}", q.date));
+    let content = std::fs::read_to_string(&path)
+        .map_err(|_| (axum::http::StatusCode::NOT_FOUND, format!("{} 无日志", q.date)))?;
+    let lines: Vec<&str> = content.lines().filter(|l| !l.is_empty()).collect();
+    let total_lines = lines.len();
+    // 从最新行向前的窗口：start_newest = offset（距最新端的行数），取 limit 行，反转成"新→旧"
+    let start = total_lines.saturating_sub(q.offset).saturating_sub(limit);
+    let window: Vec<&str> = lines[start..total_lines.saturating_sub(q.offset)].to_vec();
+    let mut rows = window.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    rows.reverse(); // 终端式：新行在上
+    Ok(Json(serde_json::json!({
+        "date": q.date,
+        "total_lines": total_lines,
+        "rows": rows,
+    })))
+}
+
+/// GET /api/logs/download?date= → 日志文件原样下载（附件；与面板同权限面，本机信任模型）。
+async fn logs_download(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<serde_json::Value>,
+) -> Result<axum::response::Response, (axum::http::StatusCode, String)> {
+    let date = q["date"].as_str().unwrap_or("");
+    if !is_valid_date(date) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "date 格式必须为 YYYY-MM-DD".into()));
+    }
+    let path = state.log_dir.join(format!("yuwo.log.{date}"));
+    let bytes = std::fs::read(&path)
+        .map_err(|_| (axum::http::StatusCode::NOT_FOUND, format!("{date} 无日志")))?;
+    Ok(axum::http::Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(
+            axum::http::header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"yuwo.{date}.log\""),
+        )
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|e| {
+            axum::http::Response::builder()
+                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(axum::body::Body::from(e.to_string()))
+                .unwrap_or_default()
+        }))
+}
+
+/// GET /api/logs/dir → {dir: 当前生效值（kv/默认），needs_restart}。
+/// 铁律 16：log_dir 为无前缀 raw kv，读侧 get_raw 对称（BI-c1 教训）。
+async fn get_logs_dir(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let kv_val = state.store.get_raw("log_dir").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Json(serde_json::json!({
+        "dir": kv_val.clone().unwrap_or_else(|| state.log_dir.to_string_lossy().into_owned()),
+        // kv 与启动生效值不一致 → 需重启才生效（面板提示 toast）
+        "needs_restart": kv_val.is_some() && kv_val.as_deref() != state.log_dir.to_str(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct LogsDirBody {
+    dir: String,
+}
+
+/// PUT /api/logs/dir {"dir"} → trim 空 = 清除回默认；非空校验（≤512 字符，父目录可创建）
+/// → set_raw("log_dir") + needs_restart=true。目录绝对或 cwd 相对均可。
+async fn put_logs_dir(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(b): Json<LogsDirBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let dir = b.dir.trim().to_string();
+    if dir.is_empty() {
+        // 清除回默认
+        state.store.delete_raw("log_dir").map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        return Ok(Json(serde_json::json!({ "ok": true, "needs_restart": true })));
+    }
+    if dir.chars().count() > 512 {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "路径过长（>512 字符）".into()));
+    }
+    // 父目录可创建试探（create_dir_all 幂等；失败 → 400）
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "路径不可创建".into()));
+    }
+    state.store.set_raw("log_dir", &dir).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.needs_restart.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(Json(serde_json::json!({ "ok": true, "needs_restart": true })))
+}
+
+// ================= UI-1 轮：调试对话台（§6 SSE 管线） =================
+
+/// POST /api/debug/chat body：{"text"(1..=500), "chat_id"(可选，默认 c2c:{owner_openid}), "real_send"(默认 false)}。
+#[derive(Debug, Deserialize)]
+struct DebugChatBody {
+    text: String,
+    #[serde(default)]
+    chat_id: Option<String>,
+    #[serde(default)]
+    real_send: bool,
+}
+
+/// POST /api/debug/chat：与真实对话同管线的流式预览（§2.3/§6）。
+/// 事件序列：status(building) → token(增量) → stage(cleaning|splitting|sending) → done{...} / error{message}。
+/// 预览 = 不写 history 不发送记 trial 行；real_send（且非 trial）= history + 窗口 + 真实发送（全约束）。
+/// 清洗不可绕过（铁律 17）；工具/语气/表情标记任何模式均**不执行**（仅展示命中）。
+/// 调试台 SSE 流类型（Result<Event, Infallible> 盒化——axum Sse 要求 Stream + Send + 'static）。
+type DebugSseStream =
+    futures_util::stream::BoxStream<'static, Result<axum::response::sse::Event, std::convert::Infallible>>;
+
+async fn debug_chat(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(b): Json<DebugChatBody>,
+) -> Result<
+    axum::response::sse::Sse<DebugSseStream>,
+    (axum::http::StatusCode, Json<serde_json::Value>),
+> {
+    use axum::http::StatusCode;
+    let text = b.text.trim().to_string();
+    let n_chars = text.chars().count();
+    if n_chars == 0 {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "text 不能为空" }))));
+    }
+    if n_chars > 500 {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "text 最长 500 字" }))));
+    }
+    let cfg = state.cfg.read().await.clone();
+    // 默认 owner 私聊；owner 未绑定 → 400 引导显式填 chat_id
+    let chat_str = match &b.chat_id {
+        Some(c) if c.trim().chars().count() > 4 => c.trim().to_string(),
+        _ => {
+            if cfg.owner_openid.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "owner openid 未绑定，请显式填写 chat_id（c2c:openid 或 group:groupid）" })),
+                ));
+            }
+            format!("c2c:{}", cfg.owner_openid)
+        }
+    };
+    let chat: crate::chat::session::ChatId = if let Some(uid) = chat_str.strip_prefix("c2c:") {
+        crate::chat::session::ChatId::C2c(uid.to_string())
+    } else {
+        crate::chat::session::ChatId::Group(chat_str.strip_prefix("group:").unwrap_or("").to_string())
+    };
+    // 单飞：同一时刻至多一条调试管线（防多标签页并发烧 token；AtomicBool 忙旗标——
+    // swap 原子置位即占用，spawn 任务结束时复位，无跨 await guard 作用域陷阱）
+    use std::sync::atomic::Ordering;
+    if state.debug_busy.swap(true, Ordering::SeqCst) {
+        return Err((StatusCode::CONFLICT, Json(serde_json::json!({ "error": "已有调试会话进行中" }))));
+    }
+    let llm = match state.llm.read().await.clone() {
+        Some(l) => l,
+        None => {
+            state.debug_busy.store(false, Ordering::SeqCst); // 前置失败复位，不占用单飞
+            return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "LLM 未配置" }))));
+        }
+    };
+    let state2 = std::sync::Arc::clone(&state);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<axum::response::sse::Event, std::convert::Infallible>>();
+    let chat_str_owned = chat_str.clone();
+    let text_owned = text.clone();
+    let owner = cfg.owner_openid.clone();
+    tokio::spawn(async move {
+        run_debug_pipeline(&state2, &llm, &chat, &chat_str_owned, &owner, &text_owned, b.real_send, &tx).await;
+        state2.debug_busy.store(false, Ordering::SeqCst); // 管线结束复位，放行下一调试请求
+    });
+    // UnboundedReceiver 经 unfold 转 Stream（Item = Result<Event, Infallible>；零新依赖——
+    // futures-util 0.3.34 既有），再 .boxed() 盒化钉死为 DebugSseStream（避免 axum Sse 泛型
+    // 推断回退触发 E0308/E0277）
+    use futures_util::StreamExt;
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
+    .boxed();
+    Ok(axum::response::sse::Sse::new(stream))
+}
+
+/// 调试管线（§6.2 事件序列）：building → LLM 流式（token 增量）→ cleaning → splitting → (sending) → done。
+/// 预览铁律：不写 history、不发送、chatlog 记 trial 行；trial 开启时 real_send 强制回落预览（trial 高于开关）。
+#[allow(clippy::too_many_arguments)]
+async fn run_debug_pipeline(
+    state: &std::sync::Arc<AppState>,
+    llm: &std::sync::Arc<crate::chat::llm::LlmClient>,
+    chat: &crate::chat::session::ChatId,
+    chat_str: &str,
+    owner_openid: &str,
+    text: &str,
+    real_send: bool,
+    tx: &tokio::sync::mpsc::UnboundedSender<Result<axum::response::sse::Event, std::convert::Infallible>>,
+) {
+    use crate::chat::hub::{
+        build_main_messages, extract_sticker_marker, extract_voice_tone, note_usage, send_replies,
+        strip_voice_tone,
+    };
+    use crate::chat::llm::UsageInfo;
+    use crate::chat::reply::parse_reply;
+    use crate::chat::tools::{extract_tool_display, strip_all_tool_markers};
+    use crate::modules::MsgCtx;
+    use axum::response::sse::Event;
+    use std::convert::Infallible;
+
+    let ev = |name: &str, data: &str| -> Result<Event, Infallible> {
+        Ok(Event::default().event(name).data(data))
+    };
+    let err_evt = |msg: &str| -> Result<Event, Infallible> {
+        Ok(Event::default()
+            .event("error")
+            .data(serde_json::json!({ "message": msg }).to_string()))
+    };
+
+    // 1) building：与主对话完全同源的 system 组装（§2.3；build_main_messages 单一实现）
+    let _ = tx.send(ev("status", &serde_json::json!({ "stage": "building" }).to_string()));
+    let session = state.sessions.get_or_create(chat).await;
+    let recent = session.recent(12).await;
+    let ctx = MsgCtx { chat_id: chat_str.to_string(), sender: owner_openid.to_string(), text: text.to_string() };
+    let (mut messages, _, _) =
+        build_main_messages(state, &state.modules, chat, owner_openid, &ctx, &recent).await;
+    // 预览不写 history → 当前 user 消息手动追加（主对话路径是 push_history 后进 recent；此处等价且无污染）
+    messages.push(crate::chat::llm::ChatTurn { role: "user", content: text.to_string() });
+
+    // cleaning 前置捕获（token 增量与全文两处共用同一份；铁律 17 + 红线"密钥不入 SSE"——
+    // token 事件只发**清洗后的完整段**（||| 分段），与主对话 stream_early_send"先剥后发"同口径；
+    // 密钥可能被 delta 边界切碎导致逐帧清洗漏网，故按段/尾部整体清洗后再发）
+    let cfg_view = state.cfg.read().await.clone();
+    let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
+    let cleaning = state.policies.read_cleaning();
+
+    // 2) LLM 流式（§2.4 复用 complete_stream 增量语义；不可用 → 一次性降级非流式，行为如实）
+    let mut raw = String::new();
+    let mut pending_segs = String::new();
+    // usage 定型：流式成功 → 0+no_usage=1（T0 实测当前端点流式帧不回 usage，与主对话流式路径同口径）；
+    // 降级非流式 → 真值。done 事件如实报 usage。
+    let usage: UsageInfo = match llm.complete_stream(&messages).await {
+        Ok(mut rx) => {
+            while let Some(delta) = rx.recv().await {
+                match delta {
+                    Ok(d) => {
+                        raw.push_str(&d);
+                        pending_segs.push_str(&d);
+                        for seg in crate::chat::reply::drain_complete_segments(&mut pending_segs) {
+                            let cleaned = cleaning.apply(&seg, &secrets);
+                            let cleaned = cleaned.trim().to_string();
+                            if !cleaned.is_empty() {
+                                let _ = tx.send(ev("token", &cleaned));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(err_evt(&format!("LLM 流式失败: {e}")));
+                        return;
+                    }
+                }
+            }
+            // 尾部未完成段（无 ||| 分隔时即全文）：流结束后整体清洗再发，保证至少一次 token
+            let tail = cleaning.apply(&pending_segs, &secrets);
+            let tail = tail.trim().to_string();
+            if !tail.is_empty() {
+                let _ = tx.send(ev("token", &tail));
+            }
+            note_usage(
+                &state.store,
+                chat_str,
+                "debug",
+                llm.model(),
+                UsageInfo { prompt_tokens: 0, completion_tokens: 0, no_usage: true },
+                crate::chat::memory::now_secs(),
+            );
+            UsageInfo { prompt_tokens: 0, completion_tokens: 0, no_usage: true }
+        }
+        Err(e) => {
+            // 流式建立失败 → 一次性非流式降级（仍走同源记账真值）
+            match llm.complete_with_usage(&messages).await {
+                Ok((content, u)) => {
+                    raw = content;
+                    let cleaned = cleaning.apply(&raw, &secrets);
+                    let _ = tx.send(ev("token", &cleaned));
+                    note_usage(&state.store, chat_str, "debug", llm.model(), u.clone(), crate::chat::memory::now_secs());
+                    u
+                }
+                Err(e2) => {
+                    let _ = tx.send(err_evt(&format!("LLM 调用失败: {e}（降级亦失败: {e2}）")));
+                    return;
+                }
+            }
+        }
+    };
+
+    // 3) cleaning（铁律 17：任何路径清洗不可绕过；全文再洗一次幂等，供下游剥离/拆条）
+    let _ = tx.send(ev("stage", &serde_json::json!({ "stage": "cleaning" }).to_string()));
+    let cleaned = cleaning.apply(&raw, &secrets);
+
+    // 4) 标记解析（与主对话同源函数；**仅展示命中，任何模式均不执行**——trial 零执行铁律）
+    let voice_hit = extract_voice_tone(&cleaned).is_some();
+    let tool_hit = extract_tool_display(&cleaned);
+    let (sticker_n, sticker_stripped) = extract_sticker_marker(&cleaned);
+    let full = strip_all_tool_markers(&sticker_stripped);
+    // 全量标记剥离（表情 + 工具 + 语气）：与主对话 history/chatlog 口径一致
+    let full = strip_voice_tone(&full);
+
+    // 5) 拆条
+    let _ = tx.send(ev("stage", &serde_json::json!({ "stage": "splitting" }).to_string()));
+    let bubbles = parse_reply(&full);
+
+    // 6) 发送决策：trial 铁律高于 real_send 开关（trial 开 → 强制预览行为）
+    let trial = state.trial_enabled();
+    let effective_real = real_send && !trial;
+    let mut sent = false;
+    if effective_real {
+        let _ = tx.send(ev("stage", &serde_json::json!({ "stage": "sending" }).to_string()));
+        // 群聊安静时段约束（与主对话同源：owner 豁免；owner 调试自身 → 不命中）
+        if let crate::chat::session::ChatId::Group(_) = chat
+            && cfg_view.quiet_enabled
+            && crate::chat::quiet::quiet_active(&cfg_view.quiet_start, &cfg_view.quiet_end, crate::chat::quiet::now_local_minutes())
+            && owner_openid != cfg_view.owner_openid
+        {
+            let _ = tx.send(err_evt("群聊处于安静时段（仅主人可唤醒），未发送"));
+            return;
+        }
+        // 被动回复窗口预检（无近期 QQ 事件 → 无窗口；如实 error，不自行开窗）
+        if !state.windows.has_window(chat).await {
+            let _ = tx.send(err_evt("无被动回复窗口（需先有该会话的 QQ 事件），未发送"));
+            return;
+        }
+        // history 写入（user + assistant；清洗后文本，严禁存标记原文）
+        session
+            .push_history(crate::chat::session::ChatMessage { role: crate::chat::session::Role::User, content: text.to_string() })
+            .await;
+        session
+            .push_history(crate::chat::session::ChatMessage { role: crate::chat::session::Role::Assistant, content: full.clone() })
+            .await;
+        // 窗口与频控全约束（send_replies 内部逐气泡 acquire；耗尽即停）
+        let n = send_replies(state, chat, &bubbles).await;
+        state.chatlog.record(chat_str, owner_openid, "assistant", "[debug sent]").await;
+        sent = n > 0;
+        if n == 0 {
+            let _ = tx.send(err_evt("发送失败（窗口耗尽或接口错误），详见服务端日志"));
+            return;
+        }
+    } else {
+        // 预览：不写 history、不发送；chatlog 记 trial 行（trial 强制回落时同样记 trial 行，chatlog 字段 = "trial"）
+        state.chatlog.record_trial(chat_str, "yuwo", "assistant", &full, true).await;
+    }
+
+    // 7) done（usage：流式 = 0+no_usage；降级非流式 = 真值——done 事件如实报）
+    let done = serde_json::json!({
+        "bubbles": bubbles,
+        "markers": {
+            "stickers": sticker_n,
+            "voice": voice_hit,
+            "tool": tool_hit,
+        },
+        "usage": {
+            "prompt_tokens": usage.prompt_tokens,
+            "completion_tokens": usage.completion_tokens,
+            "no_usage": usage.no_usage,
+        },
+        "sent": sent,
+        "chatlog": if sent { "sent" } else { "trial" },
+    });
+    let _ = tx.send(ev("done", &done.to_string()));
+}
+
 async fn llm_test(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
     let llm = state.llm.read().await.clone();
     let Some(llm) = llm else {
@@ -1708,8 +2183,10 @@ async fn llm_test(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_j
     };
     let model = state.cfg.read().await.llm_model.clone();
     let started = std::time::Instant::now();
-    match llm.complete(&[crate::chat::llm::ChatTurn { role: "user", content: "ping".into() }]).await {
-        Ok(text) => {
+    match llm.complete_with_usage(&[crate::chat::llm::ChatTurn { role: "user", content: "ping".into() }]).await {
+        Ok((text, usage)) => {
+            // UI-1 轮：连通性测试记账（caller=other；不计入主对话口径）
+            crate::chat::hub::note_usage(&state.store, "", "other", &model, usage, crate::chat::memory::now_secs());
             let latency = started.elapsed().as_millis() as u64;
             let preview: String = text.chars().take(50).collect();
             Json(serde_json::json!({ "ok": true, "model": model, "latency_ms": latency, "reply_preview": preview }))
@@ -4520,6 +4997,536 @@ mod tests {
         assert_eq!(r["ok"], false);
         assert_eq!(r["reason"], "未配置 Cookie");
         assert_eq!(cnt_d.load(Ordering::SeqCst), 0, "无 cookie 不得触网（mock 收 0 请求）");
+    }
+
+    // ================= UI-1 轮：调试对话台 / 日志端点 / metrics / tokens =================
+
+    /// LLM mock：/v1/chat/completions 双形态——stream=true 回 SSE 帧，否则 JSON+usage。
+    /// 返回 (base, seen)；seen 记每次请求 body（用于断言 stream 标志）。
+    async fn spawn_llm_mock(content: &str) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use axum::routing::post;
+        let content = content.to_string();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen2 = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen2);
+                let content = content.clone();
+                async move {
+                    let is_stream = body["stream"].as_bool().unwrap_or(false);
+                    seen.lock().unwrap().push(body);
+                    if is_stream {
+                        // 单段 SSE：一个 delta 帧 + [DONE]（无 usage 帧——对齐 T0 实测）
+                        let frame = format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}}}}]}}\n\ndata: [DONE]\n\n"
+                        );
+                        (
+                            [(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/event-stream"))],
+                            frame,
+                        ).into_response()
+                    } else {
+                        let json = serde_json::json!({
+                            "choices": [{ "message": { "content": content } }],
+                            "usage": { "prompt_tokens": 9, "completion_tokens": 5 }
+                        })
+                        .to_string();
+                        Json(serde_json::from_str::<serde_json::Value>(&json).unwrap()).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// 注入 LlmClient 指向 mock（生产 llm_base_url 是假地址，必须覆写才能触 mock）。
+    async fn bind_llm(state: &Arc<AppState>, base: &str) {
+        *state.llm.write().await =
+            Some(Arc::new(crate::chat::llm::LlmClient::new(base, "K", "M")));
+    }
+
+    /// 解析 SSE 响应全文为事件序列 [(event, data)]（axum 帧格式：event:name\ndata:...\n\n）。
+    fn parse_sse_frames(body: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for chunk in body.split("\n\n") {
+            let mut event = String::new();
+            let mut data = String::new();
+            for line in chunk.lines() {
+                if let Some(e) = line.strip_prefix("event:") {
+                    event = e.trim_start().to_string();
+                } else if let Some(d) = line.strip_prefix("data:") {
+                    data.push_str(d.trim_start());
+                }
+            }
+            if !event.is_empty() {
+                out.push((event, data));
+            }
+        }
+        out
+    }
+
+    /// 找事件序列中某 event 的首个 data（无则 None）。
+    fn sse_data(frames: &[(String, String)], want: &str) -> Option<String> {
+        frames.iter().find(|(e, _)| e == want).map(|(_, d)| d.clone())
+    }
+
+    /// POST /api/debug/chat 收全文（SSE 一次性读尽——管线短，无超时风险）。
+    async fn debug_chat_post(base: &str, payload: serde_json::Value) -> String {
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/api/debug/chat"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        assert_eq!(status, 200, "调试台应 200 SSE，实际 {status}，body: {body}");
+        body
+    }
+
+    /// 轮询等待 debug_busy 复位（管线 spawn 异步；done 事件已发即近似完成，兜底再等旗标）。
+    async fn wait_debug_idle(state: &Arc<AppState>) {
+        for _ in 0..100 {
+            if !state.debug_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn debug_chat_preview_flow() {
+        // 预览：写 chatlog trial 行、token≥1、done.bubbles 非空；不写 history、0 真实发送
+        let (send_base, seen) = spawn_proactive_mock("ok").await;
+        let state = test_state_with_base(Some(&send_base)).await;
+        let (llm_base, _lseem) = spawn_llm_mock("你好呀小鱼").await;
+        bind_llm(&state, &llm_base).await;
+        let base = serve(Arc::clone(&state)).await;
+
+        let body = debug_chat_post(&base, serde_json::json!({ "text": "在吗", "chat_id": "c2c:U1" })).await;
+        let frames = parse_sse_frames(&body);
+        assert_eq!(sse_data(&frames, "status").as_deref(), Some("{\"stage\":\"building\"}"));
+        assert!(sse_data(&frames, "token").is_some(), "至少一个 token 事件");
+        let done_json: serde_json::Value =
+            serde_json::from_str(&sse_data(&frames, "done").expect("done 事件")).unwrap();
+        assert!(!done_json["bubbles"].as_array().unwrap().is_empty());
+        assert_eq!(done_json["sent"], false, "预览不发送");
+        assert_eq!(done_json["chatlog"], "trial");
+        // usage 定型：流式成功 → 0 + no_usage=true
+        assert_eq!(done_json["usage"]["no_usage"], true);
+        assert_eq!(done_json["usage"]["prompt_tokens"], 0);
+
+        // 真实发送端 0 命中
+        assert_eq!(seen.lock().unwrap().len(), 0, "预览不得发送");
+        // history 未写
+        let chat = crate::chat::session::ChatId::C2c("U1".into());
+        let session = state.sessions.get_or_create(&chat).await;
+        assert_eq!(session.recent(50).await.len(), 0, "预览不得写 history");
+
+        // chatlog 当日文件出现 trial:true 行（经 GET /api/chatlog?date= 今日 查询，免 dir 访问）
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log: serde_json::Value =
+            reqwest::get(format!("{base}/api/chatlog?date={today}")).await.unwrap().json().await.unwrap();
+        let trial_rows: Vec<_> = log["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["trial"] == serde_json::Value::Bool(true) && r["text"] == "你好呀小鱼")
+            .collect();
+        assert_eq!(trial_rows.len(), 1, "应恰有一条 trial 行: {log}");
+
+        wait_debug_idle(&state).await;
+    }
+
+    #[tokio::test]
+    async fn debug_chat_real_send() {
+        // 真实发送：trial 关 + 有窗口 → send 命中 + history+2 + chatlog 非 trial（[debug sent] 行）
+        let (send_base, seen) = spawn_proactive_mock("ok").await;
+        let state = test_state_with_base(Some(&send_base)).await;
+        state.trial.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (llm_base, _l) = spawn_llm_mock("真实回复").await;
+        bind_llm(&state, &llm_base).await;
+        let chat = crate::chat::session::ChatId::C2c("U1".into());
+        state.windows.record(&chat, "msg-1").await;
+        let base = serve(Arc::clone(&state)).await;
+
+        let body = debug_chat_post(
+            &base,
+            serde_json::json!({ "text": "发我", "chat_id": "c2c:U1", "real_send": true }),
+        )
+        .await;
+        let frames = parse_sse_frames(&body);
+        let done_json: serde_json::Value =
+            serde_json::from_str(&sse_data(&frames, "done").expect("done 事件")).unwrap();
+        assert_eq!(done_json["sent"], true);
+        assert_eq!(done_json["chatlog"], "sent");
+        assert_eq!(seen.lock().unwrap().len(), 1, "真实发送应命中 1 次");
+
+        // history 写入 user + assistant 两条
+        let session = state.sessions.get_or_create(&chat).await;
+        let recent = session.recent(50).await;
+        assert_eq!(recent.len(), 2, "真实发送写 history 2 条");
+        assert_eq!(recent[0].role, crate::chat::session::Role::User);
+        assert_eq!(recent[1].role, crate::chat::session::Role::Assistant);
+
+        // chatlog 有 [debug sent] 行（record，非 trial）
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let log: serde_json::Value =
+            reqwest::get(format!("{base}/api/chatlog?date={today}")).await.unwrap().json().await.unwrap();
+        let has_sent = log["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["text"] == "[debug sent]" && r.get("trial").is_none());
+        assert!(has_sent, "应有一条 [debug sent] 非 trial 流水: {log}");
+
+        wait_debug_idle(&state).await;
+    }
+
+    #[tokio::test]
+    async fn debug_chat_trial_mode_forces_preview() {
+        // trial 铁律高于 real_send 开关：trial 开 + real_send=true → 仍预览（0 发送、写 trial 行）
+        let (send_base, seen) = spawn_proactive_mock("ok").await;
+        let state = test_state_with_base(Some(&send_base)).await;
+        // trial 默认即 true，不关
+        let (llm_base, _l) = spawn_llm_mock("测试回落").await;
+        bind_llm(&state, &llm_base).await;
+        // 即便有窗口也绝不发送
+        let chat = crate::chat::session::ChatId::C2c("U1".into());
+        state.windows.record(&chat, "msg-1").await;
+        let base = serve(Arc::clone(&state)).await;
+
+        let body = debug_chat_post(
+            &base,
+            serde_json::json!({ "text": "发我", "chat_id": "c2c:U1", "real_send": true }),
+        )
+        .await;
+        let frames = parse_sse_frames(&body);
+        let done_json: serde_json::Value =
+            serde_json::from_str(&sse_data(&frames, "done").expect("done 事件")).unwrap();
+        assert_eq!(done_json["sent"], false, "trial 开启时强制预览");
+        assert_eq!(done_json["chatlog"], "trial");
+        assert_eq!(seen.lock().unwrap().len(), 0, "trial 下不得真实发送");
+
+        wait_debug_idle(&state).await;
+    }
+
+    #[tokio::test]
+    async fn debug_chat_cleaning_never_bypassed() {
+        // 铁律 17 + 红线：LLM 输出含 app_secret（SEC1）/llm_api_key（KEY1）→ token 事件与 bubbles 均无明文
+        let state = test_state().await;
+        let (llm_base, _l) = spawn_llm_mock("我的密钥是 SEC1 还有 KEY1 别泄露").await;
+        bind_llm(&state, &llm_base).await;
+        let base = serve(Arc::clone(&state)).await;
+
+        let body = debug_chat_post(&base, serde_json::json!({ "text": "hi", "chat_id": "c2c:U1" })).await;
+        let frames = parse_sse_frames(&body);
+        // 任何 token 事件都不含明文密钥
+        for (e, d) in &frames {
+            if e == "token" {
+                assert!(!d.contains("SEC1"), "token 事件泄漏 app_secret: {d}");
+                assert!(!d.contains("KEY1"), "token 事件泄漏 llm_api_key: {d}");
+            }
+        }
+        let done_json: serde_json::Value =
+            serde_json::from_str(&sse_data(&frames, "done").expect("done 事件")).unwrap();
+        let bubbles_str = done_json["bubbles"].to_string();
+        assert!(!bubbles_str.contains("SEC1"), "bubbles 不得含明文密钥: {bubbles_str}");
+        assert!(!bubbles_str.contains("KEY1"), "bubbles 不得含明文密钥: {bubbles_str}");
+        assert!(bubbles_str.contains("[已脱敏]"), "应替换为脱敏标记: {bubbles_str}");
+
+        wait_debug_idle(&state).await;
+    }
+
+    #[tokio::test]
+    async fn debug_chat_single_flight() {
+        // 预置 debug_busy=true → 409
+        let state = test_state().await;
+        let (llm_base, _l) = spawn_llm_mock("x").await;
+        bind_llm(&state, &llm_base).await;
+        state.debug_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        let base = serve(Arc::clone(&state)).await;
+
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/api/debug/chat"))
+            .json(&serde_json::json!({ "text": "你好", "chat_id": "c2c:U1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 409, "已有调试会话进行中应 409");
+        // 409 后旗标不得被误复位（仍占用，由持锁方负责释放）
+        assert!(state.debug_busy.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn debug_chat_owner_unbound_400() {
+        // 不带 chat_id 且 owner 未绑定 → 400；且不污染 debug_busy（owner 检查在 swap 之前）
+        let state = test_state().await; // owner_openid 默认空
+        let (llm_base, _l) = spawn_llm_mock("x").await;
+        bind_llm(&state, &llm_base).await;
+        let base = serve(Arc::clone(&state)).await;
+
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/api/debug/chat"))
+            .json(&serde_json::json!({ "text": "你好" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "owner 未绑定应 400");
+        assert!(!state.debug_busy.load(std::sync::atomic::Ordering::SeqCst), "400 不得占用单飞旗标");
+    }
+
+    #[tokio::test]
+    async fn debug_chat_text_length_guards() {
+        // 空 text → 400；超 500 字 → 400（均在校验链最前，不触 LLM）
+        let state = test_state().await;
+        let (llm_base, _l) = spawn_llm_mock("x").await;
+        bind_llm(&state, &llm_base).await;
+        let base = serve(Arc::clone(&state)).await;
+
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/api/debug/chat"))
+            .json(&serde_json::json!({ "text": "   ", "chat_id": "c2c:U1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "空/纯空白 text → 400");
+
+        let long = "字".repeat(501);
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/api/debug/chat"))
+            .json(&serde_json::json!({ "text": long, "chat_id": "c2c:U1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "超 500 字 → 400");
+    }
+
+    #[tokio::test]
+    async fn debug_chat_markers_hit_not_executed() {
+        // 标记命中仅展示、任何模式不执行：表情 2、draw 工具、无语气；bubbles 无 [[ 标记残留；0 发送
+        let (send_base, seen) = spawn_proactive_mock("ok").await;
+        let state = test_state_with_base(Some(&send_base)).await;
+        let (llm_base, _l) = spawn_llm_mock("嗨[[表情:2]][[tool:draw:一只猫]]").await;
+        bind_llm(&state, &llm_base).await;
+        let base = serve(Arc::clone(&state)).await;
+
+        let body = debug_chat_post(&base, serde_json::json!({ "text": "在吗", "chat_id": "c2c:U1" })).await;
+        let frames = parse_sse_frames(&body);
+        let done_json: serde_json::Value =
+            serde_json::from_str(&sse_data(&frames, "done").expect("done 事件")).unwrap();
+        assert_eq!(done_json["markers"]["stickers"], 2, "表情命中 2");
+        assert_eq!(done_json["markers"]["tool"], "draw", "工具命中 draw");
+        assert_eq!(done_json["markers"]["voice"], false, "无语气标记");
+        // 不执行：真实发送 0 命中；bubbles 内无任何 [[ 标记残留
+        assert_eq!(seen.lock().unwrap().len(), 0, "调试台不得执行工具/表情");
+        let bubbles_str = done_json["bubbles"].to_string();
+        assert!(!bubbles_str.contains("[["), "bubbles 不得残留标记: {bubbles_str}");
+        assert!(!bubbles_str.contains("draw"), "bubbles 不得残留工具词: {bubbles_str}");
+
+        wait_debug_idle(&state).await;
+    }
+
+    #[tokio::test]
+    async fn debug_chat_real_send_no_window_error() {
+        // 真实发送但无被动回复窗口 → error 事件，不发送
+        let (send_base, seen) = spawn_proactive_mock("ok").await;
+        let state = test_state_with_base(Some(&send_base)).await;
+        state.trial.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (llm_base, _l) = spawn_llm_mock("无窗回复").await;
+        bind_llm(&state, &llm_base).await;
+        // 故意不 record window
+        let base = serve(Arc::clone(&state)).await;
+
+        let body = debug_chat_post(
+            &base,
+            serde_json::json!({ "text": "发我", "chat_id": "c2c:U1", "real_send": true }),
+        )
+        .await;
+        let frames = parse_sse_frames(&body);
+        let err = sse_data(&frames, "error").expect("无窗口应发 error 事件");
+        assert!(err.contains("无被动回复窗口"), "error 应指明无窗口: {err}");
+        assert!(sse_data(&frames, "done").is_none(), "无窗口不发 done");
+        assert_eq!(seen.lock().unwrap().len(), 0, "无窗口不得发送");
+
+        wait_debug_idle(&state).await;
+    }
+
+    #[tokio::test]
+    async fn debug_chat_llm_unbound_resets_busy() {
+        // LLM 未配置 → 400 且复位 debug_busy（不占用单飞）
+        let state = test_state().await;
+        *state.llm.write().await = None; // 解绑
+        let base = serve(Arc::clone(&state)).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/api/debug/chat"))
+            .json(&serde_json::json!({ "text": "你好", "chat_id": "c2c:U1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "LLM 未配置 → 400");
+        assert!(!state.debug_busy.load(std::sync::atomic::Ordering::SeqCst), "失败路径须复位旗标");
+    }
+
+    // ---------- 日志端点族 ----------
+
+    #[tokio::test]
+    async fn logs_dates_and_pagination() {
+        let state = test_state().await;
+        let dir = state.log_dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        // 两个日期各写若干行（l5 为最新）
+        std::fs::write(
+            dir.join("yuwo.log.2030-01-01"),
+            "line a1\nline a2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("yuwo.log.2030-01-02"),
+            "l1\nl2\nl3\nl4\nl5\n",
+        )
+        .unwrap();
+        // 非命名文件应被忽略
+        std::fs::write(dir.join("other.txt"), "x").unwrap();
+        let base = serve(Arc::clone(&state)).await;
+
+        // dates 降序
+        let body: serde_json::Value =
+            reqwest::get(format!("{base}/api/logs/dates")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["dates"], serde_json::json!(["2030-01-02", "2030-01-01"]));
+
+        // offset=0 limit=2 → 最新两行、新→旧
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/logs?date=2030-01-02&offset=0&limit=2"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(r["total_lines"], 5);
+        assert_eq!(r["rows"], serde_json::json!(["l5", "l4"]));
+        // offset=2 → 再上翻两行
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/logs?date=2030-01-02&offset=2&limit=2"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(r["rows"], serde_json::json!(["l3", "l2"]));
+        // offset=4 limit=2 → 只剩最旧一行
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/logs?date=2030-01-02&offset=4&limit=2"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(r["rows"], serde_json::json!(["l1"]));
+
+        // 缺日期 → 404
+        let resp = reqwest::get(format!("{base}/api/logs?date=2029-12-31")).await.unwrap();
+        assert_eq!(resp.status(), 404);
+        // 非法 date → 400
+        let resp = reqwest::get(format!("{base}/api/logs?date=../etc")).await.unwrap();
+        assert_eq!(resp.status(), 400);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn logs_download_attachment() {
+        let state = test_state().await;
+        let dir = state.log_dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("yuwo.log.2030-03-03"), "hello log\n").unwrap();
+        let base = serve(Arc::clone(&state)).await;
+
+        let resp = reqwest::get(format!("{base}/api/logs/download?date=2030-03-03")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("attachment; filename=\"yuwo.2030-03-03.log\""));
+        assert_eq!(resp.text().await.unwrap(), "hello log\n");
+
+        // 缺日期 → 404；非法 → 400
+        assert_eq!(reqwest::get(format!("{base}/api/logs/download?date=2030-03-04")).await.unwrap().status(), 404);
+        assert_eq!(reqwest::get(format!("{base}/api/logs/download?date=bad")).await.unwrap().status(), 400);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn logs_dir_put_get_clear() {
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let new_dir = std::env::temp_dir().join(format!("yuwo-logdir-{}", std::process::id()));
+        std::fs::remove_dir_all(&new_dir).ok();
+
+        // GET 初始：无 kv → 回落 state.log_dir，needs_restart=false
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/logs/dir")).await.unwrap().json().await.unwrap();
+        assert_eq!(r["needs_restart"], false);
+        assert_eq!(r["dir"].as_str().unwrap(), state.log_dir.to_string_lossy().as_ref());
+
+        // PUT 新目录 → {ok, needs_restart:true} + kv set_raw
+        let r: serde_json::Value = reqwest::Client::new()
+            .put(format!("{base}/api/logs/dir"))
+            .json(&serde_json::json!({ "dir": new_dir.to_str().unwrap() }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["needs_restart"], true);
+        assert_eq!(state.store.get_raw("log_dir").as_deref(), Some(new_dir.to_str().unwrap()));
+        assert!(state.needs_restart());
+        // GET 现值反映 kv，且与启动值不一致 → needs_restart=true
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/logs/dir")).await.unwrap().json().await.unwrap();
+        assert_eq!(r["dir"], new_dir.to_str().unwrap());
+        assert_eq!(r["needs_restart"], true);
+
+        // PUT 空 → 清除回默认
+        let r: serde_json::Value = reqwest::Client::new()
+            .put(format!("{base}/api/logs/dir"))
+            .json(&serde_json::json!({ "dir": "   " }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert!(state.store.get_raw("log_dir").map(|s| s.trim().is_empty()).unwrap_or(true));
+
+        std::fs::remove_dir_all(&new_dir).ok();
+    }
+
+    // ---------- metrics / tokens ----------
+
+    #[tokio::test]
+    async fn metrics_endpoint_fields() {
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/metrics")).await.unwrap().json().await.unwrap();
+        assert!(r["rss_kb"].as_i64().unwrap() > 0, "rss_kb 应 >0（/proc/self/status）");
+        assert!(r["workers"].as_u64().unwrap() >= 1);
+        assert!(r["available_parallelism"].as_u64().unwrap() >= 1);
+        assert_eq!(r["build_mode"], "disk", "默认无 embed-web feature");
+        assert_eq!(r["version"], env!("CARGO_PKG_VERSION"));
+        assert!(r["uptime_secs"].as_u64().is_some());
+    }
+
+    #[tokio::test]
+    async fn tokens_summary_and_recent_endpoints() {
+        let state = test_state().await;
+        let now = crate::chat::memory::now_secs();
+        state.store.token_insert("c2c:U1", "main", "M", 100, 200, false, now);
+        state.store.token_insert("c2c:U1", "extract", "M", 10, 20, false, now + 1);
+        state.store.token_insert("group:G1", "dream", "M", 0, 0, true, now + 2);
+        let base = serve(Arc::clone(&state)).await;
+
+        // summary：days 默认 14；total 覆盖今日三行
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/tokens/summary")).await.unwrap().json().await.unwrap();
+        assert_eq!(r["daily"].as_array().unwrap().len(), 14, "days 默认 14 逐日填充");
+        assert_eq!(r["total"]["calls"], 3);
+        assert_eq!(r["total"]["prompt"], 110);
+        assert_eq!(r["by_caller"][0]["caller"], "main", "按 prompt+completion 降序");
+        // days 越界 clamp 到 365
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/tokens/summary?days=99999")).await.unwrap().json().await.unwrap();
+        assert_eq!(r["daily"].as_array().unwrap().len(), 365);
+
+        // recent：limit 默认 50，倒序最新在前
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/tokens/recent")).await.unwrap().json().await.unwrap();
+        let items = r["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["caller"], "dream", "ts 最大在前");
+        assert_eq!(items[0]["no_usage"], true);
+        // limit clamp 到 500 上限（传超大不报错）
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/tokens/recent?limit=999999")).await.unwrap().json().await.unwrap();
+        assert_eq!(r["items"].as_array().unwrap().len(), 3);
     }
 }
 

@@ -187,6 +187,25 @@ fn migrate(conn: &Connection) -> Result<(), anyhow::Error> {
              COMMIT;",
         )?;
     }
+    if version < 11 {
+        // UI-1 轮：Token 记账（v11）
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS token_usage(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ts INTEGER NOT NULL,
+                 chat_id TEXT NOT NULL DEFAULT '',
+                 caller TEXT NOT NULL,
+                 model TEXT NOT NULL DEFAULT '',
+                 prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                 completion_tokens INTEGER NOT NULL DEFAULT 0,
+                 no_usage INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_token_ts ON token_usage(ts);
+             PRAGMA user_version = 11;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -750,6 +769,56 @@ pub struct DreamLogRow {
     pub created_at: i64,
 }
 
+/// UI-1 轮：Token 记账行（按日聚合）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TokenDayRow {
+    pub date: String,
+    pub prompt: i64,
+    pub completion: i64,
+    pub calls: i64,
+    pub no_usage_calls: i64,
+}
+
+/// UI-1 轮：Token 记账行（调用方聚合）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TokenCallerRow {
+    pub caller: String,
+    pub prompt: i64,
+    pub completion: i64,
+    pub calls: i64,
+}
+
+/// UI-1 轮：Token 总计。
+#[derive(Debug, Clone, serde::Serialize, Default)]
+pub struct TokenTotalRow {
+    pub prompt: i64,
+    pub completion: i64,
+    pub calls: i64,
+}
+
+/// UI-1 轮：Token 原始行（recent）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TokenUsageRow {
+    pub id: i64,
+    pub ts: i64,
+    pub chat_id: String,
+    pub caller: String,
+    pub model: String,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub no_usage: bool,
+}
+
+/// ui-1：unix 秒 → 本地日 "YYYY-MM-DD"（chrono Local，与 chatlog 同口径）。
+pub fn cn_date(ts: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
 /// LIKE 查询转义：% _ \。
 pub fn escape_like(q: &str) -> String {
     q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
@@ -1116,6 +1185,110 @@ impl ConfigRepo {
             |r| r.get(0),
         )
         .unwrap_or(0)
+    }
+
+    /// UI-1 轮：Token 记账行写入（caller: main|extract|dream|sing|tool|regenerate|debug|other）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn token_insert(
+        &self,
+        chat_id: &str,
+        caller: &str,
+        model: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        no_usage: bool,
+        now: i64,
+    ) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "INSERT INTO token_usage(ts, chat_id, caller, model, prompt_tokens, completion_tokens, no_usage)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![now, chat_id, caller, model, prompt_tokens, completion_tokens, no_usage as i64],
+        );
+    }
+
+    /// UI-1 轮：按本地日界聚合近 days 天（UTC unix 天界与 dream 同惯例）。
+    pub fn token_summary(&self, now: i64, days: usize) -> (Vec<TokenDayRow>, Vec<TokenCallerRow>, TokenTotalRow) {
+        let Ok(conn) = self.conn.lock() else {
+            return (Vec::new(), Vec::new(), TokenTotalRow::default());
+        };
+        let cutoff = now - now % 86400 - (days.saturating_sub(1) as i64) * 86400;
+        // 逐日填充（含无数据空日）
+        let mut daily: Vec<TokenDayRow> = Vec::with_capacity(days);
+        for i in 0..days {
+            let ts = cutoff + (i as i64) * 86400;
+            let date = crate::store::cn_date(ts);
+            let (p, c, calls, nu) = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
+                            COUNT(*), COALESCE(SUM(no_usage),0)
+                     FROM token_usage WHERE ts >= ?1 AND ts < ?2",
+                    rusqlite::params![ts, ts + 86400],
+                    |r| Ok::<_, rusqlite::Error>((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    )),
+                )
+                .unwrap_or((0, 0, 0, 0));
+            daily.push(TokenDayRow { date, prompt: p, completion: c, calls, no_usage_calls: nu });
+        }
+        // 按调用方聚合
+        let mut stmt = match conn.prepare(
+            "SELECT caller, COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COUNT(*)
+             FROM token_usage WHERE ts >= ?1 GROUP BY caller ORDER BY SUM(prompt_tokens)+SUM(completion_tokens) DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return (daily, Vec::new(), TokenTotalRow::default()),
+        };
+        let by_caller = stmt
+            .query_map([cutoff], |r| {
+                Ok(TokenCallerRow {
+                    caller: r.get(0)?,
+                    prompt: r.get(1)?,
+                    completion: r.get(2)?,
+                    calls: r.get(3)?,
+                })
+            })
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default();
+        let (tp, tc, tn) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COUNT(*)
+                 FROM token_usage WHERE ts >= ?1",
+                rusqlite::params![cutoff],
+                |r| Ok::<_, rusqlite::Error>((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((0, 0, 0));
+        (daily, by_caller, TokenTotalRow { prompt: tp, completion: tc, calls: tn })
+    }
+
+    /// UI-1 轮：最近 N 条（新在前）。
+    pub fn token_recent(&self, limit: usize) -> Vec<TokenUsageRow> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let n = limit.to_string();
+        let mut stmt = match conn.prepare(
+            "SELECT id, ts, chat_id, caller, model, prompt_tokens, completion_tokens, no_usage
+             FROM token_usage ORDER BY ts DESC, id DESC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([n], |r| {
+            Ok(TokenUsageRow {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                chat_id: r.get(2)?,
+                caller: r.get(3)?,
+                model: r.get(4)?,
+                prompt_tokens: r.get(5)?,
+                completion_tokens: r.get(6)?,
+                no_usage: r.get::<_, i64>(7)? != 0,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 
     /// 心情读取（无记录 → baseline, updated_at=0）。
@@ -1563,7 +1736,7 @@ mod tests {
         // 幂等迁移
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10);
+        assert_eq!(v, 11);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1600,7 +1773,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10, "open 后应迁移至 v10");
+        assert_eq!(v, 11, "open 后应迁移至 v11");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1694,7 +1867,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10, "open 后应迁移至 v10");
+        assert_eq!(v, 11, "open 后应迁移至 v11");
         // memories 表可写
         assert!(repo.memory_insert("x", "c2c:U", 1.0, 1, 3000));
         std::fs::remove_dir_all(&dir).ok();
@@ -1784,7 +1957,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10, "v3 旧库应升级到 v10");
+        assert_eq!(v, 11, "v3 旧库应升级到 v11");
         // proactive_log 可写可查
         repo.proactive_insert("c2c:U1", "hello", "sent", 123);
         assert_eq!(repo.proactive_count("c2c:U1", 0, 1000), 1);
@@ -1810,7 +1983,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10, "v4 旧库应升级到 v10");
+        assert_eq!(v, 11, "v4 旧库应升级到 v11");
         // person_memories 可写
         assert!(repo.person_insert("自称测试", "U1", 1.0, 123));
         assert_eq!(repo.person_count(), 1);
@@ -1909,7 +2082,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10, "v5 旧库应升级到 v10");
+        assert_eq!(v, 11, "v5 旧库应升级到 v11");
         // 两张新表可写
         assert!(repo.keyword_insert("", "p", "r", 1) > 0);
         repo.violation_insert("c2c:U1", "U1", "w", "remind", 1);
@@ -1937,7 +2110,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 10, "v6 旧库应升级到 v10");
+            assert_eq!(v, 11, "v6 旧库应升级到 v11");
         }
         // 旧行 description 默认空串
         repo.sticker_insert("h1", "png", 10, "c2c:U1", "U1", 1);
@@ -2034,7 +2207,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 10, "v7 旧库应升级到 v10");
+            assert_eq!(v, 11, "v7 旧库应升级到 v11");
         }
         // 队列表可写
         assert!(repo.label_enqueue("h1", 100));
@@ -2064,7 +2237,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 10, "v8 旧库应升级到 v10");
+            assert_eq!(v, 11, "v8 旧库应升级到 v11");
         }
         // bush_allowlist 可写
         let id = repo.bush_add("echo hi", "note", 1000);
@@ -2104,7 +2277,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 10, "v9 旧库应升级到 v10");
+            assert_eq!(v, 11, "v9 旧库应升级到 v11");
         }
         // dream_log 可写可查（倒序）
         repo.dream_insert("c2c:U1", "done", 3, 1, 2, "ok", 1000);
@@ -2114,6 +2287,63 @@ mod tests {
         assert_eq!(rows[0].status, "skipped", "倒序：最新在前");
         assert_eq!(rows[1].status, "done");
         assert_eq!(rows[1].chat_id, "c2c:U1");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_v10_to_v11_creates_token_usage() {
+        // 手工建 v10 库（无 token_usage）→ open 升级 v11 → token_usage 可写可聚合
+        let dir = std::env::temp_dir().join(format!("yuwo-mig1011-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("yuwo.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE stickers(content_hash TEXT PRIMARY KEY, ext TEXT NOT NULL, bytes INTEGER NOT NULL, chat_id TEXT NOT NULL, sender TEXT NOT NULL, first_seen INTEGER NOT NULL, use_count INTEGER NOT NULL DEFAULT 0, description TEXT NOT NULL DEFAULT '');
+                 CREATE TABLE label_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE bush_allowlist(id INTEGER PRIMARY KEY AUTOINCREMENT, tokens TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+                 CREATE TABLE tool_log(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, sender TEXT NOT NULL, tool TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', allowed INTEGER NOT NULL, exit_code INTEGER, output TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+                 CREATE TABLE dream_log(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, status TEXT NOT NULL, kept INTEGER NOT NULL DEFAULT 0, merged INTEGER NOT NULL DEFAULT 0, dropped INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+                 PRAGMA user_version = 10;",
+            )
+            .unwrap();
+        }
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        {
+            let conn = open(dir.to_str().unwrap()).unwrap();
+            let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(v, 11, "v10 旧库应升级到 v11");
+        }
+        // token_usage 可写可查（插入两天多 caller → 聚合正确）
+        let day = 86400i64 * 200;
+        repo.token_insert("c2c:U1", "main", "M1", 100, 200, false, day + 100);
+        repo.token_insert("c2c:U1", "main", "M1", 50, 50, false, day + 200);
+        repo.token_insert("c2c:U1", "dream", "M1", 0, 0, true, day + 300);
+        // 次日
+        repo.token_insert("group:G1", "extract", "M1", 10, 10, false, day + 86400 + 50);
+        let (daily, by_caller, total) = repo.token_summary(day + 86400 + 500, 7);
+        // 逐日填充含空日（7 天窗口）
+        assert_eq!(daily.len(), 7, "days=7 应逐日填充");
+        // 当日（最后填入日）= day+86400 区间数据
+        let today = daily.last().unwrap();
+        assert_eq!(today.prompt, 10, "当日仅 extract 行（10+10）");
+        assert_eq!(today.calls, 1);
+        let d1 = daily.get(daily.len() - 2).unwrap();
+        assert_eq!(d1.prompt, 150, "前一日 main 100+50");
+        assert_eq!(d1.completion, 250);
+        assert_eq!(d1.calls, 3);
+        assert_eq!(d1.no_usage_calls, 1, "dream 行 no_usage=1 计次");
+        // caller 分组（降序：main 150+250=400 > extract 20 > dream 0）
+        assert_eq!(by_caller.len(), 3);
+        assert_eq!(by_caller[0].caller, "main");
+        assert_eq!(by_caller[0].calls, 2);
+        assert_eq!(total.calls, 4);
+        assert_eq!(total.prompt, 160);
+        // recent 倒序（最新在前）
+        let recent = repo.token_recent(50);
+        assert_eq!(recent.len(), 4);
+        assert_eq!(recent[0].caller, "extract", "倒序：ts 最大的在前");
         std::fs::remove_dir_all(&dir).ok();
     }
 

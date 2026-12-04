@@ -194,8 +194,12 @@ async fn dream_group(
         ChatTurn { role: "system", content: DREAM_SYSTEM.into() },
         ChatTurn { role: "user", content: user },
     ];
-    let raw = match llm.complete(&messages).await {
-        Ok(t) => t,
+    let raw = match llm.complete_with_usage(&messages).await {
+        Ok((t, usage)) => {
+            // UI-1 轮：做梦整理 LLM 记账（caller=dream）
+            crate::chat::hub::note_usage(&state.store, chat_id, "dream", llm.model(), usage, now);
+            t
+        }
         Err(e) => return GroupOutcome::Error { detail: format!("LLM 调用失败: {e}") },
     };
     // 清洗（secret 脱敏）→ JSON 宽容提取（剥前后解释文字）

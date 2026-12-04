@@ -66,6 +66,14 @@ pub struct AppState {
     pub llm_permits: Arc<Semaphore>,
     /// RES 轮：做梦单飞锁（同一时刻至多一轮整理；入口 try_lock 失败即跳过）
     pub dream_gate: Arc<Mutex<()>>,
+    /// UI-1 轮：调试对话台单飞忙旗标（同一时刻至多一条调试管线，防多标签页并发烧 token）。
+    /// AtomicBool（swap 置位 = 占用；spawn 任务结束时 Release 复位）——等价 dream_gate 单飞语义，
+    /// 且无跨 await 持有 MutexGuard 的借用作用域陷阱（guard 借自 handler 栈变量无法随任务移动）。
+    pub debug_busy: std::sync::atomic::AtomicBool,
+    /// UI-1 轮：进程启动时刻（/api/metrics uptime）
+    pub started_at: std::time::Instant,
+    /// UI-1 轮：启动时解析的日志目录（kv log_dir 或默认 data_dir/logs；/api/logs* 端点据此读取）
+    pub log_dir: std::path::PathBuf,
 }
 
 impl AppState {
@@ -119,6 +127,10 @@ impl AppState {
             imagegen,
             llm_permits: Arc::new(Semaphore::new(crate::chat::hub::LLM_CONCURRENCY)),
             dream_gate: Arc::new(Mutex::new(())),
+            debug_busy: std::sync::atomic::AtomicBool::new(false),
+            started_at: std::time::Instant::now(),
+            // 默认值（kv log_dir 未设 = data_dir/logs）；main.rs 启动时按 resolve_log_dir 现值覆写
+            log_dir: std::path::Path::new(&cfg.data_dir).join("logs"),
         }
     }
 

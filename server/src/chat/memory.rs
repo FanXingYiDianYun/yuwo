@@ -111,8 +111,12 @@ impl MemoryService {
             ChatTurn { role: "system", content: system.to_string() },
             ChatTurn { role: "user", content: user },
         ];
-        let parsed = match llm.extract_json(&messages).await {
-            Ok(v) => v,
+        let parsed = match llm.extract_json_with_usage(&messages).await {
+            Ok((v, usage)) => {
+                // UI-1 轮：记忆提取记账（caller=extract）
+                crate::chat::hub::note_usage(&self.repo, chat_id, "extract", llm.model(), usage, now_secs);
+                v
+            }
             Err(e) => {
                 tracing::warn!("记忆提取失败: {e}");
                 return;
