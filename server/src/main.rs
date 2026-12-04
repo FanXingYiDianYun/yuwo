@@ -32,7 +32,7 @@ fn main() {
     let workers = std::env::var("YUWO_TOKIO_WORKERS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n >= 1 && n <= 64);
+        .filter(|&n| (1..=64).contains(&n));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(
