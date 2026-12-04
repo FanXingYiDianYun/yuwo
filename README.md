@@ -50,7 +50,7 @@ cd ../server && cargo run
 
 面板静态资源（`web/dist`）有两种托管方式，二选一，编译期由 feature 决定（无运行时切换）：
 
-- **模式 B（默认，低 RAM）——磁盘托管**：`cargo build --release`。前端由面板进程从磁盘 `web/dist` 用 `ServeDir` 托管，运行期按需 IO 读入。部署需随二进制附带 `web/dist`。CI 默认验证此模式。
+- **模式 B（默认，常规部署）——磁盘托管**：`cargo build --release`。前端由面板进程从磁盘 `web/dist` 用 `ServeDir` 托管，运行期按需 IO 读入。部署需随二进制附带 `web/dist`。CI 默认验证此模式。
 - **模式 A（单二进制分发）——前端嵌入**：
   ```bash
   cd web && pnpm build
@@ -61,6 +61,8 @@ cd ../server && cargo run
 
 ## 资源占用（单机实测，仅供参考）
 
+两模式 RSS 差异在测量噪声内（前端产物约 220 kB，嵌入段按页惰性载入）；选型看分发形态而非内存。内存的实际大头是运行时与依赖，可调参数见下方「内存构成与调优」。
+
 i5-13500H / 15.1 GB RAM / Linux 7.0.0-44-generic（x86_64），两模式各测 3 轮取中位（同一数据目录、同一 LLM 配置、无 LLM 调用）：
 
 | 指标 | 模式 B（磁盘托管） | 模式 A（embed 嵌入） | 差 (A−B) |
@@ -70,6 +72,30 @@ i5-13500H / 15.1 GB RAM / Linux 7.0.0-44-generic（x86_64），两模式各测 3
 | 调 API 后 | 17272 kB（≈16.9 MB） | 17292 kB（≈16.9 MB） | +20 kB |
 
 实测两模式空闲 RSS 差异在三轮波动幅度内（未现"模式 A 高出数 MB"），因前端 `web/dist` 仅约 220 kB，嵌入段按页惰性载入，差异被常驻堆（≈16–17 MB）淹没。模式 A 的价值在**单二进制分发、运行时零外部静态文件**，而非省 RAM。数据为单机实测，仅供参考。
+
+## 内存构成与调优（单机实测，仅供参考）
+
+内存的实际大头是 tokio 运行时与依赖库（≈16 MB），前端分发形态在噪音之内。可调杠杆两根：
+
+**杠杆 1：tokio worker 线程数**（`YUWO_TOKIO_WORKERS` 环境变量，整数 1..=64；未设 = available_parallelism = 默认零漂移）。release 构建、同一数据目录、空载 60s、每档 3 轮取中位（i5-13500H / Linux 7.0.0-44-generic，available_parallelism = 16）：
+
+| 配置 | 空闲 RSS（中位） |
+|---|---|
+| worker=2 | 16040 kB（≈15.7 MB） |
+| worker=4 | 16152 kB（≈15.8 MB） |
+| worker=8 | 16136 kB（≈15.7 MB） |
+| worker=16（默认） | 16240 kB（≈15.9 MB） |
+
+结论：worker 数对空载 RSS 影响很小（2~16 仅 ±0.2 MB）；worker 主要调**并发**而非内存，默认值无需改动。日志/指标看板（UI-1 轮）会动态展示实时 RSS。
+
+**杠杆 2：release 构建 profile**（`[profile.release]`：lto = "fat"、codegen-units = 1、strip = true）：
+
+| 项 | 增 profile 前 | 增 profile 后 |
+|---|---|---|
+| 二进制大小 | 22473096 B（≈21.4 MB） | 14976376 B（≈14.3 MB，−32%） |
+| 空闲 RSS（worker=16，中位） | —（lto 前基准为 RES 轮旧构建） | 16240 kB（≈15.9 MB） |
+
+结论：LTO 瘦身 32% 二进制、空载 RSS 无回退（两构建分别实测，lto 版 RSS 与四档表中 worker=16 同口径）。分配器替换（mimalloc 等）列为未来可选项，本轮未引入。
 
 ## 文档
 

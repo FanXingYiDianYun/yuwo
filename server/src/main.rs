@@ -28,7 +28,22 @@ fn main() {
     let cfg = config::Config::from_env();
     tracing::info!("yuwo-server 启动: {cfg:?}");
 
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    // UI-1 轮：YUWO_TOKIO_WORKERS 可配（1..=64；未设 = available_parallelism = 行为零漂移）
+    let workers = std::env::var("YUWO_TOKIO_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1 && n <= 64);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(
+            workers.unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            }),
+        )
+        .build()
+        .expect("tokio runtime");
     runtime.block_on(async_main(cfg));
 }
 

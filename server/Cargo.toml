@@ -29,3 +29,9 @@ rust-embed = { version = "8", optional = true }
 
 [features]
 embed-web = ["dep:rust-embed"]
+
+# UI-1 轮预授权 4d：release 构建瘦身（非运行时依赖；CI 默认 debug 构建不受影响）
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
