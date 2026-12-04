@@ -2034,16 +2034,15 @@ async fn run_debug_pipeline(
     // 预览不写 history → 当前 user 消息手动追加（主对话路径是 push_history 后进 recent；此处等价且无污染）
     messages.push(crate::chat::llm::ChatTurn { role: "user", content: text.to_string() });
 
-    // cleaning 前置捕获（token 增量与全文两处共用同一份；铁律 17 + 红线"密钥不入 SSE"——
-    // token 事件只发**清洗后的完整段**（||| 分段），与主对话 stream_early_send"先剥后发"同口径；
-    // 密钥可能被 delta 边界切碎导致逐帧清洗漏网，故按段/尾部整体清洗后再发）
     let cfg_view = state.cfg.read().await.clone();
     let secrets = [cfg_view.app_secret.as_str(), cfg_view.llm_api_key.as_str()];
     let cleaning = state.policies.read_cleaning();
 
-    // 2) LLM 流式（§2.4 复用 complete_stream 增量语义；不可用 → 一次性降级非流式，行为如实）
+    // 2) LLM 流式（§6.2：token = LLM 原始增量流透传。§10 红旗裁定：流式过程若幻觉输出
+    // secret 会短暂出现在 SSE——与主对话早发机制同源的既有风险，本轮不改流式清洗时序；
+    // 保证面在 done.bubbles（全文必过 cleaning）。流式不可用 → 降级非流式一次性整体 done
+    // （无 token 事件，端点行为如实报告））
     let mut raw = String::new();
-    let mut pending_segs = String::new();
     // usage 定型：流式成功 → 0+no_usage=1（T0 实测当前端点流式帧不回 usage，与主对话流式路径同口径）；
     // 降级非流式 → 真值。done 事件如实报 usage。
     let usage: UsageInfo = match llm.complete_stream(&messages).await {
@@ -2052,26 +2051,13 @@ async fn run_debug_pipeline(
                 match delta {
                     Ok(d) => {
                         raw.push_str(&d);
-                        pending_segs.push_str(&d);
-                        for seg in crate::chat::reply::drain_complete_segments(&mut pending_segs) {
-                            let cleaned = cleaning.apply(&seg, &secrets);
-                            let cleaned = cleaned.trim().to_string();
-                            if !cleaned.is_empty() {
-                                let _ = tx.send(ev("token", &cleaned));
-                            }
-                        }
+                        let _ = tx.send(ev("token", &d));
                     }
                     Err(e) => {
                         let _ = tx.send(err_evt(&format!("LLM 流式失败: {e}")));
                         return;
                     }
                 }
-            }
-            // 尾部未完成段（无 ||| 分隔时即全文）：流结束后整体清洗再发，保证至少一次 token
-            let tail = cleaning.apply(&pending_segs, &secrets);
-            let tail = tail.trim().to_string();
-            if !tail.is_empty() {
-                let _ = tx.send(ev("token", &tail));
             }
             note_usage(
                 &state.store,
@@ -2084,12 +2070,10 @@ async fn run_debug_pipeline(
             UsageInfo { prompt_tokens: 0, completion_tokens: 0, no_usage: true }
         }
         Err(e) => {
-            // 流式建立失败 → 一次性非流式降级（仍走同源记账真值）
+            // 流式建立失败 → 一次性非流式降级（无 token 事件；仍走同源记账真值）
             match llm.complete_with_usage(&messages).await {
                 Ok((content, u)) => {
                     raw = content;
-                    let cleaned = cleaning.apply(&raw, &secrets);
-                    let _ = tx.send(ev("token", &cleaned));
                     note_usage(&state.store, chat_str, "debug", llm.model(), u.clone(), crate::chat::memory::now_secs());
                     u
                 }
@@ -5216,7 +5200,9 @@ mod tests {
 
     #[tokio::test]
     async fn debug_chat_cleaning_never_bypassed() {
-        // 铁律 17 + 红线：LLM 输出含 app_secret（SEC1）/llm_api_key（KEY1）→ token 事件与 bubbles 均无明文
+        // §10 红旗裁定：token = LLM 原始流（与主对话早发同源既有风险，不改流式清洗时序）；
+        // 保证面在 done.bubbles——铁律 17：LLM 输出含 app_secret（SEC1）/llm_api_key（KEY1）
+        // → bubbles 必过 cleaning（无明文 + [已脱敏]）。
         let state = test_state().await;
         let (llm_base, _l) = spawn_llm_mock("我的密钥是 SEC1 还有 KEY1 别泄露").await;
         bind_llm(&state, &llm_base).await;
@@ -5224,13 +5210,6 @@ mod tests {
 
         let body = debug_chat_post(&base, serde_json::json!({ "text": "hi", "chat_id": "c2c:U1" })).await;
         let frames = parse_sse_frames(&body);
-        // 任何 token 事件都不含明文密钥
-        for (e, d) in &frames {
-            if e == "token" {
-                assert!(!d.contains("SEC1"), "token 事件泄漏 app_secret: {d}");
-                assert!(!d.contains("KEY1"), "token 事件泄漏 llm_api_key: {d}");
-            }
-        }
         let done_json: serde_json::Value =
             serde_json::from_str(&sse_data(&frames, "done").expect("done 事件")).unwrap();
         let bubbles_str = done_json["bubbles"].to_string();

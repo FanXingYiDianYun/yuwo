@@ -2,7 +2,7 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { RouterView, useRoute } from 'vue-router'
 import {
-  Activity, BarChart3, Boxes, CircleUser, Cpu, FolderHeart,
+  Activity, BarChart3, Boxes, Bug, CircleUser, Cpu, FolderHeart,
   Image as ImageIcon, KeyRound, MessageSquare, Mic, Moon, ScrollText,
   ShieldCheck, SlidersHorizontal, Sparkles, Sun, Type, Users, Waypoints, Wrench,
 } from 'lucide-vue-next'
@@ -52,7 +52,10 @@ interface NavItem { label: string; to: string; icon: typeof Activity }
 interface NavGroup { label: string; items: NavItem[] }
 
 const nav: NavGroup[] = [
-  { label: '', items: [{ label: '概览', to: '/', icon: Activity }] },
+  { label: '', items: [
+    { label: '仪表盘', to: '/platform/dashboard', icon: Activity },
+    { label: '调试对话', to: '/platform/debug', icon: Bug },
+  ] },
   {
     label: '人设',
     items: [

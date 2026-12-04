@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import DashboardView from './views/DashboardView.vue'
+import DebugChatView from './views/DebugChatView.vue'
 import ConnectionView from './views/ConnectionView.vue'
 import ModelView from './views/ModelView.vue'
 import AccessView from './views/AccessView.vue'
@@ -24,7 +25,10 @@ import TextsView from './views/TextsView.vue'
 export const router = createRouter({
   history: createWebHistory(),
   routes: [
-    { path: '/', name: 'dashboard', component: DashboardView },
+    // UI-1 轮：概览升级为监控仪表盘（/platform/dashboard）；'/' 重定向保持旧链接可用
+    { path: '/', redirect: '/platform/dashboard' },
+    { path: '/platform/dashboard', component: DashboardView },
+    { path: '/platform/debug', component: DebugChatView },
     // 人设
     { path: '/persona/persona', component: PersonaView },
     { path: '/persona/wizard', component: PersonaWizardView },

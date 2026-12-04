@@ -774,3 +774,153 @@ export function checkBiliCredential(): Promise<{ ok: boolean; uname?: string; mi
     method: 'POST',
   })
 }
+
+// ---------- 监控与调试台（UI-1 轮） ----------
+
+export interface TokenDayRow {
+  date: string
+  prompt: number
+  completion: number
+  calls: number
+  no_usage_calls: number
+}
+
+export interface TokenCallerRow {
+  caller: string
+  prompt: number
+  completion: number
+  calls: number
+}
+
+export interface TokenTotalRow {
+  prompt: number
+  completion: number
+  calls: number
+}
+
+export interface TokenSummary {
+  daily: TokenDayRow[]
+  by_caller: TokenCallerRow[]
+  total: TokenTotalRow
+}
+
+export function getTokensSummary(days = 14): Promise<TokenSummary> {
+  return request<TokenSummary>(`/tokens/summary?days=${days}`)
+}
+
+export function getTokensRecent(limit = 50): Promise<{ items: Array<Record<string, unknown>> }> {
+  return request(`/tokens/recent?limit=${limit}`)
+}
+
+export interface MetricsView {
+  rss_kb: number
+  uptime_secs: number
+  workers: number
+  available_parallelism: number
+  build_mode: string
+  version: string
+}
+
+export function getMetrics(): Promise<MetricsView> {
+  return request<MetricsView>('/metrics')
+}
+
+export function getLogDates(): Promise<{ dates: string[] }> {
+  return request<{ dates: string[] }>('/logs/dates')
+}
+
+export interface LogsResult {
+  date: string
+  total_lines: number
+  rows: string[]
+}
+
+/// offset = 从最新行向前的偏移（终端式上翻）；rows 新->旧。
+export function getLogs(date: string, offset = 0, limit = 500): Promise<LogsResult> {
+  return request<LogsResult>(
+    `/logs?date=${encodeURIComponent(date)}&offset=${offset}&limit=${limit}`,
+  )
+}
+
+export function downloadLogUrl(date: string): string {
+  return `/api/logs/download?date=${encodeURIComponent(date)}`
+}
+
+export interface LogsDirView {
+  dir: string
+  needs_restart: boolean
+}
+
+export function getLogDir(): Promise<LogsDirView> {
+  return request<LogsDirView>('/logs/dir')
+}
+
+export function putLogDir(dir: string): Promise<{ ok: boolean; needs_restart: boolean }> {
+  return request('/logs/dir', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dir }),
+  })
+}
+
+export interface DebugDonePayload {
+  bubbles: string[]
+  markers: { stickers: number | null; voice: boolean; tool: string | null }
+  usage: { prompt_tokens: number; completion_tokens: number; no_usage: boolean }
+  sent: boolean
+  chatlog: string
+}
+
+export type DebugSseEvent = 'status' | 'token' | 'stage' | 'done' | 'error'
+
+/// 调试对话台：POST + fetch ReadableStream 手解 SSE 帧（需 POST body，非 EventSource）。
+/// onEvent 逐事件回调；非 2xx（400/409 等前置拒绝）以 error 事件统一回报后 resolve。
+export async function debugChatStream(
+  text: string,
+  chatId: string,
+  realSend: boolean,
+  onEvent: (event: DebugSseEvent, data: string) => void,
+): Promise<void> {
+  let resp: Response
+  try {
+    resp = await fetch('/api/debug/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ text, chat_id: chatId || undefined, real_send: realSend }),
+    })
+  } catch (e) {
+    onEvent('error', JSON.stringify({ message: `请求失败：${String(e)}` }))
+    return
+  }
+  if (!resp.ok || !resp.body) {
+    let msg = `HTTP ${resp.status}`
+    try {
+      const j = await resp.json()
+      if (j && j.error) msg = String(j.error)
+    } catch { /* 非 JSON 错误体保留 HTTP 码 */ }
+    onEvent('error', JSON.stringify({ message: msg }))
+    return
+  }
+  const reader = resp.body.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buf += decoder.decode(value, { stream: true })
+    // 帧以空行分隔；axum 行格式 "event: name\ndata: ...\n\n"
+    for (;;) {
+      const sep = buf.indexOf('\n\n')
+      if (sep < 0) break
+      const frame = buf.slice(0, sep)
+      buf = buf.slice(sep + 2)
+      let name = 'message'
+      const dataLines: string[] = []
+      for (const line of frame.split('\n')) {
+        if (line.startsWith('event:')) name = line.slice(6).trim()
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+      }
+      onEvent(name as DebugSseEvent, dataLines.join('\n'))
+    }
+  }
+}
