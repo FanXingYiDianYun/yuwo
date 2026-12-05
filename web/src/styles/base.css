@@ -1,0 +1,155 @@
+/* UI-3a §3.2 基础组件样式（与 ui.css 同名类由此覆盖；新文件后加载胜出） */
+.card {
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-card);
+  padding: 16px;
+  transition: border-color var(--dur) var(--ease);
+}
+.card:hover { border-color: rgba(124, 140, 255, 0.35); }
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 16px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-glass);
+  color: var(--text-1);
+  font-size: var(--font-13);
+  font-weight: 500;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: filter var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
+}
+.btn:hover:not(:disabled) { filter: brightness(1.18); transform: translateY(-1px); }
+.btn:active:not(:disabled) { transform: translateY(0); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: #0b0f1a;
+  box-shadow: 0 4px 18px -4px rgba(124, 140, 255, 0.5);
+}
+.btn-secondary { background: var(--bg-2); }
+.btn-danger {
+  background: var(--danger);
+  border-color: transparent;
+  color: #1a0b0d;
+}
+.btn-danger-outline {
+  background: transparent;
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.btn-link {
+  background: none;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: var(--font-13);
+  text-decoration: underline;
+  padding: 0;
+}
+.btn-link:disabled { opacity: 0.45; cursor: default; }
+
+.input, .sel {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-1);
+  font-size: var(--font-13);
+  font-family: var(--font-sans);
+  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.input { width: 100%; box-sizing: border-box; }
+.input:focus, .sel:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(124, 140, 255, 0.18);
+}
+textarea.input { height: auto; padding: 8px 12px; resize: vertical; }
+.sel { cursor: pointer; }
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-glass);
+  color: var(--text-2);
+  font-size: var(--font-12);
+}
+.chip.chip-ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); }
+.chip.chip-warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
+.chip.chip-danger { color: var(--danger); border-color: rgba(248, 113, 113, 0.4); }
+.chip.chip-info { color: var(--info); border-color: rgba(96, 165, 250, 0.4); }
+
+/* 代码标签（mockup .tag 无边框静息 + mono 小字） */
+.tag {
+  display: inline-block;
+  font: var(--font-11)/1.6 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  letter-spacing: 0.08em;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  padding: 3px 10px;
+}
+
+/* 页面级通用（覆盖旧类，token 驱动） */
+.page-title { font-size: 16px; font-weight: 600; color: var(--text-1); margin: 0 0 12px; }
+.hint { font-size: 12.5px; color: var(--text-2); }
+.toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* 眉标（mockup .kicker：大写 mono 字距） */
+.eyebrow {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+/* 渐变标题字（mockup h1 em sheen 静态化） */
+.title-gradient {
+  background: linear-gradient(90deg, var(--accent-2), var(--accent));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+@keyframes fade-up {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes blur-in {
+  from { filter: blur(8px); opacity: 0.35; transform: translateY(6px); }
+  to { filter: blur(0); opacity: 1; transform: none; }
+}
+@keyframes ticker {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}
+.blur-in { animation: blur-in 600ms var(--ease); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0ms !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0ms !important;
+  }
+}

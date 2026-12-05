@@ -1,0 +1,133 @@
+/* UI-3a §3.1 设计系统 tokens：
+ * a) 既有变量（token.css 定义 + 各页引用）同名重定义为新值（全局换肤，不逐页改）；
+ * b) 新增变量以任务书 §3.1b 回退值为准；
+ * c) mockup 仅取任务书未明确的独有项（玻璃 border 白感、tabular-nums、滚动条、selection）；
+ *    主色系样张青绿与任务书靛蓝冲突处按 §3.1b/§5.3 一致性裁定取任务书值（报告专节披露）。 */
+:root {
+  color-scheme: dark;
+
+  /* ---- 新增基底 ---- */
+  --bg-0: #0b0f1a;
+  --bg-1: #111827;
+  --bg-2: #1a2234;
+  --bg-glass: rgba(255, 255, 255, 0.04);
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+
+  /* ---- 文本 ---- */
+  --text-1: #e6edf7;
+  --text-2: #9aa7bd;
+  --text-3: #64748b;
+
+  /* ---- 语义色 ---- */
+  --accent: #7c8cff;
+  --accent-2: #22d3ee;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --info: #60a5fa;
+  --gold: #f5c26b;
+
+  /* ---- 星图簇色板（palette-1..12 为 1 基命名，0 基索引见 StarMapView）---- */
+  --palette-1: #f472b6;
+  --palette-2: #a78bfa;
+  --palette-3: #22d3ee;
+  --palette-4: #fbbf24;
+  --palette-5: #34d399;
+  --palette-6: #fb7185;
+  --palette-7: #818cf8;
+  --palette-8: #2dd4bf;
+  --palette-9: #f97316;
+  --palette-10: #e879f9;
+  --palette-11: #94a3b8;
+  --palette-12: #facc15;
+
+  /* ---- 字体 ---- */
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --font-sans: 'Noto Sans CJK SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  --font-11: 11px;
+  --font-12: 12px;
+  --font-13: 13px;
+  --font-14: 14px;
+
+  /* ---- 圆角 ---- */
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-pill: 999px;
+
+  /* ---- 阴影 / 动效 ---- */
+  --shadow-card: 0 8px 32px rgba(0, 0, 0, 0.35);
+  --dur-fast: 120ms;
+  --dur: 180ms;
+  --dur-slow: 280ms;
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+  /* ---- 骨架尺寸 ---- */
+  --sidebar-w: 232px;
+  --sidebar-w-collapsed: 64px;
+  --topbar-h: 48px;
+
+  /* ---- 既有旧名同名重定义（未迁移页换肤，§3.1a）---- */
+  --bg: var(--bg-0);
+  --surface: var(--bg-1);
+  --surface-2: var(--bg-2);
+  --text: var(--text-1);
+  --accent-strong: #6b7bff;
+  --success: var(--ok);
+  --radius: var(--r-md);
+  --radius-sm: var(--r-sm);
+  --radius-md: var(--r-md);
+}
+
+/* 亮色分支：沿用旧 .light 类名（theme 切换机制零改动），新变量给出对应亮值 */
+.light {
+  color-scheme: light;
+  --bg-0: #f5f7fb;
+  --bg-1: #ffffff;
+  --bg-2: #eef1f7;
+  --bg-glass: rgba(15, 23, 42, 0.03);
+  --border: rgba(15, 23, 42, 0.1);
+  --border-strong: rgba(15, 23, 42, 0.2);
+  --text-1: #17202f;
+  --text-2: #55627a;
+  --text-3: #7c89a0;
+  --accent: #4f5fd8;
+  --accent-2: #0891b2;
+  --ok: #059669;
+  --warn: #b45309;
+  --danger: #dc2626;
+  --info: #2563eb;
+  --gold: #a16207;
+  --shadow-card: 0 8px 32px rgba(15, 23, 42, 0.08);
+  --accent-strong: #4353c4;
+}
+
+/* ---- 全局基底（§3.1d）---- */
+html, body, #app {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+body {
+  background: var(--bg-0);
+  color: var(--text-1);
+  font: 14px/1.6 var(--font-sans);
+}
+/* 数字 / 代码 / 日志一律 mono + tabular（mockup 独有项采纳） */
+code, kbd, pre, samp, .num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+::selection {
+  background: rgba(124, 140, 255, 0.28);
+  color: #eef0ff;
+}
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.13);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track { background: transparent; }
