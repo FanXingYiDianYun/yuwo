@@ -3,7 +3,7 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import { RouterView, useRoute } from 'vue-router'
 import {
   Activity, BarChart3, Boxes, Bug, CircleUser, Cpu, FolderHeart,
-  Image as ImageIcon, KeyRound, MessageSquare, Mic, Moon, ScrollText,
+  Image as ImageIcon, KeyRound, MessageSquare, Mic, Moon, Network, ScrollText,
   ShieldCheck, SlidersHorizontal, Sparkles, Sun, Type, Users, Waypoints, Wrench,
 } from 'lucide-vue-next'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
@@ -65,6 +65,8 @@ const nav: NavGroup[] = [
       { label: '主动搭话', to: '/persona/proactive', icon: Waypoints },
       { label: '心情与记忆', to: '/persona/mood', icon: FolderHeart },
       { label: '人物记忆', to: '/persona/memory', icon: Users },
+      // UI-2 轮：星图（记忆条目零 token 共现图谱）
+      { label: '星图', to: '/platform/graph', icon: Network },
     ],
   },
   {

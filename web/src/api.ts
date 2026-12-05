@@ -743,6 +743,61 @@ export function loadPersonaPreset(id: string): Promise<{ ok: boolean; compiled: 
   return request(`/persona_presets/${encodeURIComponent(id)}`, { method: 'POST' })
 }
 
+// ---------- 星图共现图谱（UI-2 轮） ----------
+
+export interface GraphNode {
+  id: number
+  label: string
+  group: string
+  size: number
+  content: string
+}
+
+export interface GraphLink {
+  source: number
+  target: number
+  weight: number
+  shared: number
+}
+
+export function getMemoryGraph(limit = 120, chat?: string): Promise<{ nodes: GraphNode[]; links: GraphLink[] }> {
+  const params = new URLSearchParams({ limit: String(limit) })
+  if (chat) params.set('chat', chat)
+  return request<{ nodes: GraphNode[]; links: GraphLink[] }>(`/memory/graph?${params}`)
+}
+
+// ---------- 故事卡路线（UI-2 轮） ----------
+
+export interface PersonaStoryDraft {
+  descriptor_tags: string[]
+  big_five: Record<'openness' | 'conscientiousness' | 'extraversion' | 'agreeableness' | 'neuroticism', number>
+  persona_card: { backstory: string; speech_style: string; catchphrase: string[]; first_message: string }
+}
+
+export function storyPersonaProfile(story: string): Promise<{ draft: PersonaStoryDraft }> {
+  return request<{ draft: PersonaStoryDraft }>('/persona_profile/story', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ story }),
+  })
+}
+
+// ---------- 记忆提取作用域（UI-2 轮） ----------
+
+export type ExtractScope = '' | 'owner_only'
+
+export function getExtractScope(): Promise<{ scope: ExtractScope }> {
+  return request<{ scope: ExtractScope }>('/memory/extract_scope')
+}
+
+export function putExtractScope(scope: ExtractScope): Promise<{ ok: boolean; scope: ExtractScope }> {
+  return request<{ ok: boolean; scope: ExtractScope }>('/memory/extract_scope', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scope }),
+  })
+}
+
 // ---------- B 站凭据托管与健康检查（BI 轮） ----------
 
 export interface BiliCredentialView {

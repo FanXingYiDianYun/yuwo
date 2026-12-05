@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Brain, User } from 'lucide-vue-next'
-import { addMemory, deleteMemory, deletePerson, getDreamLog, getDreamStatus, getConfig, getMemories, getPersons, putConfig, runMemoryDream, type DreamLogRow, type DreamStatus, type MemoryItem, type PersonItem } from '../api'
+import { addMemory, deleteMemory, deletePerson, getDreamLog, getDreamStatus, getConfig, getMemories, getPersons, getExtractScope, putConfig, putExtractScope, runMemoryDream, type DreamLogRow, type DreamStatus, type ExtractScope, type MemoryItem, type PersonItem } from '../api'
 import { toast } from '../components/toast'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -58,6 +58,26 @@ async function runDream() {
     await loadDream()
   } catch { /* toast 已提示 */ } finally {
     dreaming.value = false
+  }
+}
+
+// UI-2 轮：记忆提取范围（"" 全部已授权会话 | "owner_only" 仅主人私聊）
+const extractScope = ref<ExtractScope>('')
+
+async function loadExtractScope() {
+  try {
+    extractScope.value = (await getExtractScope()).scope
+  } catch { /* toast 已提示 */ }
+}
+
+async function setExtractScope(v: ExtractScope) {
+  const old = extractScope.value
+  extractScope.value = v
+  try {
+    await putExtractScope(v)
+    toast('已保存')
+  } catch {
+    extractScope.value = old // 回滚
   }
 }
 
@@ -169,6 +189,7 @@ onMounted(() => {
   loadExtractFlag()
   loadPersons(true)
   loadDream()
+  loadExtractScope()
 })
 </script>
 
@@ -265,6 +286,16 @@ onMounted(() => {
       <div class="hint">
         每轮对话后自动提取值得长期记住的事实（最多 2 条），并在同一次调用中更新心情。关闭后仅支持手动添加与 /remember 命令。提取内容入库前会经过安全页的泄漏防护。
       </div>
+
+      <!-- UI-2 轮：记忆提取范围（scope 走专用 kv；owner_only 只关"提取"，不影响回复与 chatlog） -->
+      <div class="scope-row">
+        <span class="scope-label">记忆提取范围</span>
+        <select v-model="extractScope" class="input scope-sel" @change="setExtractScope(extractScope)">
+          <option value="">全部已授权会话</option>
+          <option value="owner_only">仅主人私聊</option>
+        </select>
+      </div>
+      <div class="hint">开启仅主人后，其他成员的对话不再生成会话记忆与人物记忆（chatlog 与回复不受影响）。</div>
     </div>
 
     <div class="card">
@@ -329,6 +360,9 @@ onMounted(() => {
 .mono { font-family: var(--font-mono); font-size: var(--font-12); }
 .hint { font-size: var(--font-13); color: var(--text-2); }
 .switch-wrap { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.scope-row { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+.scope-label { font-size: var(--font-13); color: var(--text-2); width: 90px; }
+.scope-sel { width: 200px; }
 .switch-label { font-size: var(--font-13); color: var(--text-2); }
 .dream-status { font-size: var(--font-13); color: var(--text-2); }
 .dream-btn { margin-left: auto; }
