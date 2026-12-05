@@ -743,27 +743,25 @@ export function loadPersonaPreset(id: string): Promise<{ ok: boolean; compiled: 
   return request(`/persona_presets/${encodeURIComponent(id)}`, { method: 'POST' })
 }
 
-// ---------- 星图共现图谱（UI-2 轮） ----------
+// ---------- 星图主题聚合（UI-3a 轮，形状由 UI-2 的 {nodes,links} 换为 {total,topics}） ----------
 
-export interface GraphNode {
-  id: number
+export interface StarTopic {
   label: string
-  group: string
-  size: number
-  content: string
+  count: number
+  chats: string[]
+  samples: string[]
+  color_index: number
 }
 
-export interface GraphLink {
-  source: number
-  target: number
-  weight: number
-  shared: number
+export interface StarMap {
+  total: number
+  topics: StarTopic[]
 }
 
-export function getMemoryGraph(limit = 120, chat?: string): Promise<{ nodes: GraphNode[]; links: GraphLink[] }> {
-  const params = new URLSearchParams({ limit: String(limit) })
+export function getMemoryGraph(maxTopics = 12, chat?: string): Promise<StarMap> {
+  const params = new URLSearchParams({ max_topics: String(maxTopics) })
   if (chat) params.set('chat', chat)
-  return request<{ nodes: GraphNode[]; links: GraphLink[] }>(`/memory/graph?${params}`)
+  return request<StarMap>(`/memory/graph?${params}`)
 }
 
 // ---------- 故事卡路线（UI-2 轮） ----------

@@ -1,7 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import DashboardView from './views/DashboardView.vue'
 import DebugChatView from './views/DebugChatView.vue'
-import GraphView from './views/GraphView.vue'
+import StarMapView from './views/StarMapView.vue'
 import ConnectionView from './views/ConnectionView.vue'
 import ModelView from './views/ModelView.vue'
 import AccessView from './views/AccessView.vue'
@@ -30,8 +30,8 @@ export const router = createRouter({
     { path: '/', redirect: '/platform/dashboard' },
     { path: '/platform/dashboard', component: DashboardView },
     { path: '/platform/debug', component: DebugChatView },
-    // UI-2 轮：星图共现图谱（记忆条目零 token 启发式共现）
-    { path: '/platform/graph', component: GraphView },
+    // UI-3a 轮：星图主题聚合（零 token 短语 DF 签名聚类 + 自研 canvas 径向星图）
+    { path: '/platform/graph', component: StarMapView },
     // 人设
     { path: '/persona/persona', component: PersonaView },
     { path: '/persona/wizard', component: PersonaWizardView },
