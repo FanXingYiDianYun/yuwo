@@ -2723,12 +2723,13 @@ async fn add_memory(
     Ok(Json(serde_json::json!({ "ok": ok, "error": if ok { "" } else { "重复" } })))
 }
 
-/// UI-2 轮：GET /api/memory/graph?limit=&chat= → {nodes, links}（零 token 共现星图，纯读）。
-/// limit clamp 10..=120（默认 120）；chat 可选精确过滤 chat_id（空串 = 全部已授权会话）。
+/// UI-3a 轮：GET /api/memory/graph?chat=&max_topics= → {total, topics}（主题聚合星图，纯读）。
+/// max_topics clamp 5..=16（默认 12）；候选 memory_search(chat, None, 500, 0)。
+/// UI-2 旧 {nodes, links} 形状已移除（内部破坏性变更，前端同轮替换）。
 #[derive(Debug, Deserialize)]
 struct MemoryGraphQuery {
     #[serde(default)]
-    limit: Option<usize>,
+    max_topics: Option<usize>,
     #[serde(default)]
     chat: Option<String>,
 }
@@ -2737,14 +2738,12 @@ async fn memory_graph(
     State(state): State<std::sync::Arc<AppState>>,
     Query(q): Query<MemoryGraphQuery>,
 ) -> Json<serde_json::Value> {
-    use crate::chat::graph::build_graph;
-    let limit = q.limit.unwrap_or(120).clamp(10, 120);
+    use crate::chat::graph::build_star_map;
+    let max_topics = q.max_topics.unwrap_or(12).clamp(5, 16);
     let chat = q.chat.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
-    // 取候选记忆（按 chat 过滤；上限放大取足，build_graph 内部再按 score 截 limit）
-    let (_, items) = state.store.memory_search(chat, None, limit * 3, 0);
-    let now = crate::chat::memory::now_secs();
-    let (nodes, links) = build_graph(&items, limit, now);
-    Json(serde_json::json!({ "nodes": nodes, "links": links }))
+    let (_, items) = state.store.memory_search(chat, None, 500, 0);
+    let map = build_star_map(&items, max_topics);
+    Json(serde_json::json!({ "total": map.total, "topics": map.topics }))
 }
 
 /// UI-2 轮：GET /api/memory/extract_scope → {scope}（"" 全部已授权会话 | "owner_only" 仅主人）。
@@ -5661,7 +5660,7 @@ mod tests {
         assert_eq!(r["items"].as_array().unwrap().len(), 3);
     }
 
-    /// UI-2 轮：星图端点（零 token 共现；纯读，mock 记忆验证形状与 clamp）。
+    /// UI-3a 轮：星图端点（主题聚合；形状 {total,topics} + max_topics clamp + chat 过滤 + 非法入参 400）。
     #[tokio::test]
     async fn memory_graph_endpoint() {
         let state = test_state().await;
@@ -5672,29 +5671,31 @@ mod tests {
         state.store.memory_insert("服务器部署", "group:G1", 1.0, now, crate::store::MEMORY_CAP);
         let base = serve(Arc::clone(&state)).await;
 
-        // 全部会话：含共享词「冰美式」的两条 + 两条无关
+        // 全部会话：冰美式簇 2 + 杂项 2；total=4
         let r: serde_json::Value = reqwest::get(format!("{base}/api/memory/graph")).await.unwrap().json().await.unwrap();
-        let nodes = r["nodes"].as_array().unwrap();
-        let links = r["links"].as_array().unwrap();
-        assert_eq!(nodes.len(), 4, "四条记忆四节点");
-        // 含共享词的两条建边（其余对共享 <2 不建边）
-        assert_eq!(links.len(), 1, "仅冰美式两条建一条边");
-        assert_eq!(links[0]["shared"].as_u64().unwrap(), 2, "共享 bigram=2（冰美/美式）");
-        // 节点带 group 与 content
-        assert!(nodes.iter().any(|n| n["group"] == "c2c"));
-        assert!(nodes.iter().any(|n| n["group"] == "group"));
-        assert!(nodes.iter().all(|n| n["content"].as_str().is_some()), "节点需带 content（点击 toast 用）");
+        assert_eq!(r["total"].as_u64().unwrap(), 4);
+        let topics = r["topics"].as_array().unwrap();
+        assert_eq!(topics.len(), 2, "冰美式 + 杂项");
+        assert_eq!(topics[0]["label"].as_str().unwrap(), "冰美式");
+        assert_eq!(topics[0]["count"].as_u64().unwrap(), 2);
+        assert_eq!(topics[0]["chats"].as_array().unwrap(), &vec![serde_json::json!("c2c:U1")]);
+        assert_eq!(topics[0]["samples"].as_array().unwrap().len(), 2);
+        assert_eq!(topics[0]["color_index"].as_u64().unwrap(), 0);
 
-        // chat 过滤：仅 group:G1 一条 → 无共享对 → 0 边
+        // chat 过滤：group:G1 仅一条 → 无共享 → 杂项 1 / total 1
         let r: serde_json::Value =
             reqwest::get(format!("{base}/api/memory/graph?chat=group:G1")).await.unwrap().json().await.unwrap();
-        assert_eq!(r["nodes"].as_array().unwrap().len(), 1);
-        assert_eq!(r["links"].as_array().unwrap().len(), 0);
+        assert_eq!(r["total"].as_u64().unwrap(), 1);
+        assert_eq!(r["topics"].as_array().unwrap()[0]["label"].as_str().unwrap(), "杂项");
 
-        // limit clamp：传 1000 → 120（节点数仍受实际记忆条数约束，不报错）
+        // max_topics clamp：传 100 → 16（不报错，簇数仍受实际约束）
         let r: serde_json::Value =
-            reqwest::get(format!("{base}/api/memory/graph?limit=1000")).await.unwrap().json().await.unwrap();
-        assert_eq!(r["nodes"].as_array().unwrap().len(), 4, "clamp 后仍返回实际 4 条");
+            reqwest::get(format!("{base}/api/memory/graph?max_topics=100")).await.unwrap().json().await.unwrap();
+        assert_eq!(r["total"].as_u64().unwrap(), 4, "clamp 后正常返回");
+
+        // max_topics 非法（非数字）→ 400（Query 反序列化拒绝）
+        let resp = reqwest::get(format!("{base}/api/memory/graph?max_topics=abc")).await.unwrap();
+        assert_eq!(resp.status(), 400, "非法 max_topics 400");
     }
 
     /// UI-2 轮：记忆提取作用域 API（GET 回显 / PUT 枚举校验 / 非法值 400 / 清除回默认）。
