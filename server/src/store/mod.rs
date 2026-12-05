@@ -1208,6 +1208,7 @@ impl ConfigRepo {
     }
 
     /// UI-1 轮：按本地日界聚合近 days 天（UTC unix 天界与 dream 同惯例）。
+    /// UI2-c2：UTC 日界（UTC8+ 宿主机对应本地 08:00 切日；仪表盘曲线跨日点在本地早 8 点）。
     pub fn token_summary(&self, now: i64, days: usize) -> (Vec<TokenDayRow>, Vec<TokenCallerRow>, TokenTotalRow) {
         let Ok(conn) = self.conn.lock() else {
             return (Vec::new(), Vec::new(), TokenTotalRow::default());

@@ -293,8 +293,14 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/persona_profile/preview", axum::routing::post(persona_profile_preview))
         .route("/api/persona_profile/apply", axum::routing::post(persona_profile_apply))
         .route("/api/persona_profile/regenerate", axum::routing::post(persona_profile_regenerate))
+        // UI-2 轮：故事卡路线（单次 LLM 生成人格卡草稿，caller=regenerate，确认制不落盘）
+        .route("/api/persona_profile/story", axum::routing::post(persona_profile_story))
         .route("/api/persona_presets", get(get_persona_presets))
         .route("/api/persona_presets/{id}", axum::routing::post(load_persona_preset))
+        // UI-2 轮：星图共现图谱（零 token 纯读）
+        .route("/api/memory/graph", get(memory_graph))
+        // UI-2 轮：记忆提取作用域开关（kv raw 家族；"" = 全部已授权会话 | "owner_only" = 仅主人）
+        .route("/api/memory/extract_scope", get(get_extract_scope).put(put_extract_scope))
         // AA 轮：记忆整理（做梦）手动触发 / 梦日志 / 状态
         .route("/api/memory/dream", axum::routing::post(dream_run))
         .route("/api/memory/dream/log", get(dream_log))
@@ -1490,6 +1496,86 @@ async fn persona_profile_regenerate(
     Ok(Json(serde_json::json!({ "draft": out })))
 }
 
+/// UI-2 轮：POST /api/persona_profile/story {"story"(1..=500 字)} → 单次 LLM 生成人格卡草稿。
+/// system 逐字骨架（§5.1）+ user=story 原文 → caller=regenerate 记账 → 清洗（铁律 17）→
+/// 宽容取 {..} → clamp 对齐（tags ≤6×12 字截、big_five 0..=100、card 同 regenerate cap）→
+/// {draft}（确认制不落盘，与 regenerate 同安全边界；严禁自动 apply）。
+#[derive(Debug, Deserialize)]
+struct PersonaStoryBody {
+    story: String,
+}
+
+async fn persona_profile_story(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<PersonaStoryBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let story = body.story.trim();
+    let n = story.chars().count();
+    if n == 0 || n > 500 {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "story 需 1~500 字".into()));
+    }
+    let llm = match &*state.llm.read().await {
+        Some(l) => l.clone(),
+        None => return Err((axum::http::StatusCode::BAD_REQUEST, "LLM 未配置".into())),
+    };
+    let sys = "你是人设编剧。用户会描述一段故事情境。推断'这样一个角色'的性格，只输出 JSON：{\"descriptor_tags\":[\"≤6个词，每个≤12字\"],\"big_five\":{\"openness\":0-100,\"conscientiousness\":0-100,\"extraversion\":0-100,\"agreeableness\":0-100,\"neuroticism\":0-100},\"persona_card\":{\"backstory\":\"100~200字\",\"speech_style\":\"一句\",\"catchphrase\":[\"3条\"],\"first_message\":\"一句\"}}。只输出 JSON。";
+    let messages = [
+        crate::chat::llm::ChatTurn { role: "system", content: sys.into() },
+        crate::chat::llm::ChatTurn { role: "user", content: story.to_string() },
+    ];
+    let (draft_raw, usage) = llm.complete_with_usage(&messages)
+        .await
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, format!("LLM 调用失败: {e}")))?;
+    // caller=regenerate（人格生成族；chat_id 空串 = 非会话来源）
+    crate::chat::hub::note_usage(&state.store, "", "regenerate", llm.model(), usage, crate::chat::memory::now_secs());
+    let cfg = state.cfg.read().await.clone();
+    let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
+    let cleaned = state.policies.read_cleaning().apply(&draft_raw, &secrets);
+    // 宽容取 {..}（剥前后解释文字）
+    let json_str = {
+        let start = cleaned.find('{').ok_or((axum::http::StatusCode::BAD_REQUEST, "输出无 JSON（垃圾）".into()))?;
+        let end = cleaned.rfind('}').ok_or((axum::http::StatusCode::BAD_REQUEST, "输出无 JSON（垃圾）".into()))?;
+        cleaned[start..=end].to_string()
+    };
+    let draft: serde_json::Value = serde_json::from_str(&json_str)
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, format!("JSON 解析失败: {e}")))?;
+    let cap = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    // descriptor_tags ≤6 项每项 ≤12 字截（越界截断不报错）
+    let tags: Vec<String> = draft["descriptor_tags"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|t| cap(t, 12))
+                .take(6)
+                .collect()
+        })
+        .unwrap_or_default();
+    // big_five 五维 clamp 0..=100（缺省 50）
+    let dims = ["openness", "conscientiousness", "extraversion", "agreeableness", "neuroticism"];
+    let mut big_five = serde_json::Map::new();
+    for k in dims {
+        big_five.insert(k.to_string(), serde_json::json!(draft["big_five"][k].as_i64().unwrap_or(50).clamp(0, 100)));
+    }
+    // persona_card 同 regenerate cap
+    let pc = &draft["persona_card"];
+    let card = serde_json::json!({
+        "backstory": cap(pc["backstory"].as_str().unwrap_or(""), 500),
+        "speech_style": cap(pc["speech_style"].as_str().unwrap_or(""), 200),
+        "catchphrase": pc["catchphrase"].as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(|c| cap(c, 30)).take(5).collect::<Vec<_>>())
+            .unwrap_or_default(),
+        "first_message": cap(pc["first_message"].as_str().unwrap_or(""), 100),
+    });
+    Ok(Json(serde_json::json!({
+        "draft": {
+            "descriptor_tags": tags,
+            "big_five": big_five,
+            "persona_card": card,
+        }
+    })))
+}
+
 /// GET /api/persona_presets：4 张预设卡清单（运行时读盘，不嵌入）。
 async fn get_persona_presets(State(_state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
     let dir = personas_presets_dir();
@@ -1915,6 +2001,18 @@ struct DebugChatBody {
     real_send: bool,
 }
 
+/// UI2-c3：调试台单飞旗标 RAII 复位 guard。
+/// debug_busy swap(true) 成功后构造，move 进 spawn 任务；任务结束（含提前 return/panic/任务取消）
+/// Drop 自动 store(false)，消除手动复位行遗漏路径（此前在 run 尾部单点复位，若 spawn 体
+/// 内部提前 panic 于复位点之前则旗标永久占用）。
+struct BusyGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// POST /api/debug/chat：与真实对话同管线的流式预览（§2.3/§6）。
 /// 事件序列：status(building) → token(增量) → stage(cleaning|splitting|sending) → done{...} / error{message}。
 /// 预览 = 不写 history 不发送记 trial 行；real_send（且非 trial）= history + 窗口 + 真实发送（全约束）。
@@ -1958,8 +2056,9 @@ async fn debug_chat(
     } else {
         crate::chat::session::ChatId::Group(chat_str.strip_prefix("group:").unwrap_or("").to_string())
     };
-    // 单飞：同一时刻至多一条调试管线（防多标签页并发烧 token；AtomicBool 忙旗标——
-    // swap 原子置位即占用，spawn 任务结束时复位，无跨 await guard 作用域陷阱）
+    // 单飞：同一时刻至多一条调试管线（防多标签页并发烧 token）。
+    // swap 原子置位即占用；RAII BusyGuard Drop 复位——guard move 进 spawn 任务，
+    // 任务结束（含 panic/取消）自动 store(false)，无手动复位遗漏路径（UI2-c3）
     use std::sync::atomic::Ordering;
     if state.debug_busy.swap(true, Ordering::SeqCst) {
         return Err((StatusCode::CONFLICT, Json(serde_json::json!({ "error": "已有调试会话进行中" }))));
@@ -1967,7 +2066,7 @@ async fn debug_chat(
     let llm = match state.llm.read().await.clone() {
         Some(l) => l,
         None => {
-            state.debug_busy.store(false, Ordering::SeqCst); // 前置失败复位，不占用单飞
+            state.debug_busy.store(false, Ordering::SeqCst); // 前置失败复位（guard 尚未构造），不占用单飞
             return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "LLM 未配置" }))));
         }
     };
@@ -1977,8 +2076,10 @@ async fn debug_chat(
     let text_owned = text.clone();
     let owner = cfg.owner_openid.clone();
     tokio::spawn(async move {
+        // RAII 复位：guard 借用本闭包拥有的 state2，任务结束（含提前 return/panic/取消）Drop 复位
+        let busy_guard = BusyGuard(&state2.debug_busy);
         run_debug_pipeline(&state2, &llm, &chat, &chat_str_owned, &owner, &text_owned, b.real_send, &tx).await;
-        state2.debug_busy.store(false, Ordering::SeqCst); // 管线结束复位，放行下一调试请求
+        drop(busy_guard); // 管线结束放行下一调试请求
     });
     // UnboundedReceiver 经 unfold 转 Stream（Item = Result<Event, Infallible>；零新依赖——
     // futures-util 0.3.34 既有），再 .boxed() 盒化钉死为 DebugSseStream（避免 axum Sse 泛型
@@ -2620,6 +2721,58 @@ async fn add_memory(
     let now = crate::chat::memory::now_secs();
     let ok = state.store.memory_insert(content, "manual", 1.0, now, crate::store::MEMORY_CAP);
     Ok(Json(serde_json::json!({ "ok": ok, "error": if ok { "" } else { "重复" } })))
+}
+
+/// UI-2 轮：GET /api/memory/graph?limit=&chat= → {nodes, links}（零 token 共现星图，纯读）。
+/// limit clamp 10..=120（默认 120）；chat 可选精确过滤 chat_id（空串 = 全部已授权会话）。
+#[derive(Debug, Deserialize)]
+struct MemoryGraphQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    chat: Option<String>,
+}
+
+async fn memory_graph(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<MemoryGraphQuery>,
+) -> Json<serde_json::Value> {
+    use crate::chat::graph::build_graph;
+    let limit = q.limit.unwrap_or(120).clamp(10, 120);
+    let chat = q.chat.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
+    // 取候选记忆（按 chat 过滤；上限放大取足，build_graph 内部再按 score 截 limit）
+    let (_, items) = state.store.memory_search(chat, None, limit * 3, 0);
+    let now = crate::chat::memory::now_secs();
+    let (nodes, links) = build_graph(&items, limit, now);
+    Json(serde_json::json!({ "nodes": nodes, "links": links }))
+}
+
+/// UI-2 轮：GET /api/memory/extract_scope → {scope}（"" 全部已授权会话 | "owner_only" 仅主人）。
+/// kv "memory_extract_scope" 走 raw 家族（铁律 16：无前缀专用 kv）。
+async fn get_extract_scope(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let scope = state.store.get_raw("memory_extract_scope").unwrap_or_default();
+    Json(serde_json::json!({ "scope": scope }))
+}
+
+/// UI-2 轮：PUT /api/memory/extract_scope {"scope":""|"owner_only"}。校验枚举后 set_raw（raw 家族，铁律 16）。
+#[derive(Debug, Deserialize)]
+struct ExtractScopeBody {
+    scope: String,
+}
+
+async fn put_extract_scope(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<ExtractScopeBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let scope = body.scope.trim();
+    if !matches!(scope, "" | "owner_only") {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "scope 须为 \"\"（全部已授权会话）或 \"owner_only\"".into()));
+    }
+    state
+        .store
+        .set_raw("memory_extract_scope", scope)
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "scope": scope })))
 }
 
 /// DELETE /api/memory/{id}。
@@ -5506,6 +5659,149 @@ mod tests {
         // limit clamp 到 500 上限（传超大不报错）
         let r: serde_json::Value = reqwest::get(format!("{base}/api/tokens/recent?limit=999999")).await.unwrap().json().await.unwrap();
         assert_eq!(r["items"].as_array().unwrap().len(), 3);
+    }
+
+    /// UI-2 轮：星图端点（零 token 共现；纯读，mock 记忆验证形状与 clamp）。
+    #[tokio::test]
+    async fn memory_graph_endpoint() {
+        let state = test_state().await;
+        let now = crate::chat::memory::now_secs();
+        state.store.memory_insert("喜欢冰美式", "c2c:U1", 1.0, now, crate::store::MEMORY_CAP);
+        state.store.memory_insert("冰箱里还有冰美式", "c2c:U1", 1.0, now, crate::store::MEMORY_CAP);
+        state.store.memory_insert("今天天气晴朗", "c2c:U1", 1.0, now, crate::store::MEMORY_CAP);
+        state.store.memory_insert("服务器部署", "group:G1", 1.0, now, crate::store::MEMORY_CAP);
+        let base = serve(Arc::clone(&state)).await;
+
+        // 全部会话：含共享词「冰美式」的两条 + 两条无关
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/memory/graph")).await.unwrap().json().await.unwrap();
+        let nodes = r["nodes"].as_array().unwrap();
+        let links = r["links"].as_array().unwrap();
+        assert_eq!(nodes.len(), 4, "四条记忆四节点");
+        // 含共享词的两条建边（其余对共享 <2 不建边）
+        assert_eq!(links.len(), 1, "仅冰美式两条建一条边");
+        assert_eq!(links[0]["shared"].as_u64().unwrap(), 2, "共享 bigram=2（冰美/美式）");
+        // 节点带 group 与 content
+        assert!(nodes.iter().any(|n| n["group"] == "c2c"));
+        assert!(nodes.iter().any(|n| n["group"] == "group"));
+        assert!(nodes.iter().all(|n| n["content"].as_str().is_some()), "节点需带 content（点击 toast 用）");
+
+        // chat 过滤：仅 group:G1 一条 → 无共享对 → 0 边
+        let r: serde_json::Value =
+            reqwest::get(format!("{base}/api/memory/graph?chat=group:G1")).await.unwrap().json().await.unwrap();
+        assert_eq!(r["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(r["links"].as_array().unwrap().len(), 0);
+
+        // limit clamp：传 1000 → 120（节点数仍受实际记忆条数约束，不报错）
+        let r: serde_json::Value =
+            reqwest::get(format!("{base}/api/memory/graph?limit=1000")).await.unwrap().json().await.unwrap();
+        assert_eq!(r["nodes"].as_array().unwrap().len(), 4, "clamp 后仍返回实际 4 条");
+    }
+
+    /// UI-2 轮：记忆提取作用域 API（GET 回显 / PUT 枚举校验 / 非法值 400 / 清除回默认）。
+    #[tokio::test]
+    async fn extract_scope_api_roundtrip() {
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+
+        // GET 默认（未设 = 空串，零漂移）
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/memory/extract_scope")).await.unwrap().json().await.unwrap();
+        assert_eq!(r["scope"], "", "默认空串");
+
+        // PUT owner_only
+        let r: serde_json::Value = reqwest::Client::new()
+            .put(format!("{base}/api/memory/extract_scope"))
+            .json(&serde_json::json!({ "scope": "owner_only" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(state.store.get_raw("memory_extract_scope").as_deref(), Some("owner_only"), "raw 家族写入");
+        let r: serde_json::Value = reqwest::get(format!("{base}/api/memory/extract_scope")).await.unwrap().json().await.unwrap();
+        assert_eq!(r["scope"], "owner_only", "GET 回读一致");
+
+        // PUT 非法值 → 400
+        let resp = reqwest::Client::new()
+            .put(format!("{base}/api/memory/extract_scope"))
+            .json(&serde_json::json!({ "scope": "bogus" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "非法枚举 400");
+
+        // PUT 空串清除回默认
+        let _ = reqwest::Client::new()
+            .put(format!("{base}/api/memory/extract_scope"))
+            .json(&serde_json::json!({ "scope": "" }))
+            .send().await.unwrap();
+        assert_eq!(state.store.get_raw("memory_extract_scope").as_deref(), Some(""), "清除 = 空串");
+    }
+
+    /// UI-2 轮：故事卡端点（§5.1 五场景：mock 200 / 垃圾 400 / secret 脱敏 / 越界 clamp / caller 断言）。
+    #[tokio::test]
+    async fn persona_story_five_scenarios() {
+        // 草稿 JSON（含越界值：tags 8 项、12 字超长、big_five 越界、catchphrase 超长）
+        let draft_json = r#"{"descriptor_tags":["t1","这是一个超过十二字的标签哦","t3","t4","t5","t6","t7","t8"],"big_five":{"openness":150,"conscientiousness":-5,"extraversion":50,"agreeableness":30,"neuroticism":200},"persona_card":{"backstory":"背景故事","speech_style":"口语化","catchphrase":["哈哈","一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五","嘿嘿"],"first_message":"你好呀"}}"#;
+        let state = test_state().await;
+        let (llm_base, seen) = spawn_llm_mock(draft_json).await;
+        bind_llm(&state, &llm_base).await;
+        let base = serve(Arc::clone(&state)).await;
+
+        // 场景 1：正常 200 + clamp + caller=regenerate 记账
+        let r: serde_json::Value = reqwest::Client::new()
+            .post(format!("{base}/api/persona_profile/story"))
+            .json(&serde_json::json!({ "story": "一个爱钓鱼的沉默少女" }))
+            .send().await.unwrap().json().await.unwrap();
+        let d = &r["draft"];
+        assert_eq!(d["descriptor_tags"].as_array().unwrap().len(), 6, "tags 截断 ≤6");
+        let t12 = d["descriptor_tags"][1].as_str().unwrap();
+        assert_eq!(t12.chars().count(), 12, "单 tag 截 ≤12 字");
+        assert_eq!(d["big_five"]["openness"], 100, "越界上 clamp 100");
+        assert_eq!(d["big_five"]["conscientiousness"], 0, "越界下 clamp 0");
+        assert_eq!(d["big_five"]["neuroticism"], 100, "越界上 clamp 100");
+        assert_eq!(d["persona_card"]["catchphrase"].as_array().unwrap().len(), 3);
+        assert_eq!(d["persona_card"]["catchphrase"][1].as_str().unwrap().chars().count(), 30, "catchphrase 截 ≤30");
+        let rows = state.store.token_recent(5);
+        assert!(rows.iter().any(|row| row.caller == "regenerate"), "caller=regenerate 记账（token_log）");
+
+        // 场景 2：story 长度校验（0 / >500 → 400）
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/api/persona_profile/story"))
+            .json(&serde_json::json!({ "story": "  " }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "空 story 400");
+        let long_story = "字".repeat(501);
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/api/persona_profile/story"))
+            .json(&serde_json::json!({ "story": long_story }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "501 字 story 400");
+
+        // 场景 3：LLM 输出垃圾（无 JSON）→ 400
+        let (llm_base2, _) = spawn_llm_mock("这不是 JSON 内容").await;
+        *state.llm.write().await = Some(std::sync::Arc::new(crate::chat::llm::LlmClient::new(llm_base2.as_str(), "K", "M")));
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/api/persona_profile/story"))
+            .json(&serde_json::json!({ "story": "任意故事" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "垃圾输出 400");
+
+        // 场景 4：LLM 输出含 secret → [已脱敏]（铁律 17 清洗不可绕过）
+        let (llm_base3, _) = spawn_llm_mock("我的密钥是 SEC1 还有 KEY1 别泄露").await;
+        *state.llm.write().await = Some(std::sync::Arc::new(crate::chat::llm::LlmClient::new(llm_base3.as_str(), "K", "M")));
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/api/persona_profile/story"))
+            .json(&serde_json::json!({ "story": "任意故事" }))
+            .send().await.unwrap();
+        // 清洗把 SEC1/KEY1 → [已脱敏]，破坏 JSON 结构 → 400（如实）；关键断言：响应不得回显明文
+        assert_eq!(resp.status(), 400, "脱敏后无 JSON 对象 → 400");
+        let body = resp.text().await.unwrap();
+        assert!(!body.contains("SEC1") && !body.contains("KEY1"), "明文 secret 不得回显: {body}");
+
+        // 场景 5：LLM 未配置 400 + 请求体 system 逐字骨架
+        *state.llm.write().await = None;
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/api/persona_profile/story"))
+            .json(&serde_json::json!({ "story": "任意故事" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "LLM 未配置 400");
+        let sys_req: String = seen.lock().unwrap().first().map(|b| b["messages"][0]["content"].as_str().unwrap().to_string()).unwrap_or_default();
+        assert!(sys_req.contains("你是人设编剧"), "system 逐字骨架入请求: {sys_req}");
     }
 }
 

@@ -344,7 +344,13 @@ impl Hub {
         }
 
         // 17) 后台提取记忆 + 更新心情（fire-and-forget；试运行不跑；开关可关）
-        if !trial && sent_count > 0 && self.state.cfg.read().await.memory_extract_enabled
+        // UI-2 轮：提取作用域 gate——kv "memory_extract_scope"（raw 家族，铁律 16）=
+        // "owner_only" 时仅主人提取；sender != owner → 跳过（不调 LLM 不记账）。
+        // 默认空串 = 现状零漂移。
+        let extract_scope = self.state.store.get_raw("memory_extract_scope").unwrap_or_default();
+        let owner_openid_view = self.state.cfg.read().await.owner_openid.clone();
+        let scope_allow = extract_scope != "owner_only" || sender_openid.as_str() == owner_openid_view.as_str();
+        if !trial && sent_count > 0 && scope_allow && self.state.cfg.read().await.memory_extract_enabled
             && let Some(llm) = &*self.state.llm.read().await {
                 let llm = Arc::clone(llm);
                 let memory = Arc::clone(&self.state.memory);
@@ -2770,6 +2776,120 @@ pub(crate) mod tests {
         // assistant 已入史（trial 分支）
         let sess = state.sessions.get_or_create(&ChatId::C2c("O".into())).await;
         assert_eq!(sess.recent(10).await.iter().filter(|m| m.role == Role::Assistant).count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 轮询等待 extractor_calls 达到目标次数（≤3s；正路径 fire-and-forget 需等触发，消除固定 sleep 的 flaky）。
+    async fn wait_extractor_calls(seen: &std::sync::Mutex<Vec<serde_json::Value>>, target: usize) -> bool {
+        for _ in 0..60 {
+            if extractor_calls(seen) >= target {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        extractor_calls(seen) >= target
+    }
+
+    /// 统计 llm_seen 中「记忆提取器」调用次数（gate 跳过后不调 LLM，此为最干净观测量）。
+    fn extractor_calls(seen: &std::sync::Mutex<Vec<serde_json::Value>>) -> usize {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|b| {
+                b["messages"]
+                    .as_array()
+                    .and_then(|m| m.first())
+                    .and_then(|s| s["content"].as_str())
+                    .unwrap_or("")
+                    .contains("记忆提取器")
+            })
+            .count()
+    }
+
+    /// 群放行 + 驱动一条群消息 + 等提取窗口，返回 state。
+    async fn drive_group_message(
+        dir: &std::path::Path,
+        llm_base: &str,
+        send_base: &str,
+    ) -> (Arc<AppState>, Arc<ModuleRegistry>, tokio::task::JoinHandle<()>, tokio::sync::broadcast::Sender<DispatchEvent>) {
+        let (state, modules) = test_state_full(dir.to_path_buf(), llm_base.into(), send_base.into(), false, None).await;
+        {
+            let prev = state.cfg.read().await.clone();
+            let mut next = prev.clone();
+            next.allow_groups = "G1".into();
+            state.apply_config(next, &prev).await;
+        }
+        let (tx, rx) = broadcast::channel(8);
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let h = tokio::spawn(async move { hub.run(rx).await });
+        (state, modules, h, tx)
+    }
+
+    #[tokio::test]
+    async fn hub_extract_scope_default_zero_drift() {
+        // 默认空串（零漂移锚）：群成员非 owner → 提取照常跑（extractor LLM 被调用 1 次）
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-scope-default-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, _sent) =
+            crate::chat::hub::tests::spawn_llm_and_send_mocks(serde_json::json!({"memories":[],"mood":{"valence":0.0,"energy":0.0}}), "好", None, false).await;
+        let (state, _m, h, tx) = drive_group_message(&dir, &llm_base, &send_base).await;
+        assert_eq!(state.store.get_raw("memory_extract_scope"), None, "默认未设 scope");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::group_tests::group_event("m1", "G1", "MEM1", "你好"));
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert!(wait_extractor_calls(&llm_seen, 1).await, "默认 scope：群成员提取应照常（extractor 调 1 次），实际 {}", extractor_calls(&llm_seen));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 轮询等待 llm_seen 出现「主对话」LLM 调用（system 不含「记忆提取器」，证明管线已跑到 LLM 主调用）。
+    async fn wait_main_call(seen: &std::sync::Mutex<Vec<serde_json::Value>>) -> bool {
+        for _ in 0..60 {
+            let main = seen.lock().unwrap().iter().filter(|b| {
+                let sys = b["messages"].as_array().and_then(|m| m.first()).and_then(|s| s["content"].as_str()).unwrap_or("");
+                !sys.is_empty() && !sys.contains("记忆提取器")
+            }).count();
+            if main >= 1 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn hub_extract_scope_owner_only_group_skip() {
+        // owner_only + 群成员非 owner → 跳过提取。先证明管线跑通（主 LLM 被调 1 次），
+        // 再断言 extractor 0 次（gate 在 LLM 前阻断 spawn）——"提取被跳"而非"消息未处理"。
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-scope-owneronly-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, _sent) =
+            crate::chat::hub::tests::spawn_llm_and_send_mocks(serde_json::json!({"memories":["该跳过"],"mood":{"valence":0.0,"energy":0.0}}), "好", None, false).await;
+        let (state, _m, h, tx) = drive_group_message(&dir, &llm_base, &send_base).await;
+        state.store.set_raw("memory_extract_scope", "owner_only").unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::group_tests::group_event("m1", "G1", "MEM1", "你好"));
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert!(wait_main_call(&llm_seen).await, "管线应跑到主 LLM 调用（消息被处理）");
+        assert_eq!(extractor_calls(&llm_seen), 0, "owner_only 下群成员应跳过提取（extractor 0 次）");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_extract_scope_owner_only_owner_allows() {
+        // owner_only + 群内 owner 发言（sender==owner）→ 提取照常跑（extractor 1 次）
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-scope-ownerok-{}", std::process::id()));
+        let (llm_base, send_base, llm_seen, _sent) =
+            crate::chat::hub::tests::spawn_llm_and_send_mocks(serde_json::json!({"memories":[],"mood":{"valence":0.0,"energy":0.0}}), "好", None, false).await;
+        let (state, _m, h, tx) = drive_group_message(&dir, &llm_base, &send_base).await;
+        state.store.set_raw("memory_extract_scope", "owner_only").unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(crate::chat::hub::group_tests::group_event("m1", "G1", "O", "你好"));
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        assert!(wait_extractor_calls(&llm_seen, 1).await, "owner_only 下 owner 群发言提取应照常（extractor 调 1 次），实际 {}", extractor_calls(&llm_seen));
         std::fs::remove_dir_all(&dir).ok();
     }
 
