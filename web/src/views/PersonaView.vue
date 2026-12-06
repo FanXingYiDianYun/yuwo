@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { Sparkles } from 'lucide-vue-next'
 import { getPersona, putPersona } from '../api'
 import { toast } from '../components/toast'
 import FormField from '../components/FormField.vue'
 
+const router = useRouter()
 const content = ref('')
 const original = ref('')
 const loading = ref(true)
@@ -38,9 +41,15 @@ onMounted(load)
 </script>
 
 <template>
-  <div>
-    <h1 class="page-title">人格</h1>
-    <div class="card">
+  <div class="persona-view">
+    <div class="head">
+      <div class="eyebrow">PERSONA</div>
+      <h1 class="page-title">人<span class="title-gradient">格</span></h1>
+      <button class="btn btn-secondary wizard-entry" @click="router.push('/persona/wizard')">
+        <Sparkles :size="14" /> 用 AI 娘向导生成
+      </button>
+    </div>
+    <div class="card reveal" :style="{ '--d': '80ms' }">
       <div class="card-title">人格卡</div>
       <div class="hint">人格卡全文将作为系统提示词注入每次对话，保存后对新消息立即生效。</div>
       <FormField label="人格卡内容">
@@ -55,7 +64,11 @@ onMounted(load)
 </template>
 
 <style scoped>
-.page-title { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
+.persona-view { display: flex; flex-direction: column; gap: 12px; }
+.eyebrow { font-size: 11px; font-family: var(--font-mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--text-2); }
+.page-title { font-size: 16px; font-weight: 600; margin: 4px 0 0; }
+.head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.wizard-entry { margin-left: auto; }
 .hint { font-size: var(--font-13); color: var(--text-2); margin-bottom: 12px; }
 .persona-input {
   min-height: 320px;

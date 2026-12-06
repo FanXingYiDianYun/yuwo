@@ -87,9 +87,9 @@ onMounted(load)
 
 <template>
   <div>
-    <h1 class="page-title">安全</h1>
+    <div class="head"><div class="eyebrow">SAFETY</div><h1 class="page-title">安<span class="title-gradient">全</span></h1></div>
 
-    <div class="card">
+    <div class="card reveal" :style="{ '--d': '80ms' }">>
       <div class="card-title">行为边界</div>
       <div class="hint">以下边界无条件注入系统提示词、优先级高于人格。对应原项目硬编码安全边界（R5）的可编辑等价物。</div>
       <FormField label="边界内容">
@@ -101,7 +101,7 @@ onMounted(load)
       </div>
     </div>
 
-    <div class="card">
+    <div class="card reveal" :style="{ '--d': '160ms' }">>
       <div class="card-title">出站清洗规则</div>
       <div class="hint">对所有回复文本在发送前执行替换。JSON 格式，保存时校验。</div>
       <FormField label="cleaning.json">
@@ -113,7 +113,7 @@ onMounted(load)
       </div>
     </div>
 
-    <div class="card">
+    <div class="card reveal" :style="{ '--d': '240ms' }">>
       <div class="card-title">泄漏防护</div>
       <div class="leak-row">
         <ToggleSwitch :model-value="leakGuard" @update:model-value="toggleLeakGuard" />
@@ -121,7 +121,7 @@ onMounted(load)
       </div>
     </div>
 
-    <div class="card">
+    <div class="card">>
       <div class="card-title">红线映射说明</div>
       <table class="table">
         <thead>

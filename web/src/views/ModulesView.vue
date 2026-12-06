@@ -82,9 +82,9 @@ onMounted(load)
 
 <template>
   <div>
-    <h1 class="page-title">模块</h1>
+    <div class="head"><div class="eyebrow">MODULES</div><h1 class="page-title">模<span class="title-gradient">块</span></h1></div>
 
-    <div class="card" style="margin-bottom: 12px">
+    <div class="card reveal" :style="{ '--d': '80ms' }">  style="margin-bottom: 12px">
       <div class="card-title-row">
         <div class="card-title" style="margin-bottom: 0">模块列表</div>
         <button class="btn btn-secondary" :disabled="loading" @click="rescan">重新扫描</button>
@@ -113,7 +113,7 @@ onMounted(load)
       </div>
     </div>
 
-    <div class="card" style="margin-bottom: 12px">
+    <div class="card reveal" :style="{ '--d': '160ms' }">  style="margin-bottom: 12px">
       <div class="card-title">自写插件</div>
       <div class="hint">
         将插件放入数据目录 modules/ 下，每个插件一个文件夹，含 module.json 与可执行文件，
@@ -122,7 +122,7 @@ onMounted(load)
       <pre class="example">{{ EXAMPLE }}</pre>
     </div>
 
-    <div class="card">
+    <div class="card reveal" :style="{ '--d': '240ms' }">>
       <div class="card-title">模块与安全</div>
       <div class="hint">
         模块可注入对话上下文与响应命令。所有注入内容均在人格卡与行为边界之后生效；出站文本一律经过安全页的泄漏防护与清洗规则。插件仅获得消息文本，不接触任何密钥。

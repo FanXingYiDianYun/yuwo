@@ -1,13 +1,12 @@
 <script setup lang="ts">
-// UI-3a §6 仪表盘重塑：5 KPI 卡（AnimatedNumber 模糊流式）/ Token 双轴中文 / 调用方环形中文 /
-// RSS 标注小图 / TickerBar。echarts 仅用于折线与环形（canvas）；字体经 getComputedStyle 读 token。
+// UI-3b 阶段4 §5.1：仪表盘 E9/E20/E22/E23 全量——KPI 玻璃卡（spot 光斑/beam/scanline）+ 大数字 46px
+// + spark draw/涟漪（RSS 卡）+ bars 逐根生长（近 7 天 calls）；ticker 归全局 AppLayout，本页移除本地跑马灯。
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import * as echarts from 'echarts/core'
 import { LineChart, PieChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, LegendComponent, MarkPointComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import AnimatedNumber from '../components/AnimatedNumber.vue'
-import TickerBar, { type TickerItem } from '../components/TickerBar.vue'
 import {
   getTokensSummary, getMetrics, getState,
   type TokenSummary, type MetricsView, type AppState,
@@ -61,7 +60,38 @@ let timer: ReturnType<typeof setInterval> | null = null
 let ro: ResizeObserver | null = null
 
 const rssMB = computed(() => (metrics.value ? metrics.value.rss_kb / 1024 : 0))
-const fmtMB = (kb: number) => (kb / 1024).toFixed(1)
+
+// E22：RSS spark 点列（采样点抽稀至 20，SVG polyline + 端点涟漪）
+const sparkPts = computed(() => {
+  const s = rssSamples.value
+  if (s.length === 0) return ''
+  const step = Math.max(1, Math.floor(s.length / 19))
+  const picked: number[] = []
+  for (let i = 0; i < s.length; i += step) picked.push(s[i])
+  if (picked[picked.length - 1] !== s[s.length - 1]) picked.push(s[s.length - 1])
+  const max = Math.max(1, ...picked)
+  const H = 40
+  return picked.map((v, i) => `${(i / Math.max(1, picked.length - 1)) * 220},${H - (v / max) * H}`).join(' ')
+})
+const sparkEnd = computed(() => {
+  const s = sparkPts.value.split(' ')
+  const last = s[s.length - 1] ?? '220,40'
+  const [x, y] = last.split(',')
+  return { x: +x, y: +y }
+})
+// E23：近 7 天 calls bars
+const bars7 = computed(() => {
+  const d = summary.value?.daily ?? []
+  const last7 = d.slice(-7)
+  const max = Math.max(1, ...last7.map((r) => r.calls))
+  return last7.map((r) => ({ label: r.date.slice(5), h: Math.max(4, Math.round((r.calls / max) * 64)), hot: r.calls === max }))
+})
+// E9 spot 光斑：hover 坐标写入 CSS 变量
+function onSpot(e: MouseEvent, el: Element) {
+  const r = (el as HTMLElement).getBoundingClientRect()
+  ;(el as HTMLElement).style.setProperty('--mx', `${e.clientX - r.left}px`)
+  ;(el as HTMLElement).style.setProperty('--my', `${e.clientY - r.top}px`)
+}
 
 function uptimeText(secs: number): string {
   const d = Math.floor(secs / 86400)
@@ -193,17 +223,6 @@ function renderSpark() {
   })
 }
 
-const tickerItems = computed<TickerItem[]>(() => {
-  const s = state.value
-  return [
-    { label: 'RSS', value: metrics.value ? `${fmtMB(metrics.value.rss_kb)} MB` : '--', tone: 'neutral' },
-    { label: '已发送消息', value: s ? s.messages_sent.toLocaleString('zh-CN') : '--', tone: 'up' },
-    { label: '已接收事件', value: s ? s.events_received.toLocaleString('zh-CN') : '--', tone: 'neutral' },
-    { label: '运行时长', value: uptimeZH.value, tone: 'neutral' },
-    { label: '今日 tokens', value: todayTokens.value.toLocaleString('zh-CN'), tone: 'down' },
-  ]
-})
-
 async function pollSummary() {
   try {
     const [s14, s7] = await Promise.all([getTokensSummary(14), getTokensSummary(7)])
@@ -270,30 +289,54 @@ onUnmounted(() => {
 
     <!-- §6.1 KPI 行 -->
     <div class="kpis">
-      <div class="card kpi">
+      <div class="card kpi spot beam" @mousemove="onSpot($event, $el as Element)">
+        <div class="scanline" aria-hidden="true"></div>
         <div class="kpi-head"><span class="eyebrow">已发送消息</span><span class="tag">MESSAGES_SENT</span></div>
-        <AnimatedNumber :value="state?.messages_sent ?? 0" tone="up" />
+        <div class="big-num"><AnimatedNumber :value="state?.messages_sent ?? 0" tone="up" /></div>
         <div class="kpi-foot">网关累计回发条数</div>
       </div>
-      <div class="card kpi">
+      <div class="card kpi spot" @mousemove="onSpot($event, $el as Element)">
+        <div class="scanline" aria-hidden="true"></div>
         <div class="kpi-head"><span class="eyebrow">已接收事件</span><span class="tag">EVENTS_RECEIVED</span></div>
-        <AnimatedNumber :value="state?.events_received ?? 0" tone="neutral" />
+        <div class="big-num"><AnimatedNumber :value="state?.events_received ?? 0" tone="neutral" /></div>
         <div class="kpi-foot">网关事件流入总数</div>
       </div>
-      <div class="card kpi">
+      <div class="card kpi spot" @mousemove="onSpot($event, $el as Element)">
+        <div class="scanline" aria-hidden="true"></div>
         <div class="kpi-head"><span class="eyebrow">会话数</span><span class="tag">SESSIONS</span></div>
-        <AnimatedNumber :value="state?.sessions ?? 0" tone="neutral" />
+        <div class="big-num"><AnimatedNumber :value="state?.sessions ?? 0" tone="neutral" /></div>
         <div class="kpi-foot">当前活跃会话</div>
       </div>
-      <div class="card kpi">
+      <div class="card kpi spot" @mousemove="onSpot($event, $el as Element)">
+        <div class="scanline" aria-hidden="true"></div>
         <div class="kpi-head"><span class="eyebrow">运行时长</span><span class="tag">UPTIME</span></div>
-        <span class="uptime">{{ uptimeZH }}</span>
+        <div class="big-num uptime-text">{{ uptimeZH }}</div>
         <div class="kpi-foot">自进程启动计时</div>
       </div>
-      <div class="card kpi">
+      <div class="card kpi spot" @mousemove="onSpot($event, $el as Element)">
+        <div class="scanline" aria-hidden="true"></div>
         <div class="kpi-head"><span class="eyebrow">内存</span><span class="tag">RSS_MB</span></div>
-        <AnimatedNumber :value="rssMB" :decimals="1" suffix=" MB" tone="down" />
+        <div class="big-num"><AnimatedNumber :value="rssMB" :decimals="1" suffix=" MB" tone="down" /></div>
+        <!-- E22：RSS spark（近 10 分钟采样描线 + 端点涟漪） -->
+        <div v-if="sparkPts" class="spark">
+          <svg viewBox="0 0 220 40" preserveAspectRatio="none">
+            <polyline :points="sparkPts" />
+            <circle :cx="sparkEnd.x" :cy="sparkEnd.y" r="2.5" />
+          </svg>
+        </div>
         <div class="kpi-foot">workers {{ metrics?.workers ?? '--' }} · 构建 {{ metrics ? (metrics.build_mode === 'embed' ? '单文件嵌入' : '磁盘模式') : '--' }}</div>
+        <div class="kpi-foot num">今日 tokens {{ todayTokens.toLocaleString('zh-CN') }}</div>
+      </div>
+    </div>
+
+    <!-- E23：近 7 天调用次数 bars（逐根生长） -->
+    <div v-if="bars7.length" class="card bars7-card spot" @mousemove="onSpot($event, $el as Element)">
+      <div class="kpi-head"><span class="eyebrow">近 7 天调用次数</span><span class="tag">CALLS_7D</span></div>
+      <div class="bars">
+        <i v-for="(b, i) in bars7" :key="b.label" :class="{ hot: b.hot }" :style="{ height: b.h + 'px', '--i': i }"></i>
+      </div>
+      <div class="bars-labels">
+        <span v-for="b in bars7" :key="b.label">{{ b.label }}</span>
       </div>
     </div>
 
@@ -324,8 +367,6 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- §6.5 底部 ticker -->
-    <TickerBar class="ticker-pos" :items="tickerItems" />
   </div>
 </template>
 
@@ -333,7 +374,15 @@ onUnmounted(() => {
 .dash { min-height: 100%; display: flex; flex-direction: column; }
 .page-title { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
 .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 12px; }
-.kpi { padding: 14px 16px; min-width: 0; }
+.kpi { position: relative; overflow: hidden; padding: 18px 20px; min-width: 0; }
+.kpi .big-num { margin: 10px 0 6px; font: 500 46px/1.1 var(--font-mono); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+.kpi .big-num .anim-num { font-size: 46px; }
+.uptime-text { font: 500 30px/1.1 var(--font-mono); font-variant-numeric: tabular-nums; color: var(--text-1); }
+.spark { margin: 6px 0 8px; }
+.spark svg { display: block; width: 100%; height: 40px; }
+.bars7-card { margin-bottom: 12px; }
+.bars-labels { display: flex; gap: 6px; margin-top: 6px; }
+.bars-labels span { flex: 1; text-align: center; font: var(--font-11) var(--font-mono); color: var(--text-3); }
 .kpi-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
 .kpi-head .tag { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 130px; }
 .kpi-foot { font-size: var(--font-12); color: var(--text-3); margin-top: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

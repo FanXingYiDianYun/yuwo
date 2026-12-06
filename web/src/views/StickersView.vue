@@ -354,9 +354,9 @@ onUnmounted(() => {
 
 <template>
   <div>
-    <h1 class="page-title">表情库</h1>
+    <div class="head"><div class="eyebrow">STICKERS</div><h1 class="page-title">表情<span class="title-gradient">库</span></h1></div>
 
-    <div class="card" style="margin-bottom: 12px">
+    <div class="card reveal" :style="{ '--d': '80ms' }">  style="margin-bottom: 12px">
       <div class="card-title-row">
         <span class="count">共 {{ total }} 张</span>
         <span class="switch-group">
@@ -469,7 +469,7 @@ onUnmounted(() => {
     </div>
 
     <!-- 打标队列明细（最近 50 行） -->
-    <div v-if="queue && queue.items.length" class="card" style="margin-bottom: 12px">
+    <div v-if="queue && queue.items.length" class="card reveal" :style="{ '--d': '80ms' }"  style="margin-bottom: 12px">
       <div class="card-title">打标队列（最近 {{ queue.items.length }} 条）</div>
       <div class="queue-list">
         <div v-for="row in queue.items" :key="row.id" class="queue-row">
@@ -490,7 +490,7 @@ onUnmounted(() => {
     </div>
 
     <!-- 打标提示词（U 轮：专用 kv，改动即生效） -->
-    <div v-if="promptLoaded" class="card" style="margin-bottom: 12px">
+    <div v-if="promptLoaded" class="card reveal" :style="{ '--d': '160ms' }"  style="margin-bottom: 12px">
       <div class="card-title-row">
         <span class="card-title" style="margin: 0">打标提示词</span>
         <span class="prompt-flag" :class="{ modified: promptModified }">
@@ -539,7 +539,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div class="card">
+    <div class="card reveal" :style="{ '--d': '160ms' }">
       <div class="card-title">说明</div>
       <div class="hint">
         表情库收集会话中的图片（≤5MB，png/jpg/gif/webp），仅存本地数据目录。发送 /meme 随机发一张，/meme list 查看数量。删除操作立即生效且不可恢复（可重新收集）。

@@ -24,14 +24,19 @@ const empty = EMPTIES[route.path]
 </script>
 
 <template>
-  <div>
-    <h1 class="page-title">{{ empty?.title ?? '页面' }}</h1>
-    <div class="card">
+  <div class="placeholder-view">
+    <div class="head">
+      <div class="eyebrow">PLACEHOLDER</div>
+      <h1 class="page-title">{{ empty?.title ?? '页面' }}</h1>
+    </div>
+    <div class="card reveal" :style="{ '--d': '80ms' }">
       <EmptyState v-if="empty" :icon="empty.icon" :title="empty.title" :description="empty.description" />
     </div>
   </div>
 </template>
 
 <style scoped>
-.page-title { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
+.placeholder-view { display: flex; flex-direction: column; gap: 12px; }
+.eyebrow { font-size: 11px; font-family: var(--font-mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--text-2); }
+.page-title { font-size: 16px; font-weight: 600; margin: 4px 0 0; }
 </style>

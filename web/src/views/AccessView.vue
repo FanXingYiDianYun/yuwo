@@ -53,14 +53,14 @@ onMounted(() => {
 
 <template>
   <div>
-    <h1 class="page-title">权限</h1>
+    <div class="head"><div class="eyebrow">ACCESS</div><h1 class="page-title">权<span class="title-gradient">限</span></h1></div>
 
-    <div class="card" style="margin-bottom: 16px">
+    <div class="card reveal" :style="{ '--d': '80ms' }">  style="margin-bottom: 16px">
       <div class="card-title">访问模式</div>
       <span class="chip">{{ cfg?.owner_openid === '' ? '未绑定' : cfg?.allow_groups === '' && cfg?.allow_private === '' ? '仅主人' : '白名单' }}</span>
     </div>
 
-    <div class="card" style="margin-bottom: 16px">
+    <div class="card reveal" :style="{ '--d': '160ms' }">  style="margin-bottom: 16px">
       <div class="card-title">绑定与白名单（保存立即生效）</div>
       <FormField label="主人 OpenID" help="未绑定时向机器人发送任意消息，sender openid 会出现在下表，复制后填入上方保存即可完成绑定">
         <input v-model="ownerOpenid" class="input" />
@@ -74,7 +74,7 @@ onMounted(() => {
       <button class="btn btn-primary" :disabled="!dirty" @click="save">保存</button>
     </div>
 
-    <div class="card">
+    <div class="card reveal" :style="{ '--d': '240ms' }">>
       <div class="card-title-row">
         <div class="card-title" style="margin-bottom: 0">最近访问（上限 50 条）</div>
         <button class="btn btn-secondary" @click="loadLog">刷新</button>

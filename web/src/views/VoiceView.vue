@@ -102,9 +102,9 @@ onMounted(load)
 
 <template>
   <div>
-    <h1 class="page-title">语音</h1>
+    <div class="head"><div class="eyebrow">VOICE · TTS</div><h1 class="page-title">语<span class="title-gradient">音</span></h1></div>
 
-    <div class="card" style="margin-bottom: 12px">
+    <div class="card reveal" :style="{ '--d': '80ms' }">  style="margin-bottom: 12px">
       <div class="card-title-row">
         <div class="card-title">语音输出</div>
         <span class="switch-wrap">
@@ -159,7 +159,7 @@ onMounted(load)
       </div>
     </div>
 
-    <div class="card">
+    <div class="card reveal" :style="{ '--d': '160ms' }">>
       <div class="card-title">语音输入</div>
       <div class="hint">
         收到语音消息时，将使用 QQ 官方转写文本作为消息内容进入正常对话流程，与文字消息同等处理。

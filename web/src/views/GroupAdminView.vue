@@ -221,9 +221,9 @@ onMounted(load)
 
 <template>
   <div>
-    <h1 class="page-title">群管</h1>
+    <div class="head"><div class="eyebrow">GROUP · ADMIN</div><h1 class="page-title">群<span class="title-gradient">管</span></h1></div>
 
-    <div class="card" style="margin-bottom: 12px">
+    <div class="card reveal" :style="{ '--d': '80ms' }">  style="margin-bottom: 12px">
       <div class="card-title-row">
         <div class="card-title">群管开关与处罚</div>
         <span class="switch-wrap">
@@ -251,7 +251,7 @@ onMounted(load)
       </div>
     </div>
 
-    <div class="card" style="margin-bottom: 12px">
+    <div class="card reveal" :style="{ '--d': '160ms' }">  style="margin-bottom: 12px">
       <div class="card-title-row">
         <div class="card-title">安静时段</div>
         <span class="switch-wrap">
@@ -275,7 +275,7 @@ onMounted(load)
       </div>
     </div>
 
-    <div class="card" style="margin-bottom: 12px">
+    <div class="card reveal" :style="{ '--d': '240ms' }">  style="margin-bottom: 12px">
       <div class="card-title">违禁词</div>
       <FormField label="违禁词列表" help="命中任一即触发处置；保存后立即生效">
         <textarea v-model="forbiddenText" class="input forbidden-input" placeholder="词1, 词2, …" />
@@ -285,7 +285,7 @@ onMounted(load)
       </div>
     </div>
 
-    <div class="card" style="margin-bottom: 12px">
+    <div class="card">  style="margin-bottom: 12px">
       <div class="card-title">关键词规则</div>
       <div class="add-row">
         <input v-model="newPattern" class="input" placeholder="关键词" />

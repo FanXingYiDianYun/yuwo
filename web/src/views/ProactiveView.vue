@@ -96,9 +96,9 @@ onMounted(async () => {
 
 <template>
   <div>
-    <h1 class="page-title">主动消息</h1>
+    <div class="head"><div class="eyebrow">PROACTIVE</div><h1 class="page-title">主动<span class="title-gradient">消息</span></h1></div>
 
-    <div class="card" style="margin-bottom: 12px">
+    <div class="card reveal" :style="{ '--d': '80ms' }">  style="margin-bottom: 12px">
       <div class="card-title">主动说一句</div>
 
       <FormField label="会话 ID" help="从访问日志或日志页复制会话 ID，格式 c2c:… 或 group:…">
@@ -124,7 +124,7 @@ onMounted(async () => {
       <div v-if="result" class="result-line" :class="{ bad: !result.ok }">{{ result.text }}</div>
     </div>
 
-    <div class="card" style="margin-bottom: 12px">
+    <div class="card reveal" :style="{ '--d': '160ms' }">  style="margin-bottom: 12px">
       <div class="card-title-row">
         <div class="card-title">发送记录</div>
         <button class="btn btn-secondary small" :disabled="logLoading" @click="loadLog(true)">刷新</button>
@@ -160,7 +160,7 @@ onMounted(async () => {
       </div>
     </div>
 
-    <div class="card">
+    <div class="card reveal" :style="{ '--d': '240ms' }">>
       <div class="card-title">说明</div>
       <div class="hint">
         QQ 官方限制：每个会话（每个群/每个用户）每月最多 4 条主动消息，按自然月重置。主动消息不占用被动回复窗口。总开关关闭时无法发送；试运行开启时仅记录不发送。收到官方频控拒绝（40073001）后，该会话当月剩余额度按耗尽处理。
