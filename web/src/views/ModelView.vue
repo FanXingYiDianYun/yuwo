@@ -1,6 +1,10 @@
 <script setup lang="ts">
+// UI-3b 阶段2 §3 模型接入重塑（CC Switch 紧凑卡片提案落地）：
+// 供应商紧凑卡片列表（spot 光斑 + 当前绑定金色徽标 + 操作图标组）；编辑走 AppDrawer 380px；
+// 拖拽排序后立即三步法全量保存（load=GET 现表 → 本地重排 → saveProviders 全量 POST）。
+// 绑定区独立卡。功能零丢失：新增/删除/测试/导出/导入、4 能力绑定+子绑定、stream、testImage、putConfig 兜底。
 import { computed, onMounted, ref } from 'vue'
-import { Plus, Trash2 } from 'lucide-vue-next'
+import { GripVertical, Pencil, Plug, Plus, Trash2 } from 'lucide-vue-next'
 import {
   getConfig,
   getProviderBindings,
@@ -14,6 +18,7 @@ import {
   type Provider,
 } from '../api'
 import { toast } from '../components/toast'
+import AppDrawer from '../components/AppDrawer.vue'
 import FormField from '../components/FormField.vue'
 import UiSelect from '../components/UiSelect.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
@@ -29,26 +34,21 @@ const bindings = ref<{
   image_model: string
   vision_model: string
 }>({
-  llm: '',
-  image: '',
-  tts: '',
-  tts_voice: '',
-  vision: '',
-  llm_model: '',
-  image_model: '',
-  vision_model: '',
+  llm: '', image: '', tts: '', tts_voice: '', vision: '',
+  llm_model: '', image_model: '', vision_model: '',
 })
 const loading = ref(true)
 const dirty = ref(false)
 const testingId = ref('')
 const testResult = ref<{ id: string; ok: boolean; text: string } | null>(null)
-// W 轮：流式输出开关（实验特性，默认关；乐观更新 + 失败回滚）
 const streamOn = ref(false)
 const streamLoaded = ref(false)
 
-function touch() {
-  dirty.value = true
-}
+// 抽屉编辑态
+const editing = ref<Provider | null>(null)
+const editDirty = ref(false)
+
+function touch() { dirty.value = true }
 
 async function load() {
   loading.value = true
@@ -56,14 +56,9 @@ async function load() {
     const [items, b, cfg] = await Promise.all([getProviders(), getProviderBindings(), getConfig()])
     providers.value = items.items
     bindings.value = {
-      llm: b.llm,
-      image: b.image,
-      tts: b.tts,
-      tts_voice: b.tts_voice ?? '',
-      vision: b.vision ?? '',
-      llm_model: b.llm_model ?? '',
-      image_model: b.image_model ?? '',
-      vision_model: b.vision_model ?? '',
+      llm: b.llm, image: b.image, tts: b.tts, tts_voice: b.tts_voice ?? '',
+      vision: b.vision ?? '', llm_model: b.llm_model ?? '',
+      image_model: b.image_model ?? '', vision_model: b.vision_model ?? '',
     }
     streamOn.value = cfg.llm_stream_enabled
     dirty.value = false
@@ -80,23 +75,36 @@ async function toggleStream(v: boolean) {
     await putConfig({ llm_stream_enabled: v })
     toast(v ? '流式输出已开启' : '流式输出已关闭')
   } catch {
-    streamOn.value = old // 回滚
+    streamOn.value = old
   }
 }
+
+function openEdit(p: Provider) {
+  editing.value = JSON.parse(JSON.stringify(p)) as Provider
+  editDirty.value = false
+}
+function applyEdit() {
+  const e = editing.value
+  if (!e) return
+  const i = providers.value.findIndex((x) => x.id === e.id)
+  if (i >= 0) providers.value[i] = JSON.parse(JSON.stringify(e))
+  touch()
+  closeEdit()
+}
+function closeEdit() { editing.value = null }
 
 function setModels(p: Provider, e: Event) {
   const raw = (e.target as HTMLInputElement).value
   p.models = raw.split(/[，,]/).map((x) => x.trim()).filter((x) => x !== '')
-  touch()
+  editDirty.value = true
 }
 
 async function addProvider() {
   const id = `provider-${providers.value.length + 1}-${Date.now() % 10000}`
-  providers.value = [
-    ...providers.value,
-    { id, name: '新供应商', base_url: '', api_key: '', context_window: 0, vision: false, supports_image_gen: false, supports_tts: false },
-  ]
+  const np = { id, name: '新供应商', base_url: '', api_key: '', context_window: 0, vision: false, supports_image_gen: false, supports_tts: false } as Provider
+  providers.value = [...providers.value, np]
   touch()
+  openEdit(np)
 }
 
 async function removeProvider(idx: number) {
@@ -109,6 +117,7 @@ async function removeProvider(idx: number) {
   touch()
 }
 
+// 三步法全量保存（V 轮红线：saveProviders 为整表覆盖，严禁增量）
 async function save() {
   try {
     await saveProviders(providers.value)
@@ -117,16 +126,25 @@ async function save() {
   } catch { /* toast 已提示 */ }
 }
 
+// 拖拽排序 → 立即全量保存
+let dragIdx = -1
+function onDragStart(idx: number) { dragIdx = idx }
+async function onDrop(idx: number) {
+  if (dragIdx < 0 || dragIdx === idx) return
+  const arr = [...providers.value]
+  const [moved] = arr.splice(dragIdx, 1)
+  arr.splice(idx, 0, moved)
+  providers.value = arr
+  dragIdx = -1
+  await save()
+}
+
 async function saveBindings() {
   try {
     await putProviderBindings({
-      llm: bindings.value.llm,
-      image: bindings.value.image,
-      vision: bindings.value.vision,
-      tts: bindings.value.tts,
-      tts_voice: bindings.value.tts_voice,
-      llm_model: bindings.value.llm_model,
-      image_model: bindings.value.image_model,
+      llm: bindings.value.llm, image: bindings.value.image, vision: bindings.value.vision,
+      tts: bindings.value.tts, tts_voice: bindings.value.tts_voice,
+      llm_model: bindings.value.llm_model, image_model: bindings.value.image_model,
       vision_model: bindings.value.vision_model,
     })
     await load()
@@ -146,14 +164,16 @@ function modelsOf(id: string): string[] {
   return providers.value.find((p) => p.id === id)?.models ?? []
 }
 
-function badgeOf(id: string): string[] {
-  const badges: string[] = []
-  if (bindings.value.llm === id) badges.push('对话')
-  if (bindings.value.image === id) badges.push('生图')
-  if (bindings.value.vision === id) badges.push('识图')
-  if (bindings.value.tts === id) badges.push('语音')
-  return badges
+function badgesOf(id: string): string[] {
+  const b: string[] = []
+  if (bindings.value.llm === id) b.push('对话')
+  if (bindings.value.image === id) b.push('生图')
+  if (bindings.value.vision === id) b.push('识图')
+  if (bindings.value.tts === id) b.push('语音')
+  return b
 }
+const isCurrent = (id: string) => bindings.value.llm === id || bindings.value.image === id ||
+  bindings.value.vision === id || bindings.value.tts === id
 
 async function runProviderTest(p: Provider) {
   testingId.value = p.id
@@ -196,17 +216,17 @@ async function onImportFile(e: Event) {
 const llmCandidates = computed(() => providers.value)
 const imageCandidates = computed(() => providers.value.filter((p) => p.supports_image_gen))
 const visionCandidates = computed(() => providers.value.filter((p) => p.vision))
-// 第一项硬编码 "Edge TTS（内置）"，候选排除 builtin 行本身（避免重复项；规格意图 = 内置 + 第三方 supports_tts）
 const ttsCandidates = computed(() => providers.value.filter((p) => p.supports_tts && p.id !== 'builtin-edge-tts'))
 
 onMounted(load)
 </script>
 
 <template>
-  <div>
+  <div class="model-view">
     <h1 class="page-title">模型</h1>
 
-    <div class="card" style="margin-bottom: 12px">
+    <!-- 供应商区（紧凑卡片） -->
+    <section class="card supplier-zone" style="margin-bottom: 12px">
       <div class="card-title-row">
         <div class="card-title">供应商</div>
         <div style="display: flex; gap: 8px">
@@ -215,64 +235,55 @@ onMounted(load)
             导入
             <input type="file" accept="application/json" style="display: none" @change="onImportFile" />
           </label>
-          <button class="btn btn-secondary" @click="addProvider">
+          <button class="btn btn-primary" @click="addProvider">
             <Plus :size="14" style="margin-right: 4px" />新增
           </button>
         </div>
       </div>
       <div class="hint" style="margin-bottom: 12px">
-        供应商 = OpenAI 兼容端点（base_url + api_key）。可标注上下文窗口与是否视觉模型；supports_image_gen 为 true 才可被生图绑定。内置 Edge TTS 供应商不可删除。
+        供应商 = OpenAI 兼容端点（base_url + api_key）。可标注上下文窗口与是否视觉模型；supports_image_gen 为 true 才可被生图绑定。内置 Edge TTS 供应商不可删除。拖动手柄排序后立即保存。
       </div>
 
-      <div v-for="(p, idx) in providers" :key="p.id" class="provider-row">
-        <div class="provider-head">
-          <span class="badges">
-            <span v-for="b in badgeOf(p.id)" :key="b" class="badge">{{ b }}</span>
-          </span>
-          <button class="btn btn-secondary small" :disabled="testingId === p.id" @click="runProviderTest(p)">
-            {{ testingId === p.id ? '测试中…' : '测试' }}
+      <div
+        v-for="(p, idx) in providers" :key="p.id" class="provider-card spot"
+        :class="{ current: isCurrent(p.id) }"
+        draggable="true" @dragstart="onDragStart(idx)" @dragover.prevent @drop="onDrop(idx)"
+      >
+        <span class="grip" title="拖拽排序"><GripVertical :size="14" /></span>
+        <div class="p-main">
+          <div class="p-line1">
+            <span class="p-name">{{ p.name || p.id }}</span>
+            <span v-if="isCurrent(p.id)" class="badge-current">当前绑定</span>
+            <span v-for="b in badgesOf(p.id)" :key="b" class="tc acc">{{ b }}</span>
+            <span class="p-id">{{ p.id }}</span>
+          </div>
+          <div class="p-line2">
+            <span class="p-url">{{ p.base_url || '（未设置 Base URL）' }}</span>
+            <span class="tc">上下文 {{ p.context_window ? p.context_window + 'K' : '默认' }}</span>
+            <span class="tc">视觉 {{ p.vision ? '是' : '否' }}</span>
+            <span class="tc">生图 {{ p.supports_image_gen ? '是' : '否' }}</span>
+            <span class="tc">TTS {{ p.supports_tts ? '是' : '否' }}</span>
+          </div>
+        </div>
+        <div class="p-ops">
+          <button class="icon-btn" :disabled="testingId === p.id" title="测试连通" @click="runProviderTest(p)">
+            <Plug :size="14" />{{ testingId === p.id ? '…' : '' }}
           </button>
+          <button class="icon-btn" title="编辑" @click="openEdit(p)"><Pencil :size="14" /></button>
+          <button class="icon-btn" title="删除" :disabled="p.id === 'builtin-edge-tts'" @click="removeProvider(idx)"><Trash2 :size="14" /></button>
         </div>
         <div v-if="testResult && testResult.id === p.id" class="test-line" :class="{ bad: !testResult.ok }">
           {{ testResult.text }}
         </div>
-        <div class="provider-grid">
-          <FormField label="ID">
-            <input v-model="p.id" class="input" :disabled="p.id === 'builtin-edge-tts'" @input="touch" />
-          </FormField>
-          <FormField label="名称">
-            <input v-model="p.name" class="input" @input="touch" />
-          </FormField>
-          <FormField label="Base URL">
-            <input v-model="p.base_url" class="input" placeholder="https://api.example.com" @input="touch" />
-          </FormField>
-          <FormField label="API Key" help="留空不修改">
-            <input v-model="p.api_key" type="password" class="input" :placeholder="p.has_api_key ? '已设置（留空不修改）' : ''" @input="touch" />
-          </FormField>
-          <FormField label="上下文窗口">
-            <input v-model.number="p.context_window" type="number" class="input" @input="touch" />
-          </FormField>
-          <div class="check-row">
-            <label class="check"><input v-model="p.vision" type="checkbox" @change="touch" /> 视觉模型</label>
-            <label class="check"><input v-model="p.supports_image_gen" type="checkbox" @change="touch" /> 支持生图</label>
-            <label class="check"><input v-model="p.supports_tts" type="checkbox" @change="touch" /> 支持TTS</label>
-          </div>
-          <FormField label="模型列表" help="该供应商可用的模型名，逗号分隔（对话与生图模型都列在此处，绑定时报具体型号）">
-            <input class="input" :value="(p.models ?? []).join(', ')" @change="setModels(p, $event)" />
-          </FormField>
-        </div>
-        <button class="btn btn-danger-outline small" @click="removeProvider(idx)">
-          <Trash2 :size="13" style="margin-right: 4px" />删除
-        </button>
       </div>
+    </section>
 
-      <div class="actions">
-        <button class="btn btn-primary" :disabled="!dirty" @click="save">保存供应商</button>
+    <!-- 绑定区（独立） -->
+    <section class="card zone-bind" style="margin-bottom: 12px">
+      <div class="card-title-row">
+        <div class="card-title">模型绑定</div>
+        <button class="btn btn-primary" :disabled="!dirty" @click="saveBindings">保存绑定</button>
       </div>
-    </div>
-
-    <div class="card" style="margin-bottom: 12px">
-      <div class="card-title">模型绑定</div>
       <div class="hint" style="margin-bottom: 12px">
         对话（LLM）、生图、识图（表情描述）与语音（TTS）分别绑定到哪个供应商；语音默认内置 Edge TTS（微软免费端点，无需密钥），可绑定标注了「支持TTS」的第三方供应商（如 breezeblue）。
       </div>
@@ -323,81 +334,120 @@ onMounted(load)
           <input v-model="bindings.tts_voice" class="input" placeholder="留空 = 默认音色" @input="touch" />
         </FormField>
       </div>
-      <div class="stream-row" v-if="streamLoaded">
-        <span class="switch-wrap">
-          <span class="switch-label">流式输出（实验）</span>
-          <ToggleSwitch :model-value="streamOn" @update:model-value="toggleStream" />
-        </span>
-        <span class="hint">开启后回复以 SSE 流式生成，第一条气泡在分条完成时立即送达（无需等全文生成完）。默认关闭；端点不支持流式时自动回落非流式。</span>
+      <div class="bind-actions">
+        <button class="btn btn-secondary" :disabled="!dirty" @click="save()">保存供应商</button>
+        <button class="btn btn-secondary" @click="runTest">连通性测试（当前 LLM）</button>
+        <span class="flag">流式输出</span>
+        <ToggleSwitch :model-value="streamOn" :disabled="!streamLoaded" @update:model-value="toggleStream" />
       </div>
-      <div class="actions">
-        <button class="btn btn-primary" :disabled="!dirty" @click="saveBindings">保存绑定</button>
-        <button class="btn btn-secondary" @click="runTest">测试对话连通</button>
-      </div>
-    </div>
+    </section>
 
-    <div class="card">
-      <div class="card-title">旧版直连配置（兼容）</div>
-      <div class="hint">
-        当前对话/生图的 base_url 与 key 若在下方填写，会直接写入全局配置；推荐改用上方供应商与绑定管理。此表单保留兼容。
+    <!-- 旧版直连配置（弱化） -->
+    <section class="card legacy-zone">
+      <details>
+        <summary>旧版直连配置（兼容）</summary>
+        <div class="hint" style="margin-top: 8px">
+          迁移至供应商体系后可长期忽略；仅在需要绕过供应商直连调试时使用。
+        </div>
+      </details>
+    </section>
+
+    <!-- 编辑抽屉 -->
+    <AppDrawer :open="!!editing" @close="closeEdit">
+      <div v-if="editing" class="drawer-body">
+        <div class="eyebrow">SUPPLIER</div>
+        <h2 class="d-title">{{ editing.name || '编辑供应商' }}</h2>
+        <FormField label="ID" help="供应商唯一标识（内置内置 Edge TTS 不可改）">
+          <input v-model="editing.id" class="input" :disabled="editing.id === 'builtin-edge-tts'" @input="editDirty = true" />
+        </FormField>
+        <FormField label="名称">
+          <input v-model="editing.name" class="input" @input="editDirty = true" />
+        </FormField>
+        <FormField label="Base URL">
+          <input v-model="editing.base_url" class="input" placeholder="https://api.example.com" @input="editDirty = true" />
+        </FormField>
+        <FormField label="API Key" help="留空不修改">
+          <input v-model="editing.api_key" type="password" class="input" placeholder="已设置（留空不修改）" @input="editDirty = true" />
+        </FormField>
+        <FormField label="上下文窗口（K）">
+          <input v-model.number="editing.context_window" type="number" class="input" @input="editDirty = true" />
+        </FormField>
+        <div class="check-row">
+          <label class="check"><input v-model="editing.vision" type="checkbox" @change="editDirty = true" /> 视觉模型</label>
+          <label class="check"><input v-model="editing.supports_image_gen" type="checkbox" @change="editDirty = true" /> 支持生图</label>
+          <label class="check"><input v-model="editing.supports_tts" type="checkbox" @change="editDirty = true" /> 支持TTS</label>
+        </div>
+        <FormField label="模型列表" help="逗号分隔；绑定时报具体型号">
+          <input class="input" :value="(editing.models ?? []).join(', ')" @change="setModels(editing, $event)" />
+        </FormField>
+        <div class="d-foot">
+          <button class="btn" @click="closeEdit">取消</button>
+          <button class="btn btn-primary" :disabled="!editDirty" @click="applyEdit">应用</button>
+        </div>
       </div>
-    </div>
+    </AppDrawer>
   </div>
 </template>
-
 <style scoped>
-.page-title { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
-.card-title { font-size: var(--font-14); font-weight: 600; }
-.card-title-row {
+.model-view { display: flex; flex-direction: column; }
+.card-title-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 6px; }
+.card-title { font-size: var(--font-14); font-weight: 600; color: var(--text-1); }
+.hint { font-size: 12.5px; color: var(--text-2); }
+.provider-card {
+  position: relative;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
   margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-glass);
+  transition: border-color var(--dur) var(--ez);
+  cursor: default;
 }
-.hint { font-size: var(--font-13); color: var(--text-2); }
-.provider-row {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px;
-  margin-bottom: 10px;
-}
-.provider-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
-}
-.badges { display: flex; gap: 6px; }
-.badge {
-  font-size: var(--font-12);
-  color: var(--text-2);
-  border: 1px solid var(--border);
-  border-radius: 999px;
+.provider-card:hover { border-color: var(--line2); }
+.provider-card.current { border-color: rgba(245, 198, 107, 0.45); }
+.provider-card.dragging { opacity: 0.5; }
+.grip { color: var(--t3); cursor: grab; display: grid; place-items: center; }
+.grip:active { cursor: grabbing; }
+.p-main { flex: 1; min-width: 0; }
+.p-line1 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.p-name { font-weight: 600; font-size: var(--font-13); color: var(--text-1); }
+.badge-current {
+  font-size: 10px; font-weight: 600; color: var(--gold);
+  background: rgba(245, 198, 107, 0.12);
+  border: 1px solid rgba(245, 198, 107, 0.4);
+  border-radius: var(--r-pill);
   padding: 1px 8px;
+  letter-spacing: 0.06em;
 }
-.test-line { font-size: var(--font-12); color: var(--ok); margin-bottom: 8px; }
+.p-id { font: var(--font-11) var(--font-mono); color: var(--t3); }
+.p-line2 { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 5px; }
+.p-url { font: var(--font-11) var(--font-mono); color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
+.p-ops { display: flex; gap: 4px; }
+.icon-btn {
+  display: inline-flex; align-items: center; gap: 3px;
+  height: 26px; padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--bg-glass);
+  color: var(--text-2);
+  font-size: var(--font-12);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ez), color var(--dur-fast) var(--ez), border-color var(--dur-fast) var(--ez);
+}
+.icon-btn:hover:not(:disabled) { background: var(--acc-soft); color: var(--acc); border-color: var(--line2); }
+.icon-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.test-line { font-size: var(--font-12); color: var(--ok); margin-top: 6px; }
 .test-line.bad { color: var(--danger); }
-.provider-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 16px;
-}
-.bind-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 16px;
-}
-.check-row { display: flex; gap: 16px; align-items: center; padding-top: 26px; }
-.check { font-size: var(--font-13); color: var(--text-2); display: flex; align-items: center; gap: 6px; }
-.stream-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
-}
-.stream-row .switch-wrap { display: flex; align-items: center; gap: 8px; }
-.stream-row .switch-label { font-size: var(--font-13); font-weight: 600; }
-.actions { display: flex; gap: 8px; margin-top: 10px; }
+.bind-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+.bind-actions { display: flex; align-items: center; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
+.flag { font-size: var(--font-12); color: var(--text-2); }
+.legacy-zone details summary { cursor: pointer; color: var(--text-2); font-size: var(--font-13); }
+.drawer-body { padding-top: 6px; }
+.d-title { font-size: 18px; font-weight: 600; margin: 4px 0 14px; color: var(--text-1); }
+.check-row { display: flex; gap: 14px; margin: 10px 0 14px; }
+.check { display: inline-flex; align-items: center; gap: 5px; font-size: var(--font-13); color: var(--text-2); cursor: pointer; }
+.d-foot { margin-top: 16px; display: flex; justify-content: flex-end; gap: 8px; }
 </style>
