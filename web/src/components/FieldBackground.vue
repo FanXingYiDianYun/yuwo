@@ -104,6 +104,7 @@ onUnmounted(() => {
     <div class="orb" aria-hidden="true"></div>
     <div ref="glow" class="glowcursor" aria-hidden="true"></div>
     <div class="vig" aria-hidden="true"></div>
+    <div class="noise" aria-hidden="true"></div>
   </div>
 </template>
 
@@ -140,6 +141,15 @@ onUnmounted(() => {
   z-index: 1;
   pointer-events: none;
   background: radial-gradient(ellipse 120% 90% at 50% 40%, transparent 55%, rgba(0, 0, 0, 0.5) 100%);
+}
+/* E2：噪点 overlay（body::after 语义——fixed 层，opacity .05，pointer-events none） */
+.noise {
+  position: fixed;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  opacity: 0.05;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 @media (prefers-reduced-motion: reduce) {
   .orb, .glowcursor { animation: none !important; }
