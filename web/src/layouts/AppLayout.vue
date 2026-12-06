@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // UI-3a §3.4 应用骨架：顶栏（站名/版本/状态/时钟/开关迁入）+ 四组折叠侧栏 + 内容滚动。
 // 替换 MainLayout.vue（旧壳删除；路由结构零改动）。
-import { onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterView, useRoute } from 'vue-router'
 import {
   Activity, BarChart3, Boxes, Bug, CircleUser, Cpu, FolderHeart, HeartPulse,
@@ -12,6 +12,8 @@ import ToggleSwitch from '../components/ToggleSwitch.vue'
 import StatusDot from '../components/StatusDot.vue'
 import ToastHost from '../components/ToastHost.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
+import FieldBackground from '../components/FieldBackground.vue'
+import TickerBar, { type TickerItem } from '../components/TickerBar.vue'
 import { getMetrics, getState, putConfig, type AppState, type MetricsView } from '../api'
 
 const route = useRoute()
@@ -23,6 +25,12 @@ const clock = ref('')
 let stateTimer: ReturnType<typeof setInterval> | null = null
 let metricsTimer: ReturnType<typeof setInterval> | null = null
 let clockTimer: ReturnType<typeof setInterval> | null = null
+
+const tickerItems = computed<TickerItem[]>(() => [
+  { label: '状态', value: state.value ? (state.value.gateway === 'connected' ? '已连接' : state.value.gateway) : '--', tone: state.value?.gateway === 'connected' ? 'up' : 'neutral' },
+  { label: '总开关', value: state.value ? (state.value.master_enabled ? '开' : '关') : '--', tone: state.value?.master_enabled ? 'up' : 'down' },
+  { label: '试运行', value: state.value ? (state.value.trial_mode ? '开' : '关') : '--', tone: state.value?.trial_mode ? 'up' : 'down' },
+])
 
 async function poll() {
   try {
@@ -126,9 +134,12 @@ onUnmounted(() => {
 
 <template>
   <div class="shell" :class="{ light: theme === 'light' }">
+    <FieldBackground />
     <header class="topbar">
       <div class="topbar-left">
+        <span class="mark" aria-hidden="true"></span>
         <span class="brand">YUNO 监控</span>
+        <span class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
         <span class="chip">v{{ metrics?.version ?? '--' }}</span>
         <span class="chip">{{ metrics ? (metrics.build_mode === 'embed' ? '单文件' : '磁盘') : '--' }}</span>
       </div>
@@ -185,6 +196,8 @@ onUnmounted(() => {
 
     <ToastHost />
     <ConfirmDialog />
+
+    <TickerBar class="global-ticker" :items="tickerItems" />
   </div>
 </template>
 
@@ -302,11 +315,12 @@ onUnmounted(() => {
 .content {
   min-width: 0;
   overflow: auto;
-  padding: 20px 24px;
+  padding: 20px 24px calc(48px + var(--ticker-h, 34px));
 }
+.global-ticker { position: fixed; left: 0; right: 0; bottom: 0; z-index: 15; }
 .page-enter-active, .page-leave-active {
-  transition: opacity var(--dur) var(--ease), transform var(--dur) var(--ease);
+  transition: opacity var(--dur) var(--ease);
 }
-.page-enter-from { opacity: 0; transform: translateY(6px); }
-.page-leave-to { opacity: 0; transform: translateY(-4px); }
+.page-enter-from { opacity: 0; }
+.page-leave-to { opacity: 0; }
 </style>

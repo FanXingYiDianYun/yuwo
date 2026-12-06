@@ -5,6 +5,7 @@ import { addMemory, deleteMemory, deletePerson, getDreamLog, getDreamStatus, get
 import { toast } from '../components/toast'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import EmptyState from '../components/EmptyState.vue'
+import UiSelect from '../components/UiSelect.vue'
 
 const items = ref<MemoryItem[]>([])
 const total = ref(0)
@@ -290,10 +291,10 @@ onMounted(() => {
       <!-- UI-2 轮：记忆提取范围（scope 走专用 kv；owner_only 只关"提取"，不影响回复与 chatlog） -->
       <div class="scope-row">
         <span class="scope-label">记忆提取范围</span>
-        <select v-model="extractScope" class="input scope-sel" @change="setExtractScope(extractScope)">
-          <option value="">全部已授权会话</option>
-          <option value="owner_only">仅主人私聊</option>
-        </select>
+        <UiSelect v-model="extractScope" class="scope-sel" :items="[
+          { label: '全部已授权会话', value: '' },
+          { label: '仅主人私聊', value: 'owner_only' },
+        ]" @change="setExtractScope(extractScope)" />
       </div>
       <div class="hint">开启仅主人后，其他成员的对话不再生成会话记忆与人物记忆（chatlog 与回复不受影响）。</div>
     </div>

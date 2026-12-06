@@ -17,11 +17,11 @@ export const confirmState = reactive<ConfirmState>({
 
 let pending: ((v: boolean) => void) | null = null
 
-export function useConfirm(opts: { title?: string; message: string; danger?: boolean }): Promise<boolean> {
+export function useConfirm(opts: { title?: string; message?: string; danger?: boolean } = {}): Promise<boolean> {
   return new Promise((resolve) => {
     if (pending) pending(false) // 前一次未决 → 视为取消
     confirmState.title = opts.title ?? '确认操作'
-    confirmState.message = opts.message
+    confirmState.message = opts.message ?? '确认执行此操作？'
     confirmState.danger = opts.danger ?? false
     confirmState.open = true
     pending = resolve

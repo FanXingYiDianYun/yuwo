@@ -22,6 +22,7 @@ import {
   type StickerMeta,
 } from '../api'
 import { toast } from '../components/toast'
+import { useConfirm } from '../components/useConfirm'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import EmptyState from '../components/EmptyState.vue'
 
@@ -81,7 +82,7 @@ function clearSelection() {
 
 async function deleteSelected() {
   if (selected.value.size === 0) return
-  if (!confirm(`确认删除所选 ${selected.value.size} 张表情？此操作不可恢复。`)) return
+  if (!await useConfirm({ message: `确认删除所选 ${selected.value.size} 张表情？此操作不可恢复。`, danger: true })) return
   batchBusy.value = true
   try {
     const r = await deleteStickersBatch([...selected.value])

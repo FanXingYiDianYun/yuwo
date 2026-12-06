@@ -1,34 +1,51 @@
-/* UI-3a §3.1 设计系统 tokens：
- * a) 既有变量（token.css 定义 + 各页引用）同名重定义为新值（全局换肤，不逐页改）；
- * b) 新增变量以任务书 §3.1b 回退值为准；
- * c) mockup 仅取任务书未明确的独有项（玻璃 border 白感、tabular-nums、滚动条、selection）；
- *    主色系样张青绿与任务书靛蓝冲突处按 §3.1b/§5.3 一致性裁定取任务书值（报告专节披露）。 */
+/* UI-3b 阶段1 §2.2：tokens 对齐 mockup :root。
+ * owner 裁定：主色取样张青绿 #2DD4BF（UI-3a 靛蓝 #7c8cff 作废）。
+ * 既有旧名（--bg/--surface/--text/--accent 等）保留为别名指向新变量。 */
 :root {
   color-scheme: dark;
 
-  /* ---- 新增基底 ---- */
-  --bg-0: #0b0f1a;
+  /* ---- mockup :root 原文值 ---- */
+  --bg: #0A0B0D;                    /* 基底 */
+  --panel: rgba(19, 21, 24, 0.78);  /* 卡玻璃 */
+  --panel2: #0B0C0E;                /* 代码块底 */
+  --line: rgba(255, 255, 255, 0.06);
+  --line2: rgba(255, 255, 255, 0.13);
+  --t1: #EFF1F3;
+  --t2: #9AA1A8;
+  --t3: #5C636B;
+  --acc: #2DD4BF;                   /* 主色（owner 裁定青绿） */
+  --acc2: #7DD3FC;
+  --acc-soft: rgba(45, 212, 191, 0.1);
+  --ez: cubic-bezier(0.16, 1, 0.3, 1);
+  --sans: 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace;
+
+  /* ---- 新增基底（UI-3a 引入的深层变量，mockup --panel 派生）---- */
+  --bg-0: var(--bg);
   --bg-1: #111827;
   --bg-2: #1a2234;
   --bg-glass: rgba(255, 255, 255, 0.04);
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
+  --border: var(--line);
+  --border-strong: var(--line2);
 
-  /* ---- 文本 ---- */
-  --text-1: #e6edf7;
-  --text-2: #9aa7bd;
-  --text-3: #64748b;
+  /* ---- 文本别名 ---- */
+  --text-1: var(--t1);
+  --text-2: var(--t2);
+  --text-3: var(--t3);
+  --font-sans: var(--sans);
+  --font-mono: var(--mono);
 
   /* ---- 语义色 ---- */
-  --accent: #7c8cff;
-  --accent-2: #22d3ee;
+  --accent: var(--acc);
+  --accent-2: var(--acc2);
   --ok: #34d399;
   --warn: #fbbf24;
   --danger: #f87171;
   --info: #60a5fa;
   --gold: #f5c26b;
+  --accent-strong: #0E9488;
 
-  /* ---- 星图簇色板（palette-1..12 为 1 基命名，0 基索引见 StarMapView）---- */
+  /* ---- 星图簇色板 ---- */
   --palette-1: #f472b6;
   --palette-2: #a78bfa;
   --palette-3: #22d3ee;
@@ -42,9 +59,7 @@
   --palette-11: #94a3b8;
   --palette-12: #facc15;
 
-  /* ---- 字体 ---- */
-  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
-  --font-sans: 'Noto Sans CJK SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  /* ---- 字体尺寸 ---- */
   --font-11: 11px;
   --font-12: 12px;
   --font-13: 13px;
@@ -57,71 +72,53 @@
   --r-pill: 999px;
 
   /* ---- 阴影 / 动效 ---- */
-  --shadow-card: 0 8px 32px rgba(0, 0, 0, 0.35);
+  --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.4), 0 22px 60px -18px rgba(0, 0, 0, 0.6);
   --dur-fast: 120ms;
   --dur: 180ms;
   --dur-slow: 280ms;
-  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --ease: var(--ez);
 
   /* ---- 骨架尺寸 ---- */
   --sidebar-w: 232px;
   --sidebar-w-collapsed: 64px;
   --topbar-h: 48px;
-
-  /* ---- 既有旧名同名重定义（未迁移页换肤，§3.1a）---- */
-  --bg: var(--bg-0);
-  --surface: var(--bg-1);
-  --surface-2: var(--bg-2);
-  --text: var(--text-1);
-  --accent-strong: #6b7bff;
-  --success: var(--ok);
-  --radius: var(--r-md);
-  --radius-sm: var(--r-sm);
-  --radius-md: var(--r-md);
 }
 
-/* 亮色分支：沿用旧 .light 类名（theme 切换机制零改动），新变量给出对应亮值 */
+/* 亮色分支：沿用旧 .light 类名 */
 .light {
   color-scheme: light;
-  --bg-0: #f5f7fb;
-  --bg-1: #ffffff;
-  --bg-2: #eef1f7;
-  --bg-glass: rgba(15, 23, 42, 0.03);
-  --border: rgba(15, 23, 42, 0.1);
-  --border-strong: rgba(15, 23, 42, 0.2);
-  --text-1: #17202f;
-  --text-2: #55627a;
-  --text-3: #7c89a0;
-  --accent: #4f5fd8;
-  --accent-2: #0891b2;
-  --ok: #059669;
-  --warn: #b45309;
-  --danger: #dc2626;
-  --info: #2563eb;
-  --gold: #a16207;
+  --bg: #f5f7fb;
+  --panel: rgba(255, 255, 255, 0.82);
+  --panel2: #eef1f7;
+  --line: rgba(15, 23, 42, 0.1);
+  --line2: rgba(15, 23, 42, 0.2);
+  --t1: #17202f;
+  --t2: #55627a;
+  --t3: #7c89a0;
+  --acc: #0d9488;
+  --acc2: #0891b2;
+  --acc-soft: rgba(13, 148, 136, 0.1);
   --shadow-card: 0 8px 32px rgba(15, 23, 42, 0.08);
-  --accent-strong: #4353c4;
 }
 
-/* ---- 全局基底（§3.1d）---- */
+/* ---- 全局基底（§3.1d 延续）---- */
 html, body, #app {
   height: 100%;
   margin: 0;
   overflow: hidden;
 }
 body {
-  background: var(--bg-0);
+  background: var(--bg);
   color: var(--text-1);
-  font: 14px/1.6 var(--font-sans);
+  font: 14px/1.65 var(--font-sans);
 }
-/* 数字 / 代码 / 日志一律 mono + tabular（mockup 独有项采纳） */
 code, kbd, pre, samp, .num {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 ::selection {
-  background: rgba(124, 140, 255, 0.28);
-  color: #eef0ff;
+  background: rgba(45, 212, 191, 0.28);
+  color: #E9FFFB;
 }
 ::-webkit-scrollbar { width: 9px; height: 9px; }
 ::-webkit-scrollbar-thumb {
@@ -131,3 +128,10 @@ code, kbd, pre, samp, .num {
   background-clip: padding-box;
 }
 ::-webkit-scrollbar-track { background: transparent; }
+textarea::-webkit-scrollbar { width: 6px; }
+textarea::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 3px;
+  border: 1px solid transparent;
+  background-clip: padding-box;
+}

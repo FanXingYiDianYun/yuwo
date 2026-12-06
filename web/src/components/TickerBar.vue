@@ -39,11 +39,11 @@ const reduced =
   display: flex;
   gap: 34px;
   white-space: nowrap;
-  font: var(--font-12) var(--font-mono);
+  font: var(--font-11) var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--text-2);
   padding-left: 24px;
-  animation: ticker 40s linear infinite;
+  animation: ticker 36s linear infinite;
 }
 .tk.no-anim { animation: none; }
 .ticker:hover .tk { animation-play-state: paused; }

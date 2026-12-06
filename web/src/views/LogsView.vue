@@ -4,6 +4,7 @@ import '@fontsource/jetbrains-mono/400.css'
 import { onMounted, ref } from 'vue'
 import { getLogDates, getLogs, downloadLogUrl, getLogDir, putLogDir, type LogsResult } from '../api'
 import { toast } from '../components/toast'
+import UiSelect from '../components/UiSelect.vue'
 
 const dates = ref<string[]>([])
 const date = ref('')
@@ -100,9 +101,7 @@ onMounted(async () => {
     <div class="term">
       <!-- 顶部工具条 -->
       <div class="toolbar">
-        <select v-model="date" class="sel" @change="load(true)">
-          <option v-for="d in dates" :key="d" :value="d">{{ d }}</option>
-        </select>
+        <UiSelect v-model="date" :items="dates.map((d) => ({ label: d, value: d }))" @change="load(true)" />
         <button class="btn" :disabled="!date || loading" @click="load(true)">跳到最新</button>
         <button class="btn" :disabled="!date" @click="download">下载</button>
         <span class="count">{{ result ? `${totalLines} 行` : '' }}</span>

@@ -15,6 +15,7 @@ import {
 } from '../api'
 import { toast } from '../components/toast'
 import FormField from '../components/FormField.vue'
+import UiSelect from '../components/UiSelect.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 
 const providers = ref<Provider[]>([])
@@ -277,46 +278,46 @@ onMounted(load)
       </div>
       <div class="bind-grid">
         <FormField label="对话供应商（LLM）">
-          <select v-model="bindings.llm" class="input" @change="touch">
-            <option value="">（未绑定）</option>
-            <option v-for="p in llmCandidates" :key="p.id" :value="p.id">{{ p.name }}（{{ p.id }}）</option>
-          </select>
+          <UiSelect v-model="bindings.llm" :items="[
+            { label: '（未绑定）', value: '' },
+            ...llmCandidates.map((p) => ({ label: `${p.name}（${p.id}）`, value: p.id })),
+          ]" @change="touch" />
         </FormField>
         <FormField label="对话模型名">
-          <select v-model="bindings.llm_model" class="input" @change="touch">
-            <option value="">（端点默认）</option>
-            <option v-for="m in modelsOf(bindings.llm)" :key="m" :value="m">{{ m }}</option>
-          </select>
+          <UiSelect v-model="bindings.llm_model" :items="[
+            { label: '（端点默认）', value: '' },
+            ...modelsOf(bindings.llm).map((m) => ({ label: m, value: m })),
+          ]" @change="touch" />
         </FormField>
         <FormField label="生图供应商">
-          <select v-model="bindings.image" class="input" @change="touch">
-            <option value="">（未绑定）</option>
-            <option v-for="p in imageCandidates" :key="p.id" :value="p.id">{{ p.name }}（{{ p.id }}）</option>
-          </select>
+          <UiSelect v-model="bindings.image" :items="[
+            { label: '（未绑定）', value: '' },
+            ...imageCandidates.map((p) => ({ label: `${p.name}（${p.id}）`, value: p.id })),
+          ]" @change="touch" />
         </FormField>
         <FormField label="生图模型名">
-          <select v-model="bindings.image_model" class="input" @change="touch">
-            <option value="">（端点默认）</option>
-            <option v-for="m in modelsOf(bindings.image)" :key="m" :value="m">{{ m }}</option>
-          </select>
+          <UiSelect v-model="bindings.image_model" :items="[
+            { label: '（端点默认）', value: '' },
+            ...modelsOf(bindings.image).map((m) => ({ label: m, value: m })),
+          ]" @change="touch" />
         </FormField>
         <FormField label="视觉供应商（识图/表情描述）">
-          <select v-model="bindings.vision" class="input" @change="touch">
-            <option value="">（未绑定）</option>
-            <option v-for="p in visionCandidates" :key="p.id" :value="p.id">{{ p.name }}（{{ p.id }}）</option>
-          </select>
+          <UiSelect v-model="bindings.vision" :items="[
+            { label: '（未绑定）', value: '' },
+            ...visionCandidates.map((p) => ({ label: `${p.name}（${p.id}）`, value: p.id })),
+          ]" @change="touch" />
         </FormField>
         <FormField label="视觉模型名">
-          <select v-model="bindings.vision_model" class="input" @change="touch">
-            <option value="">（端点默认）</option>
-            <option v-for="m in modelsOf(bindings.vision)" :key="m" :value="m">{{ m }}</option>
-          </select>
+          <UiSelect v-model="bindings.vision_model" :items="[
+            { label: '（端点默认）', value: '' },
+            ...modelsOf(bindings.vision).map((m) => ({ label: m, value: m })),
+          ]" @change="touch" />
         </FormField>
         <FormField label="TTS">
-          <select v-model="bindings.tts" class="input" @change="touch">
-            <option value="builtin-edge-tts">Edge TTS（内置）</option>
-            <option v-for="p in ttsCandidates" :key="p.id" :value="p.id">{{ p.name }}（{{ p.id }}）</option>
-          </select>
+          <UiSelect v-model="bindings.tts" :items="[
+            { label: 'Edge TTS（内置）', value: 'builtin-edge-tts' },
+            ...ttsCandidates.map((p) => ({ label: `${p.name}（${p.id}）`, value: p.id })),
+          ]" @change="touch" />
         </FormField>
         <FormField label="TTS 音色 ID" help="仅第三方 TTS 供应商使用；留空使用默认音色 voc_22b2x26tw9sj">
           <input v-model="bindings.tts_voice" class="input" placeholder="留空 = 默认音色" @input="touch" />

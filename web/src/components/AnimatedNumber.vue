@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// UI-3a §3.3：数值滚动（rAF easeOutCubic 旧值→新值，滚动期间 .blur-in 入场，zh-CN 千分位）
+// UI-3a §3.3 + UI-3b E20：数值滚动（rAF easeOutCubic，1300ms，延迟 700ms 启动，zh-CN 千分位）
 import { onBeforeUnmount, ref, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
@@ -11,7 +11,7 @@ const props = withDefaults(defineProps<{
   tone?: 'up' | 'down' | 'neutral'
 }>(), {
   decimals: 0,
-  duration: 900,
+  duration: 1300,
   prefix: '',
   suffix: '',
   tone: 'neutral',
@@ -40,11 +40,11 @@ function animate(to: number) {
   }
   cancelAnimationFrame(raf)
   const from = display.value
-  blurring.value = true
-  const start = performance.now()
+  const start = performance.now() + 700 // E20：700ms 延迟启动
   const dur = Math.max(0, props.duration)
+  blurring.value = true
   const step = (now: number) => {
-    const p = dur === 0 ? 1 : Math.min(1, (now - start) / dur)
+    const p = dur === 0 ? 1 : (now < start ? 0 : Math.min(1, (now - start) / dur))
     const e = 1 - Math.pow(1 - p, 3) // easeOutCubic
     display.value = from + (to - from) * e
     if (p < 1) raf = requestAnimationFrame(step)

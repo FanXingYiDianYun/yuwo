@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { checkBiliCredential, clearBiliCookie, getBiliCredential, setBiliCookie, type BiliCredentialView } from '../api'
 import { toast } from '../components/toast'
+import { useConfirm } from '../components/useConfirm'
 
 const cred = ref<BiliCredentialView | null>(null)
 const cookieInput = ref('')
@@ -56,7 +57,7 @@ async function save() {
 }
 
 async function clear() {
-  if (!confirm('确认清除 B 站凭据？清除后将不再携带 Cookie。')) return
+  if (!await useConfirm({ message: '确认清除 B 站凭据？清除后将不再携带 Cookie。', danger: true })) return
   clearing.value = true
   try {
     await clearBiliCookie()

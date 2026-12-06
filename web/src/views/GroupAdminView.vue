@@ -16,6 +16,8 @@ import { toast } from '../components/toast'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import FormField from '../components/FormField.vue'
 import EmptyState from '../components/EmptyState.vue'
+import UiSelect from '../components/UiSelect.vue'
+import UiTime from '../components/UiTime.vue'
 
 // 卡1 群管开关与处罚
 const loaded = ref(false)
@@ -233,10 +235,10 @@ onMounted(load)
         违禁词命中时：主人永不受处罚；违规者按所选方式处理并记入违规记录；禁言失败自动降级为文字提醒。命中后本次不再触发 AI 回复。
       </div>
       <FormField label="处罚方式">
-        <select v-model="punishMode" class="input">
-          <option value="remind">仅提醒</option>
-          <option value="mute">禁言</option>
-        </select>
+        <UiSelect v-model="punishMode" :items="[
+          { label: '仅提醒', value: 'remind' },
+          { label: '禁言', value: 'mute' },
+        ]" />
       </FormField>
       <FormField label="禁言时长（秒）" help="上限 30 天（2592000 秒）；需机器人拥有群管理员身份，官方仅允许禁言普通成员">
         <input v-model.number="muteDuration" type="number" class="input" min="1" max="2592000" />
@@ -262,10 +264,10 @@ onMounted(load)
       </div>
       <div class="quiet-row">
         <FormField label="开始时间">
-          <input v-model="quietStart" type="time" class="input" />
+          <UiTime v-model="quietStart" />
         </FormField>
         <FormField label="结束时间">
-          <input v-model="quietEnd" type="time" class="input" />
+          <UiTime v-model="quietEnd" />
         </FormField>
       </div>
       <div class="actions">

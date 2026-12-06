@@ -6,6 +6,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { getMemories, getMemoryGraph, type StarTopic } from '../api'
 import AppDrawer from '../components/AppDrawer.vue'
+import UiSelect from '../components/UiSelect.vue'
 
 const router = useRouter()
 
@@ -451,10 +452,10 @@ onUnmounted(() => {
     </div>
 
     <div class="toolbar">
-      <select v-model="chatFilter" class="sel" @change="onFilter">
-        <option value="">全部会话</option>
-        <option v-for="c in chats" :key="c" :value="c">{{ c }}</option>
-      </select>
+      <UiSelect v-model="chatFilter" class="sel" :items="[
+        { label: '全部会话', value: '' },
+        ...chats.map((c) => ({ label: c, value: c })),
+      ]" @change="onFilter" />
       <button class="btn btn-secondary" :disabled="loading" @click="onFilter">刷新</button>
       <span class="count">{{ loading ? '加载中…' : `${total} 条记忆 · ${topics.length} 个主题` }}</span>
     </div>
