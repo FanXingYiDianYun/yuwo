@@ -1,8 +1,11 @@
 <script setup lang="ts">
+// UI-3b 阶段3 §4.2：记忆与做梦页——心情卡（V/E 滑条+手动+重置）
+// + 做梦状态卡（status/频率/手动触发）+ 梦日志卡（默认 done/rejected/error + 聚合行可展开全量）。
 import { computed, onMounted, ref } from 'vue'
-import { getMood, putMood, resetMood, type MoodState } from '../api'
+import { getDreamLog, getDreamStatus, getMood, putMood, resetMood, runMemoryDream, type DreamLogRow, type DreamStatus, type MoodState } from '../api'
 import { toast } from '../components/toast'
 
+// ---------- 心情 ----------
 const state = ref<MoodState | null>(null)
 const vInput = ref('')
 const eInput = ref('')
@@ -45,57 +48,175 @@ async function reset() {
   } catch { /* toast 已提示 */ }
 }
 
-onMounted(load)
+// ---------- 做梦（记忆整理） ----------
+const dreamStatus = ref<DreamStatus | null>(null)
+const dreamLog = ref<DreamLogRow[]>([])
+const dreaming = ref(false)
+const logExpanded = ref(false)
+
+const DREAM_STATUS: Record<string, { label: string; cls: string }> = {
+  done: { label: '已完成', cls: 'chip-ok' },
+  rejected: { label: '已拒收', cls: 'chip-danger' },
+  skipped: { label: '已跳过（节流）', cls: 'chip-muted' },
+  error: { label: '出错', cls: 'chip-danger' },
+}
+
+function lastDreamText(s: DreamStatus | null): string {
+  if (!s || !s.last_at) return '从未'
+  const sec = Math.max(0, Math.floor(Date.now() / 1000) - s.last_at)
+  if (sec < 3600) return `${sec} 秒前`
+  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时前`
+  if (sec < 86400 * 30) return `${Math.floor(sec / 86400)} 天前`
+  if (sec < 86400 * 365) return `${Math.floor(sec / (86400 * 30))} 个月前`
+  return '超过一年'
+}
+
+// §4.2：默认只显示 done/rejected/error；skipped 折叠进聚合行
+const visibleLog = computed(() =>
+  logExpanded.value ? dreamLog.value : dreamLog.value.filter((r) => r.status !== 'skipped'),
+)
+const skippedCount = computed(() => dreamLog.value.filter((r) => r.status === 'skipped').length)
+
+async function loadDream() {
+  try {
+    const [st, lg] = await Promise.all([getDreamStatus(), getDreamLog(30)])
+    dreamStatus.value = st
+    dreamLog.value = lg.items
+  } catch { /* toast 已提示 */ }
+}
+
+async function runDream() {
+  dreaming.value = true
+  try {
+    const r = await runMemoryDream(true)
+    if (r.groups > 0) {
+      toast(`整理完成：合并 ${r.merged} 条、删除 ${r.dropped} 条`)
+    } else {
+      toast('已跳过（24h 内）')
+    }
+    await loadDream()
+  } catch { /* toast 已提示 */ } finally {
+    dreaming.value = false
+  }
+}
+
+function fmtTime(ts: number): string {
+  if (!ts) return '--'
+  const d = new Date(ts * 1000)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+onMounted(() => {
+  load()
+  loadDream()
+})
 </script>
 
 <template>
-  <div>
-    <h1 class="page-title">心情</h1>
-
-    <div class="card" style="margin-bottom: 12px">
-      <div class="card-title">当前心情</div>
-      <div class="rows">
-        <div class="mood-row">
-          <span class="label">愉悦度</span>
-          <span class="value">{{ state?.valence ?? '--' }}</span>
-          <span class="chip">{{ state?.descriptor ?? '--' }}</span>
-        </div>
-        <div class="mood-row">
-          <span class="label">活跃度</span>
-          <span class="value">{{ state?.energy ?? '--' }}</span>
-        </div>
-      </div>
+  <div class="mood-view">
+    <div class="head">
+      <div class="eyebrow">MOOD · DREAM</div>
+      <h1 class="page-title">记忆<span class="title-gradient">与做梦</span></h1>
+      <div class="hint">心情为机器人全局状态，不区分会话；做梦 = 记忆整理（24h 节流，启动时自动）。</div>
     </div>
 
-    <div class="card">
-      <div class="card-title">手动调整</div>
-      <div class="field">
-        <label>愉悦度（-1 ~ 1，step 0.1）</label>
-        <input v-model="vInput" type="number" step="0.1" min="-1" max="1" class="input" />
+    <!-- 心情卡 -->
+    <section class="card reveal" :style="{ '--d': '80ms' }">
+      <div class="card-title-row">
+        <div class="card-title">当前心情</div>
+        <span class="chip chip-info">{{ state?.descriptor ?? '--' }}</span>
       </div>
-      <div class="field">
-        <label>活跃度（0 ~ 1，step 0.1）</label>
-        <input v-model="eInput" type="number" step="0.1" min="0" max="1" class="input" />
+      <div class="mood-grid">
+        <div class="mood-field">
+          <div class="mood-head"><span>愉悦度（-1 ~ 1）</span><b class="num">{{ state?.valence ?? '--' }}</b></div>
+          <input type="range" min="-1" max="1" step="0.1" :value="state?.valence ?? 0" @input="vInput = String(($event.target as HTMLInputElement).value)" />
+        </div>
+        <div class="mood-field">
+          <div class="mood-head"><span>活跃度（0 ~ 1）</span><b class="num">{{ state?.energy ?? '--' }}</b></div>
+          <input type="range" min="0" max="1" step="0.1" :value="state?.energy ?? 0" @input="eInput = String(($event.target as HTMLInputElement).value)" />
+        </div>
       </div>
-      <div class="actions">
+      <div class="mood-actions">
         <button class="btn btn-primary" :disabled="!valid || !dirty" @click="save">保存</button>
         <button class="btn btn-secondary" @click="reset">重置</button>
+        <span class="hint">心情由每轮对话自动更新，并随时间向基线（0.0 / 0.5）回归；手动修改立即生效。</span>
       </div>
-      <div class="hint">
-        心情由每轮对话自动更新，并随时间向基线（0.0 / 0.5）回归；手动修改立即生效。心情为机器人全局状态，不区分会话。
+    </section>
+
+    <!-- 做梦状态卡 -->
+    <section class="card reveal" :style="{ '--d': '160ms' }">
+      <div class="card-title-row">
+        <div class="card-title">记忆整理（做梦）</div>
+        <button class="btn btn-primary" :disabled="dreaming" @click="runDream">
+          {{ dreaming ? '整理中…' : '整理一次' }}
+        </button>
       </div>
-    </div>
+      <div class="dream-status">
+        <span class="ds-item">上次整理：<b class="num">{{ lastDreamText(dreamStatus) }}</b></span>
+        <span class="ds-item">备份：<b class="num">{{ dreamStatus?.backups.length ?? 0 }}</b> 份</span>
+        <span class="ds-item">频率：距上次 ≥ 24 小时自动进行</span>
+      </div>
+      <div class="hint">整理前自动备份最近 5 份，LLM 输出经三重校验（覆盖完整/删减限比/失败回滚），任何校验不过该组保持原状。</div>
+    </section>
+
+    <!-- 梦日志卡 -->
+    <section class="card reveal" :style="{ '--d': '240ms' }">
+      <div class="card-title-row">
+        <div class="card-title">梦日志（近 30 次）</div>
+        <button v-if="skippedCount > 0" class="btn btn-link" @click="logExpanded = !logExpanded">
+          {{ logExpanded ? '收起节流行' : `另有 ${skippedCount} 次节流跳过，展开全量` }}
+        </button>
+      </div>
+      <table v-if="visibleLog.length" class="dream-table">
+        <thead>
+          <tr>
+            <th class="th">时间</th><th class="th">会话</th><th class="th">状态</th>
+            <th class="th">保留</th><th class="th">合并</th><th class="th">删除</th><th class="th">摘要</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="(row, i) in visibleLog" :key="row.id" class="tbl-row" :style="{ '--i': i }">
+            <td class="td num">{{ fmtTime(row.created_at) }}</td>
+            <td class="td mono">{{ row.chat_id || '（全局）' }}</td>
+            <td class="td"><span class="chip" :class="DREAM_STATUS[row.status]?.cls ?? 'chip-muted'">{{ DREAM_STATUS[row.status]?.label ?? row.status }}</span></td>
+            <td class="td num">{{ row.kept }}</td>
+            <td class="td num">{{ row.merged }}</td>
+            <td class="td num">{{ row.dropped }}</td>
+            <td class="td detail" :title="row.detail">{{ row.detail || '—' }}</td>
+          </tr>
+        </tbody>
+      </table>
+      <div v-else class="hint">暂无梦日志记录。</div>
+    </section>
   </div>
 </template>
 
 <style scoped>
-.page-title { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
-.rows { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
-.mood-row { display: flex; align-items: center; gap: 12px; }
-.label { font-size: var(--font-13); color: var(--text-2); width: 80px; }
-.value { font-size: 20px; font-family: var(--font-mono); }
-.field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
-.field label { font-size: var(--font-13); color: var(--text-2); }
-.actions { display: flex; gap: 8px; }
-.hint { font-size: var(--font-13); color: var(--text-2); margin-top: 12px; }
+.mood-view { display: flex; flex-direction: column; gap: 12px; }
+.eyebrow { font-size: 11px; font-family: var(--font-mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--text-2); }
+.page-title { font-size: 16px; font-weight: 600; margin: 4px 0 4px; }
+.hint { font-size: 12.5px; color: var(--text-2); line-height: 1.6; }
+.card-title-row { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.card-title { font-size: var(--font-14); font-weight: 600; color: var(--text-1); }
+.card-title-row .btn-primary { margin-left: auto; }
+.mood-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 12px; }
+.mood-field { display: flex; flex-direction: column; gap: 8px; }
+.mood-head { display: flex; justify-content: space-between; font-size: var(--font-13); color: var(--text-2); }
+.mood-head b { font-size: 18px; color: var(--acc); }
+.mood-field input[type='range'] {
+  accent-color: var(--acc);
+  height: 4px;
+}
+.mood-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.dream-status { display: flex; gap: 18px; flex-wrap: wrap; margin-bottom: 8px; }
+.ds-item { font-size: var(--font-13); color: var(--text-2); }
+.ds-item b { font-size: var(--font-14); color: var(--text-1); }
+.dream-table { width: 100%; border-collapse: collapse; }
+.th, .td { padding: 7px 10px; text-align: left; font-size: var(--font-13); border-bottom: 1px solid var(--line); }
+.th { font-size: var(--font-11); color: var(--text-3); letter-spacing: 0.06em; font-weight: 600; }
+.mono { font-family: var(--font-mono); font-size: var(--font-12); }
+.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.detail { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+.chip-muted { color: var(--text-2); border-color: var(--line2); }
+@media (max-width: 980px) { .mood-grid { grid-template-columns: 1fr; } }
 </style>

@@ -278,54 +278,57 @@ onMounted(load)
 </script>
 
 <template>
-  <div>
-    <h1 class="page-title">AI 娘向导</h1>
-
-    <!-- ============ 入口（欢迎页：5 条路线） ============ -->
-    <div v-if="mode === 'welcome' && profile">
+  <div class="wiz">
+    <div class="head">
+      <div class="eyebrow">PERSONA · WIZARD</div>
+      <h1 class="page-title">AI 娘<span class="title-gradient">向导</span></h1>
       <div class="hint">选择一条路线生成人格档案，进入微调层后再预览/保存/应用（应用前请人工审阅，旧卡先备份 .bak）。</div>
+    </div>
 
-      <div class="card">
-        <div class="card-title">路线 1 · 预设卡</div>
-        <div class="preset-row">
-          <button
-            v-for="p in presetItems" :key="p.id"
-            class="btn" :class="{ primary: activePreset === p.preset_persona }"
-            :disabled="loading"
-            @click="onPreset(p.id)"
-          >
-            {{ p.summary || p.id }}
-          </button>
-          <span v-if="presetItems.length === 0 && !loading" class="hint">（无预设目录）</span>
-        </div>
+    <!-- ============ 欢迎页：四张大路线卡 + MBTI 角落 ============ -->
+    <div v-if="mode === 'welcome' && profile">
+      <div class="routes">
+        <section class="kpi spot reveal" :style="{ '--d': '80ms' }" @click="onPreset(activePreset || presetItems[0]?.id)">
+          <div class="route-tag">路线 1 · 预设卡</div>
+          <div class="route-name">{{ activePreset ? presetItems.find((p) => p.id === activePreset)?.summary || activePreset : (presetItems[0]?.summary || presetItems[0]?.id || '载入预设') }}</div>
+          <div class="route-hint">点击载入预设目录中的第一张（共 {{ presetItems.length }} 张）</div>
+        </section>
+        <section class="kpi spot reveal" :style="{ '--d': '160ms' }" @click="mode = 'tune'">
+          <div class="route-tag">路线 2 · 滑条</div>
+          <div class="route-name">直接微调</div>
+          <div class="route-hint">沿用当前档案，五维滑条一步到位</div>
+        </section>
+        <section class="kpi spot reveal" :style="{ '--d': '240ms' }" @click="mode = 'quiz'">
+          <div class="route-tag">路线 3 · 情境问答</div>
+          <div class="route-name">五题二选一</div>
+          <div class="route-hint">零 LLM，答完即填入 Big Five</div>
+        </section>
+        <section class="kpi spot reveal" :style="{ '--d': '320ms' }" @click="mode = 'story'">
+          <div class="route-tag">路线 4 · 故事卡</div>
+          <div class="route-name">讲个故事</div>
+          <div class="route-hint">单次 LLM 推断角色（确认制不落盘）</div>
+        </section>
       </div>
-
-      <div class="card">
-        <div class="card-title">路线 2 · 直接调滑条</div>
-        <button class="btn" :disabled="loading" @click="mode = 'tune'">直接微调（沿用当前档案）</button>
-      </div>
-
-      <div class="card">
-        <div class="card-title">路线 3 · 情境问答（五题，零 LLM）</div>
-        <div class="hint">答五道二选一键入 Big Five 与建议标签，进微调层。</div>
-        <button class="btn" :disabled="loading" @click="mode = 'quiz'">开始问答</button>
-      </div>
-
-      <div class="card story-entry">
-        <div class="card-title">讲个故事（第 5 入口，单次 LLM 生成草稿）</div>
-        <button class="btn" :disabled="loading" @click="mode = 'story'">讲个故事</button>
-      </div>
-
-      <div class="mbti-corner">
+      <div class="mbti-corner reveal" :style="{ '--d': '400ms' }">
         <span class="hint">角落 · MBTI 快速匹配：</span>
         <button class="link" :disabled="loading" @click="mode = 'mbti'">选个 MBTI 类型</button>
       </div>
     </div>
 
+    <!-- ============ 步骤号（非欢迎页） ============ -->
+    <div v-if="mode !== 'welcome'" class="stepbar">
+      <span class="stepnum">STEP {{ mode === 'tune' ? 2 : 1 }}</span>
+      <span class="steplabel">{{
+        mode === 'quiz' ? '情境问答（五题，零 LLM）'
+        : mode === 'mbti' ? 'MBTI 快速匹配（16 型固定映射）'
+        : mode === 'story' ? '故事卡（单次 LLM，确认制不落盘）'
+        : '微调层（滑条 / 标签 / 预览 / 保存 / 应用）'
+      }}</span>
+    </div>
+
     <!-- ============ 路线3 情境问答 ============ -->
-    <div v-if="mode === 'quiz'" class="card">
-      <div class="card-title">情境问答（选一项即可，共 5 题）</div>
-      <div v-for="(q, i) in QUIZ" :key="q.dim" class="q">
+    <div v-if="mode === 'quiz'" class="card reveal">
+      <div class="q" v-for="(q, i) in QUIZ" :key="q.dim">
         <div class="q-title">{{ i + 1 }}. {{ q.label }}</div>
         <div class="q-opts">
           <button
@@ -342,12 +345,11 @@ onMounted(load)
     </div>
 
     <!-- ============ MBTI 角落 ============ -->
-    <div v-if="mode === 'mbti'" class="card">
-      <div class="card-title">选个 MBTI 类型（16 型固定映射，零 LLM）</div>
+    <div v-if="mode === 'mbti'" class="card reveal">
       <div class="mbti-grid">
         <button
           v-for="t in MBTI_TYPES" :key="t"
-          class="opt" :class="{ on: mbtiPick === t }"
+          class="opt mbti-opt" :class="{ on: mbtiPick === t }"
           @click="pickMbti(t)"
         >{{ t }}</button>
       </div>
@@ -362,28 +364,32 @@ onMounted(load)
       </div>
     </div>
 
-    <!-- ============ 故事卡（第 5 入口） ============ -->
-    <div v-if="mode === 'story'" class="card">
-      <div class="card-title">讲个故事（单次 LLM 推断"这样一个角色"，确认制不落盘）</div>
-      <textarea v-model="storyText" class="ta" rows="5" maxlength="500" placeholder="描述一段故事情境（1~500 字）…" :disabled="storyLoading"></textarea>
-      <div class="footer">
-        <span class="len">{{ storyLen }}/500</span>
-        <button class="btn" @click="mode = 'welcome'">返回</button>
-        <button class="btn btn-primary" :disabled="!storyValid || storyLoading" @click="generateStory">
-          {{ storyLoading ? '生成中…' : '生成草稿' }}
-        </button>
+    <!-- ============ 故事卡 ============ -->
+    <div v-if="mode === 'story'" class="card reveal">
+      <div class="card-title">讲个故事（单次 LLM 推断「这样一个角色」，确认制不落盘）</div>
+      <div class="aurora-card">
+        <div class="aurora"><i></i><i></i><i></i><i></i></div>
+        <div class="askbar">
+          <textarea v-model="storyText" rows="4" maxlength="500" placeholder="描述一段故事情境（1~500 字）…" :disabled="storyLoading"></textarea>
+          <div class="askbar-foot">
+            <span class="len">{{ storyLen }}/500</span>
+            <button class="sendbtn" :disabled="!storyValid || storyLoading" :title="storyLoading ? '生成中…' : '生成草稿'" @click="generateStory">
+              <svg viewBox="0 0 24 24" fill="none" width="18" height="18"><path d="M12 19V5m0 0l-6 6m6-6l6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" transform="rotate(180 12 12)"/></svg>
+            </button>
+          </div>
+        </div>
       </div>
 
       <div v-if="storyDraft" class="story-draft">
         <div class="card-title">草稿</div>
         <div class="hint">descriptor_tags</div>
         <div class="tags">
-          <span v-for="(t, i) in storyDraft.descriptor_tags" :key="i" class="tag">{{ t }}</span>
+          <span v-for="(t, i) in storyDraft.descriptor_tags" :key="i" class="tc">{{ t }}</span>
         </div>
         <div class="hint">Big Five（预填滑条）</div>
         <div v-for="d in DIMS" :key="d.key" class="dim-row">
           <span class="dim-label">{{ d.label }}</span>
-          <span class="dim-val">{{ storyDraft.big_five[d.key] }}</span>
+          <span class="dim-val num">{{ storyDraft.big_five[d.key] }}</span>
         </div>
         <div class="hint">persona_card</div>
         <div class="card-field"><span>背景</span>{{ storyDraft.persona_card.backstory }}</div>
@@ -397,9 +403,9 @@ onMounted(load)
       </div>
     </div>
 
-    <!-- ============ 微调层（既有链：滑条 / chips / 预览 / 重生成 / 应用） ============ -->
+    <!-- ============ 微调层 ============ -->
     <div v-if="mode === 'tune' && profile">
-      <div class="card">
+      <div class="card reveal" :style="{ '--d': '80ms' }">
         <div class="card-title">Big Five 滑条</div>
         <div v-for="d in DIMS" :key="d.key" class="dim-row">
           <span class="dim-label">{{ d.label }}</span>
@@ -409,20 +415,20 @@ onMounted(load)
             :data-dim="d.key"
             @input="onDimInput"
           >
-          <span class="dim-val">{{ profile.big_five[d.key] }}</span>
+          <span class="dim-val num">{{ profile.big_five[d.key] }}</span>
         </div>
         <div class="hint">移动滑条实时预览编译产物（下方）。</div>
       </div>
 
-      <div class="card">
+      <div class="card reveal" :style="{ '--d': '160ms' }">
         <div class="card-title">descriptor_tags（建议标签，≤6 项）</div>
         <div class="tags">
-          <span v-for="(t, i) in profile.descriptor_tags" :key="i" class="tag">{{ t }}</span>
+          <span v-for="(t, i) in profile.descriptor_tags" :key="i" class="tc">{{ t }}</span>
           <span v-if="profile.descriptor_tags.length === 0" class="hint">（无标签）</span>
         </div>
       </div>
 
-      <div class="card">
+      <div class="card reveal" :style="{ '--d': '240ms' }">
         <div class="card-title">编译预览</div>
         <pre class="compiled">{{ compiled }}</pre>
         <div class="footer">
@@ -438,48 +444,53 @@ onMounted(load)
 </template>
 
 <style scoped>
-.page-title { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
-.card { margin-bottom: 12px; }
-.hint { font-size: var(--font-13); color: var(--text-2); margin: 8px 0; }
+.wiz { display: flex; flex-direction: column; gap: 12px; }
+.head .eyebrow { font-size: 11px; font-family: var(--font-mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--text-2); }
+.page-title { font-size: 16px; font-weight: 600; margin: 4px 0 4px; }
+.hint { font-size: 12.5px; color: var(--text-2); line-height: 1.6; }
+.card { margin-bottom: 0; }
 .card-title { font-size: var(--font-13); font-weight: 600; color: var(--text-2); margin-bottom: 8px; }
-.preset-row { display: flex; flex-wrap: wrap; gap: 8px; }
-.mbti-corner { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
-.link {
-  background: none; border: none; color: var(--accent); cursor: pointer;
-  font-size: var(--font-13); text-decoration: underline; padding: 0;
-}
-.link:disabled { opacity: .5; cursor: default; }
+.stepbar { display: flex; align-items: center; gap: 10px; }
+.stepnum { font: 600 11px var(--font-mono); letter-spacing: 0.14em; color: var(--acc); background: var(--acc-soft); border-radius: var(--r-pill); padding: 3px 10px; }
+.steplabel { font-size: var(--font-13); color: var(--text-2); }
+/* 欢迎页：四张大路线卡 */
+.routes { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+.routes .kpi { cursor: pointer; }
+.route-tag { font: 600 11px var(--font-mono); letter-spacing: 0.14em; color: var(--text-3); }
+.route-name { font-size: 20px; font-weight: 600; color: var(--text-1); margin: 8px 0 4px; }
+.route-hint { font-size: var(--font-12); color: var(--text-2); }
+.mbti-corner { display: flex; gap: 8px; align-items: center; }
+.link { background: none; border: none; color: var(--acc); cursor: pointer; font-size: var(--font-13); text-decoration: underline; padding: 0; }
+.link:disabled { opacity: 0.5; cursor: default; }
+/* 选项 */
 .opt {
-  border: 1px solid var(--border); background: var(--surface); color: var(--text);
-  border-radius: var(--radius-sm); padding: 6px 10px; cursor: pointer; font-size: 13px;
+  border: 1px solid var(--line); background: var(--bg-glass); color: var(--text-2);
+  border-radius: var(--r-sm); padding: 8px 12px; cursor: pointer; font-size: var(--font-13);
+  transition: background var(--dur) var(--ez), color var(--dur) var(--ez), border-color var(--dur) var(--ez);
 }
-.opt.on { border-color: var(--accent); background: var(--surface-2); }
-.q { padding: 8px 0; border-bottom: 1px solid var(--border); }
-.q-title { font-size: 13px; margin-bottom: 6px; }
+.opt:hover { background: var(--acc-soft); color: var(--text-1); border-color: var(--line2); }
+.opt.on { border-color: var(--acc); background: var(--acc-soft); color: var(--acc); }
+.q { padding: 10px 0; border-bottom: 1px solid var(--line); }
+.q:last-of-type { border-bottom: 0; }
+.q-title { font-size: var(--font-13); font-weight: 600; margin-bottom: 8px; }
 .q-opts { display: flex; flex-wrap: wrap; gap: 8px; }
 .mbti-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 8px; }
+.mbti-opt { text-align: center; font-family: var(--font-mono); }
 .dim-row { display: flex; align-items: center; gap: 12px; padding: 6px 0; }
-.dim-label { width: 56px; font-size: 14px; }
+.dim-label { width: 56px; font-size: var(--font-13); color: var(--text-2); }
 .dim-val { width: 40px; text-align: right; font-size: var(--font-13); color: var(--text-2); }
-.dim-row input[type="range"] { flex: 1; }
+.dim-row input[type="range"] { flex: 1; accent-color: var(--acc); }
 .compiled {
-  background: var(--surface-2); border-radius: 8px; padding: 12px;
+  background: var(--panel2); border-radius: var(--r-md); padding: 12px;
   white-space: pre-wrap; word-break: break-word;
-  font-size: 13px; line-height: 1.6; max-height: 320px; overflow: auto; margin: 0;
+  font: 13px/1.6 var(--font-mono); max-height: 320px; overflow: auto; margin: 0; color: var(--text-1);
 }
 .footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
-.ta {
-  width: 100%; box-sizing: border-box; background: var(--surface-2); color: var(--text);
-  border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px;
-  font-size: 13px; font-family: var(--font-sans); resize: vertical;
-}
-.len { font-size: var(--font-13); color: var(--text-2); margin-right: auto; }
-.story-draft { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 8px; }
+.askbar-foot { display: flex; align-items: center; gap: 10px; padding: 6px 12px 8px; }
+.askbar-foot .len { font: var(--font-11) var(--font-mono); color: var(--t3); margin-right: auto; }
+.story-draft { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-.tag {
-  background: var(--surface-2); border: 1px solid var(--border); border-radius: 11px;
-  padding: 2px 10px; font-size: var(--font-12); color: var(--text-2);
-}
-.card-field { font-size: 13px; color: var(--text); margin-bottom: 6px; }
+.card-field { font-size: var(--font-13); color: var(--text-1); margin-bottom: 6px; }
 .card-field span { color: var(--text-2); margin-right: 8px; }
+@media (max-width: 980px) { .routes { grid-template-columns: 1fr; } .mbti-grid { grid-template-columns: repeat(4, 1fr); } }
 </style>
