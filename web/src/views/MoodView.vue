@@ -19,10 +19,10 @@ const dirty = computed(() => {
   return vInput.value !== String(state.value.valence) || eInput.value !== String(state.value.energy)
 })
 
-// A18：UiSlider（0~100）↔ 心情轴映射（V: -1~1 → 0~100 取 v*100+50；E: 0~1 → e*100）
-const vSlider = computed(() => Math.round((state.value ? state.value.valence : 0) * 100 + 50))
+// A18：UiSlider（0~100）↔ 心情轴映射（V: -1~1 → 0~100 取 v*50+50；E: 0~1 → e*100）
+const vSlider = computed(() => Math.round((state.value ? state.value.valence : 0) * 50 + 50))
 const eSlider = computed(() => Math.round((state.value ? state.value.energy : 0) * 100))
-function onVSlider(v: number) { vInput.value = ((v - 50) / 100).toFixed(1) }
+function onVSlider(v: number) { vInput.value = ((v - 50) / 50).toFixed(1) }
 function onESlider(v: number) { eInput.value = (v / 100).toFixed(1) }
 
 async function load() {
