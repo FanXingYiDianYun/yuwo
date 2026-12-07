@@ -12,13 +12,11 @@ const FALLBACK_MAX_PARTS: usize = 3;
 
 pub fn parse_reply(text: &str) -> Vec<String> {
     // A6：无 "|||" 的长文本回退切分（>60 字）；含 "|||" 或短文走原路径
-    if !text.contains("|||") {
-        let trimmed = text.trim();
-        if trimmed.chars().count() > FALLBACK_MIN_CHARS {
-            if let Some(parts) = fallback_split(trimmed) {
-                return parts;
-            }
-        }
+    let trimmed = text.trim();
+    if !text.contains("|||") && trimmed.chars().count() > FALLBACK_MIN_CHARS
+        && let Some(parts) = fallback_split(trimmed)
+    {
+        return parts;
     }
     let mut out = Vec::new();
     for part in text.split("|||") {
