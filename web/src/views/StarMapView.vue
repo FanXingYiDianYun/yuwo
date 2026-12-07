@@ -1,15 +1,17 @@
 <script setup lang="ts">
-// UI-3b 阶段3 §4.5 星图重制（E24）：光球呼吸（6%）+ 高速粒子流（带拖尾）+ 椭圆轨道环旋转 + 内部闪烁。
-// 背景层 = 全局 FieldBackground 点阵（E1/E12）+ 径向暗角；确定性径向布局；DPR；hidden 暂停；reduced 单帧。
+// UI-3b E24 光球/粒子/轨道 + UI-3c A17 二级探索：
+// 状态机 overview/focus(topicIdx)；点击主题 → 镜头动画 600ms ease（中心移到该节点、scale 1.6）；
+// 该主题 samples（≤8）作为子节点环绕展开（环半径 70~90，淡入 + 从父节点飞出）；父→子细边；
+// 其他主题 alpha 降至 .15；顶部面包屑「记忆中枢 / {label}」+「返回全景」按钮 + Esc + 点空白返回；
+// 子节点点击 → AppDrawer 显示该条全文（来源/时间）；子节点标签截 12 字；帧预算 ≤1500；reduced-motion 直接切换。
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { getMemories, getMemoryGraph, type StarTopic } from '../api'
+import { getMemories, getMemoryGraph, type MemoryItem, type StarTopic } from '../api'
 import AppDrawer from '../components/AppDrawer.vue'
 import UiSelect from '../components/UiSelect.vue'
 
 const router = useRouter()
 
-// 簇色板（回退值与 tokens.css --palette-1..12 同值；mounted 经 getComputedStyle 读主题覆盖）
 const PALETTE_FALLBACK = [
   '#f472b6', '#a78bfa', '#22d3ee', '#fbbf24', '#34d399', '#fb7185',
   '#818cf8', '#2dd4bf', '#f97316', '#e879f9', '#94a3b8', '#facc15',
@@ -35,7 +37,7 @@ const loading = ref(false)
 const chatFilter = ref('')
 const chats = ref<string[]>([])
 const chatCounts = ref<Record<string, number>>({})
-
+const sampleItems = ref<Record<number, MemoryItem[]>>({}) // topicIdx → 该簇记忆条目（用于子节点来源/时间）
 const empty = computed(() => total.value === 0 && !loading.value)
 
 async function loadChats() {
@@ -46,6 +48,16 @@ async function loadChats() {
     for (const m of r.items) { set.add(m.chat_id); counts[m.chat_id] = (counts[m.chat_id] ?? 0) + 1 }
     chats.value = Array.from(set).sort()
     chatCounts.value = counts
+    // 按 sample（content 前 60 字）建立 → 条目索引，供子节点抽屉取来源/时间
+    const idx: Record<number, MemoryItem[]> = {}
+    topics.value.forEach((t, ti) => {
+      idx[ti] = []
+      for (const s of t.samples) {
+        const hit = r.items.find((m) => m.content.slice(0, 60) === s)
+        if (hit) idx[ti].push(hit)
+      }
+    })
+    sampleItems.value = idx
   } catch { /* toast 已提示 */ }
 }
 
@@ -55,6 +67,8 @@ async function load() {
     const g = await getMemoryGraph(12, chatFilter.value || undefined)
     total.value = g.total
     topics.value = g.topics
+    backToOverview()
+    await loadChats()
     recomputeLayout()
     drawStatic()
   } catch { /* toast 已提示 */ } finally {
@@ -64,26 +78,43 @@ async function load() {
 
 // ---------- 抽屉 ----------
 const drawerOpen = ref(false)
-const drawerTopic = ref<StarTopic | null>(null)
 const drawerCenter = ref(false)
+const drawerChild = ref<{ topicIdx: number; sampleIdx: number } | null>(null)
 
-function openTopic(t: StarTopic) {
-  drawerCenter.value = false
-  drawerTopic.value = t
+function openCenter() {
+  drawerCenter.value = true
+  drawerChild.value = null
   drawerOpen.value = true
 }
-function openCenter() {
-  drawerTopic.value = null
-  drawerCenter.value = true
+function openChild(topicIdx: number, sampleIdx: number) {
+  drawerCenter.value = false
+  drawerChild.value = { topicIdx, sampleIdx }
   drawerOpen.value = true
 }
 function closeDrawer() { drawerOpen.value = false }
 function viewInMemory() {
-  // MemoryView 已迁移（UI-3b 阶段3）：跳转三标签记忆页
   closeDrawer()
   router.push('/persona/memory')
 }
 const colorOf = (i: number) => PALETTE[((i % 12) + 12) % 12]
+function childSampleText(): string {
+  if (!drawerChild.value) return ''
+  const t = topics.value[drawerChild.value.topicIdx]
+  return t?.samples[drawerChild.value.sampleIdx] ?? ''
+}
+function childSource(): string {
+  if (!drawerChild.value) return ''
+  const arr = sampleItems.value[drawerChild.value.topicIdx] ?? []
+  return arr[drawerChild.value.sampleIdx]?.chat_id ?? ''
+}
+function childTime(): string {
+  if (!drawerChild.value) return '--'
+  const arr = sampleItems.value[drawerChild.value.topicIdx] ?? []
+  const ts = arr[drawerChild.value.sampleIdx]?.last_hit_at
+  if (!ts) return '--'
+  const d = new Date(ts * 1000)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
 
 // ---------- canvas 几何（确定性径向布局） ----------
 const el = ref<HTMLDivElement | null>(null)
@@ -100,7 +131,6 @@ const reduced =
   !!window.matchMedia &&
   window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
-// 确定性伪随机（整数种子 → [0,1)）
 function hash01(i: number, salt: number): number {
   let h = (i * 374761393 + salt * 668265263) | 0
   h = (h ^ (h >>> 13)) * 1274126177 | 0
@@ -109,13 +139,11 @@ function hash01(i: number, salt: number): number {
 }
 
 interface NodePos { x: number; y: number; r: number; angle: number; phase: number; topic: StarTopic }
-// 内部闪烁粒子：r 1.6~2.4px（§4.5），周期 .9~1.4s 独立相位
 interface NodeSpark { a: number; rad: number; size: number; period: number; phase: number }
-// 边粒子：每边 3~5 颗（§4.5），穿越周期 3~5s，带 8px 拖尾
 interface EdgeParticle { period: number; offset: number }
-// 椭圆轨道环：count ≥ .4*max 节点 1~2 个，角速度 ±.15~.3 rad/s（§4.5）
 interface Ring { radius: number; omega: number; angle0: number; squash: number }
 interface NodeMeta { sparks: NodeSpark[]; edge: EdgeParticle[]; rings: Ring[] }
+interface ChildNode { x: number; y: number; fx: number; fy: number; r: number; topicIdx: number; sampleIdx: number; label: string }
 
 let nodes: NodePos[] = []
 let nodeMeta: NodeMeta[] = []
@@ -125,6 +153,73 @@ let centerRings: Ring[] = []
 let maxCount = 1
 let hoverIdx = -1 // -1 无；-2 中心
 
+// ---------- A17 二级探索状态机 ----------
+type ViewMode = 'overview' | 'focus'
+const viewMode = ref<ViewMode>('overview')
+const focusIdx = ref(-1)
+const focusLabel = ref('')
+let childNodes: ChildNode[] = []
+// 相机（世界坐标 → 屏幕）：cam.x/y = 世界中心，cam.scale = 缩放
+let cam = { x: 0, y: 0, scale: 1 }
+let camFrom = { x: 0, y: 0, scale: 1 }
+let camTo = { x: 0, y: 0, scale: 1 }
+let camAnimStart = 0
+let camAnimating = false
+let camP = 0 // 焦点进度（0 全景 ↔ 1 聚焦）
+
+function buildChildren(ti: number) {
+  const p = nodes[ti]
+  if (!p) { childNodes = []; return }
+  const samples = p.topic.samples.slice(0, 8)
+  childNodes = samples.map((s, k) => {
+    const nc = samples.length
+    const a = -Math.PI / 2 + (k * 2 * Math.PI) / Math.max(1, nc)
+    const ringR = 70 + hash01(ti * 10 + k, 51) * 20 // 70~90
+    return {
+      x: p.x, y: p.y, // 起点 = 父节点（飞出）
+      fx: p.x + Math.cos(a) * ringR,
+      fy: p.y + Math.sin(a) * ringR,
+      r: 6,
+      topicIdx: ti,
+      sampleIdx: k,
+      label: [...s].slice(0, 12).join('') + (s.length > 12 ? '…' : ''),
+    }
+  })
+}
+
+function focusTopic(ti: number) {
+  if (ti < 0 || ti >= nodes.length) return
+  viewMode.value = 'focus'
+  focusIdx.value = ti
+  focusLabel.value = nodes[ti].topic.label
+  buildChildren(ti)
+  startCam({ x: nodes[ti].x, y: nodes[ti].y, scale: 1.6 }, true)
+}
+function backToOverview() {
+  if (viewMode.value === 'overview' && focusIdx.value === -1) return
+  viewMode.value = 'overview'
+  focusIdx.value = -1
+  focusLabel.value = ''
+  childNodes = []
+  startCam({ x: cssW / 2, y: cssH / 2, scale: 1 }, false)
+}
+function startCam(to: { x: number; y: number; scale: number }, isFocus: boolean) {
+  camFrom = { ...cam }
+  camTo = to
+  if (reduced) {
+    cam = { ...to }
+    camP = isFocus ? 1 : 0
+    return
+  }
+  camAnimStart = performance.now()
+  camAnimating = true
+  // camP：focus 0→1；overview 1→0
+  camP = isFocus ? 0 : 1
+}
+function onKey(e: KeyboardEvent) {
+  if (e.key === 'Escape' && viewMode.value === 'focus') backToOverview()
+}
+
 function recomputeLayout() {
   if (!ctx || cssW === 0) return
   const cx = cssW / 2
@@ -133,13 +228,15 @@ function recomputeLayout() {
   const r1 = minWH * 0.22
   const r2 = cssW < 900 ? cssW * 0.40 : minWH * 0.38
   maxCount = topics.value.reduce((a, t) => Math.max(a, t.count), 1)
-  // §4.5：中心 r 30~48
   centerR = Math.min(48, Math.max(30, 30 + 18 * Math.sqrt(total.value / 1000)))
   centerPhase = hash01(0, 31) * Math.PI * 2
   centerRings = [
     { radius: 1.55, omega: 0.2, angle0: 0, squash: 0.45 },
     { radius: 1.95, omega: -0.15, angle0: Math.PI / 3, squash: 0.4 },
   ]
+  cam = { x: cx, y: cy, scale: 1 }
+  camFrom = { ...cam }
+  camTo = { ...cam }
 
   const ts = topics.value
   const n1 = Math.min(6, ts.length)
@@ -147,16 +244,13 @@ function recomputeLayout() {
   const outer = ts.slice(n1)
 
   nodes = []
-  // 内环等角
   inner.forEach((t, k) => {
     const base = -Math.PI / 2 + (k * 2 * Math.PI) / Math.max(1, n1)
-    const jit = (hash01(k, 7) - 0.5) * (8 * Math.PI / 180) // ±4°
+    const jit = (hash01(k, 7) - 0.5) * (8 * Math.PI / 180)
     const ang = base + jit
-    // §4.5：节点 r = 12 + 22·sqrt(count/max)，夹 12~34
     const r = Math.min(34, Math.max(12, 12 + 22 * Math.sqrt(t.count / maxCount)))
     nodes.push({ x: cx + r1 * Math.cos(ang), y: cy + r1 * Math.sin(ang), r, angle: ang, phase: hash01(k, 5) * Math.PI * 2, topic: t })
   })
-  // 外环等角（起点偏移半步）
   outer.forEach((t, k) => {
     const base = -Math.PI / 2 + Math.PI / Math.max(1, outer.length) + (k * 2 * Math.PI) / Math.max(1, outer.length)
     const jit = (hash01(k + 100, 7) - 0.5) * (8 * Math.PI / 180)
@@ -166,22 +260,19 @@ function recomputeLayout() {
   })
 
   nodeMeta = nodes.map((n, i) => {
-    // 内部闪烁：n = 24 + r（§4.5）
     const cnt = Math.round(24 + n.r)
     const sparks: NodeSpark[] = Array.from({ length: cnt }, (_, k) => ({
       a: hash01(i * 128 + k, 21) * Math.PI * 2,
       rad: 0.08 + hash01(i * 128 + k, 22) * 0.88,
-      size: 1.6 + hash01(i * 128 + k, 24) * 0.8, // 1.6~2.4px
-      period: 0.9 + hash01(i * 128 + k, 25) * 0.5, // 0.9~1.4s
+      size: 1.6 + hash01(i * 128 + k, 24) * 0.8,
+      period: 0.9 + hash01(i * 128 + k, 25) * 0.5,
       phase: hash01(i * 128 + k, 23) * Math.PI * 2,
     }))
-    // 边粒子：3~5 颗；穿越周期 3~5s（速度 ≥ 边长/5s）
     const nP = 3 + Math.floor(hash01(i, 41) * 3)
     const edge: EdgeParticle[] = Array.from({ length: nP }, (_, k) => ({
       period: 3 + hash01(i * 8 + k, 42) * 2,
       offset: hash01(i * 8 + k, 43),
     }))
-    // 椭圆轨道环：count ≥ .4·max → 1~2 个，角速度 ±(.15~.3) rad/s
     const rings: Ring[] = []
     if (n.topic.count >= 0.4 * maxCount) {
       const nR = hash01(i, 44) > 0.5 ? 2 : 1
@@ -210,61 +301,129 @@ function resize() {
 // ---------- 绘制 ----------
 function draw(now: number) {
   if (!ctx) return
-  const C = ctx // 非空局部引用（闭包内保留窄化）
+  const C = ctx
   const t = now / 1000
+
+  // 相机插值（600ms ease）
+  if (camAnimating) {
+    const p = Math.min(1, (now - camAnimStart) / 600)
+    const e = 1 - Math.pow(1 - p, 3)
+    cam.x = camFrom.x + (camTo.x - camFrom.x) * e
+    cam.y = camFrom.y + (camTo.y - camFrom.y) * e
+    cam.scale = camFrom.scale + (camTo.scale - camFrom.scale) * e
+    camP = viewMode.value === 'focus' ? e : 1 - e
+    if (p >= 1) camAnimating = false
+  }
+
+  C.setTransform(dpr, 0, 0, dpr, 0, 0)
   C.clearRect(0, 0, cssW, cssH)
-  const cx = cssW / 2
-  const cy = cssH / 2
+  // 相机变换：世界 → 屏幕
+  C.translate(cssW / 2, cssH / 2)
+  C.scale(cam.scale, cam.scale)
+  C.translate(-cam.x, -cam.y)
 
-  // 边：中心 → 主题（渐变线 + 3~5 高速粒子 + 8px 拖尾）
-  nodes.forEach((n, i) => {
-    const col = colorOf(n.topic.color_index)
-    const grad = C.createLinearGradient(cx, cy, n.x, n.y)
-    grad.addColorStop(0, hexA(col, 0.35))
-    grad.addColorStop(1, hexA(col, 0.08))
-    C.strokeStyle = grad
-    C.lineWidth = 1
+  const focused = viewMode.value === 'focus' && focusIdx.value >= 0
+  const dimAlpha = focused ? 0.15 : 1
+
+  // 中心金球 + 双轨道环（overview 中心 / focus 时作为父节点背景）
+  {
+    const cx0 = cssW / 2
+    const cy0 = cssH / 2
+    const breath = reduced ? 1 : 1 + 0.06 * Math.sin(t * 1.2 + centerPhase)
+    const rr = centerR * breath
+    const ca = focused ? 0.15 : 1
+    C.save()
+    C.globalAlpha = ca
+    C.shadowBlur = rr * 1.8 * (reduced ? 1 : 1 + 0.25 * Math.sin(t * 1.2 + centerPhase))
+    C.shadowColor = GOLD
+    const cg = C.createRadialGradient(cx0, cy0, 0, cx0, cy0, rr)
+    cg.addColorStop(0, hexA('#ffffff', 0.95))
+    cg.addColorStop(0.3, hexA(GOLD, 0.9))
+    cg.addColorStop(0.7, hexA(GOLD, 0.3))
+    cg.addColorStop(1, hexA(GOLD, 0))
+    C.fillStyle = cg
     C.beginPath()
-    C.moveTo(cx, cy)
-    C.lineTo(n.x, n.y)
-    C.stroke()
-    if (!reduced) {
-      const dx = n.x - cx
-      const dy = n.y - cy
-      const len = Math.hypot(dx, dy) || 1
-      const ux = dx / len
-      const uy = dy / len
-      for (const ep of nodeMeta[i].edge) {
-        const prog = ((t / ep.period + ep.offset) % 1)
-        const px = cx + dx * prog
-        const py = cy + dy * prog
-        // 8px 拖尾（渐变线段，尾端透明）
-        const tg = C.createLinearGradient(px - ux * 8, py - uy * 8, px, py)
-        tg.addColorStop(0, hexA(col, 0))
-        tg.addColorStop(1, hexA(col, 0.55))
-        C.strokeStyle = tg
-        C.lineWidth = 1.6
-        C.beginPath()
-        C.moveTo(px - ux * 8, py - uy * 8)
-        C.lineTo(px, py)
-        C.stroke()
-        C.fillStyle = col
-        C.beginPath()
-        C.arc(px, py, 2, 0, Math.PI * 2)
-        C.fill()
-      }
+    C.arc(cx0, cy0, rr, 0, Math.PI * 2)
+    C.fill()
+    C.restore()
+    for (const ring of centerRings) {
+      const a = reduced ? ring.angle0 : ring.angle0 + t * ring.omega
+      C.strokeStyle = hexA(GOLD, 0.22 * ca)
       C.lineWidth = 1
+      C.beginPath()
+      C.ellipse(cx0, cy0, rr * ring.radius, rr * ring.radius * ring.squash, a, 0, Math.PI * 2)
+      C.stroke()
     }
-  })
+    // 中心标签（overview 才显）
+    if (!focused) {
+      C.textAlign = 'center'
+      C.textBaseline = 'top'
+      const labelY = cy0 + centerR + 12
+      C.font = '600 16px sans-serif'
+      C.strokeStyle = hexA(INK, 0.9)
+      C.lineWidth = 3
+      C.strokeText('记忆中枢', cx0, labelY)
+      C.fillStyle = GOLD
+      C.fillText('记忆中枢', cx0, labelY)
+      C.font = '12px monospace'
+      C.fillStyle = TEXT2
+      C.fillText(`${total.value.toLocaleString('zh-CN')} 条记忆`, cx0, labelY + 22)
+    }
+  }
 
-  // 节点：光球 + 呼吸（r ×(1+.06·sin(1.2t+φ))；shadowBlur = r·1.8 ×(1+.25·sin)）
+  // 主题节点
   nodes.forEach((n, i) => {
     const col = colorOf(n.topic.color_index)
+    const isFocus = i === focusIdx.value
     const isHover = i === hoverIdx
+    const nodeAlpha = focused ? (isFocus ? 1 : dimAlpha) : 1
+    // 中心→主题 边（focus 时仅画聚焦主题那条，其余淡出）
+    if (!focused || isFocus) {
+      const cx0 = cssW / 2
+      const cy0 = cssH / 2
+      const ea = isFocus ? 1 : dimAlpha
+      const grad = C.createLinearGradient(cx0, cy0, n.x, n.y)
+      grad.addColorStop(0, hexA(col, 0.35 * ea))
+      grad.addColorStop(1, hexA(col, 0.08 * ea))
+      C.strokeStyle = grad
+      C.lineWidth = 1
+      C.beginPath()
+      C.moveTo(cx0, cy0)
+      C.lineTo(n.x, n.y)
+      C.stroke()
+      if (!reduced && isFocus) {
+        const dx = n.x - cx0
+        const dy = n.y - cy0
+        const len = Math.hypot(dx, dy) || 1
+        const ux = dx / len
+        const uy = dy / len
+        for (const ep of nodeMeta[i].edge) {
+          const prog = ((t / ep.period + ep.offset) % 1)
+          const px = cx0 + dx * prog
+          const py = cy0 + dy * prog
+          const tg = C.createLinearGradient(px - ux * 8, py - uy * 8, px, py)
+          tg.addColorStop(0, hexA(col, 0))
+          tg.addColorStop(1, hexA(col, 0.55))
+          C.strokeStyle = tg
+          C.lineWidth = 1.6
+          C.beginPath()
+          C.moveTo(px - ux * 8, py - uy * 8)
+          C.lineTo(px, py)
+          C.stroke()
+          C.fillStyle = col
+          C.beginPath()
+          C.arc(px, py, 2, 0, Math.PI * 2)
+          C.fill()
+        }
+        C.lineWidth = 1
+      }
+    }
+    // 光球 + 呼吸
     const breath = reduced ? 1 : 1 + 0.06 * Math.sin(t * 1.2 + n.phase)
     const rr = n.r * breath
     const blur = n.r * 1.8 * (reduced ? 1 : 1 + 0.25 * Math.sin(t * 1.2 + n.phase)) * (isHover ? 1.6 : 1)
     C.save()
+    C.globalAlpha = nodeAlpha
     C.shadowBlur = blur
     C.shadowColor = col
     const g = C.createRadialGradient(n.x, n.y, 0, n.x, n.y, rr)
@@ -277,19 +436,17 @@ function draw(now: number) {
     C.arc(n.x, n.y, rr, 0, Math.PI * 2)
     C.fill()
     C.restore()
-
-    // 椭圆轨道环（旋转：每环角速度 ±.15~.3 rad/s）
+    // 椭圆轨道环
     for (const ring of nodeMeta[i].rings) {
       const a = reduced ? ring.angle0 : ring.angle0 + t * ring.omega
-      C.strokeStyle = hexA(col, 0.22)
+      C.strokeStyle = hexA(col, 0.22 * nodeAlpha)
       C.lineWidth = 1
       C.beginPath()
       C.ellipse(n.x, n.y, rr * ring.radius, rr * ring.radius * ring.squash, a, 0, Math.PI * 2)
       C.stroke()
     }
-
-    // 内部闪烁粒子（n = 24 + r；alpha .3~1 正弦，周期 .9~1.4s）
-    if (!reduced) {
+    // 内部闪烁
+    if (!reduced && !focused) {
       for (const sp of nodeMeta[i].sparks) {
         const alpha = 0.3 + 0.7 * (0.5 + 0.5 * Math.sin((Math.PI * 2 * t) / sp.period + sp.phase))
         C.globalAlpha = alpha
@@ -300,52 +457,8 @@ function draw(now: number) {
       }
       C.globalAlpha = 1
     }
-  })
-
-  // 中心金球（30~48 + 双椭圆轨道环 + 呼吸）
-  {
-    const breath = reduced ? 1 : 1 + 0.06 * Math.sin(t * 1.2 + centerPhase)
-    const rr = centerR * breath
-    C.save()
-    C.shadowBlur = rr * 1.8 * (reduced ? 1 : 1 + 0.25 * Math.sin(t * 1.2 + centerPhase))
-    C.shadowColor = GOLD
-    const cg = C.createRadialGradient(cx, cy, 0, cx, cy, rr)
-    cg.addColorStop(0, hexA('#ffffff', 0.95))
-    cg.addColorStop(0.3, hexA(GOLD, 0.9))
-    cg.addColorStop(0.7, hexA(GOLD, 0.3))
-    cg.addColorStop(1, hexA(GOLD, 0))
-    C.fillStyle = cg
-    C.beginPath()
-    C.arc(cx, cy, rr, 0, Math.PI * 2)
-    C.fill()
-    C.restore()
-    for (const ring of centerRings) {
-      const a = reduced ? ring.angle0 : ring.angle0 + t * ring.omega
-      C.strokeStyle = hexA(GOLD, 0.22)
-      C.lineWidth = 1
-      C.beginPath()
-      C.ellipse(cx, cy, rr * ring.radius, rr * ring.radius * ring.squash, a, 0, Math.PI * 2)
-      C.stroke()
-    }
-  }
-
-  // 中心标签
-  C.textAlign = 'center'
-  C.textBaseline = 'top'
-  const labelY = cy + centerR + 12
-  C.font = '600 16px sans-serif'
-  C.strokeStyle = hexA(INK, 0.9)
-  C.lineWidth = 3
-  C.strokeText('记忆中枢', cx, labelY)
-  C.fillStyle = GOLD
-  C.fillText('记忆中枢', cx, labelY)
-  C.font = '12px monospace'
-  C.fillStyle = TEXT2
-  C.fillText(`${total.value.toLocaleString('zh-CN')} 条记忆`, cx, labelY + 22)
-
-  // 主题标签（节点外侧 13px/500 簇色 + mono count；hover 14px；深色描边晕）
-  nodes.forEach((n, i) => {
-    const col = colorOf(n.topic.color_index)
+    // 主题标签
+    const col2 = col
     const cosA = Math.cos(n.angle)
     let align: CanvasTextAlign = 'center'
     let lx = n.x
@@ -353,7 +466,7 @@ function draw(now: number) {
     else if (cosA < -0.2) { align = 'right'; lx = n.x - n.r - 10 }
     else { lx = n.x }
     const ly = n.y + (cosA > 0.2 || cosA < -0.2 ? 4 : (Math.sin(n.angle) > 0 ? n.r + 8 : -n.r - 20))
-    const size = i === hoverIdx ? 14 : 13
+    const size = isHover ? 14 : 13
     C.textBaseline = 'middle'
     const label = n.topic.label
     const cntStr = ` · ${n.topic.count.toLocaleString('zh-CN')}`
@@ -366,26 +479,71 @@ function draw(now: number) {
     if (align === 'center') x0 = lx - total2 / 2
     else if (align === 'right') x0 = lx - total2
     C.textAlign = 'left'
+    C.globalAlpha = nodeAlpha
     C.font = `500 ${size}px sans-serif`
     C.strokeStyle = hexA(INK, 0.9)
     C.lineWidth = 3
     C.strokeText(label, x0, ly)
     C.font = `${size}px monospace`
     C.strokeText(cntStr, x0 + wLabel, ly)
-    C.fillStyle = col
+    C.fillStyle = col2
     C.font = `500 ${size}px sans-serif`
     C.fillText(label, x0, ly)
     C.fillStyle = TEXT2
     C.font = `${size}px monospace`
     C.fillText(cntStr, x0 + wLabel, ly)
+    C.globalAlpha = 1
+
+    // A17 子节点（聚焦主题 samples 环绕展开，淡入 + 从父节点飞出）
+    if (isFocus && childNodes.length) {
+      const parent = n
+      childNodes.forEach((cn, k) => {
+        // 飞出插值
+        const cx = parent.x + (cn.fx - parent.x) * camP
+        const cy = parent.y + (cn.fy - parent.y) * camP
+        // 父→子 细边
+        C.strokeStyle = hexA(col, 0.3 * camP)
+        C.lineWidth = 1
+        C.beginPath()
+        C.moveTo(parent.x, parent.y)
+        C.lineTo(cx, cy)
+        C.stroke()
+        // 子节点光球
+        C.save()
+        C.globalAlpha = camP
+        C.shadowBlur = cn.r * 2
+        C.shadowColor = col
+        const cg = C.createRadialGradient(cx, cy, 0, cx, cy, cn.r + 3)
+        cg.addColorStop(0, hexA('#ffffff', 0.9))
+        cg.addColorStop(0.4, hexA(col, 0.85))
+        cg.addColorStop(1, hexA(col, 0))
+        C.fillStyle = cg
+        C.beginPath()
+        C.arc(cx, cy, cn.r + 3, 0, Math.PI * 2)
+        C.fill()
+        C.restore()
+        // 子节点标签（截 12 字）
+        C.globalAlpha = camP
+        C.font = `500 12px sans-serif`
+        C.textAlign = 'left'
+        C.textBaseline = 'middle'
+        C.strokeStyle = hexA(INK, 0.9)
+        C.lineWidth = 3
+        C.strokeText(cn.label, cx + cn.r + 5, cy)
+        C.fillStyle = col
+        C.fillText(cn.label, cx + cn.r + 5, cy)
+        C.globalAlpha = 1
+        // 命中用：缓存子节点当前位置
+        childNodes[k].x = cx
+        childNodes[k].y = cy
+      })
+    }
   })
 
-  // U3b-4 交付自证：帧计数（探针）
   ;(window as unknown as Record<string, number>).__smFrames =
     ((window as unknown as Record<string, number>).__smFrames ?? 0) + 1
 }
 
-// 十六进制色 + alpha → rgba()
 function hexA(hex: string, a: number): string {
   if (hex.startsWith('rgb')) return hex.replace(/rgba?\(([^)]+)\)/, (_m, p) => {
     const parts = p.split(',').map((x: string) => x.trim())
@@ -402,7 +560,7 @@ function hexA(hex: string, a: number): string {
 function drawStatic() { draw(performance.now()) }
 
 function loop(now: number) {
-  if (reduced) { drawStatic(); return } // 单帧静态，不循环
+  if (reduced) { drawStatic(); return }
   if (!document.hidden) draw(now)
   raf = requestAnimationFrame(loop)
 }
@@ -411,32 +569,51 @@ function onVisibility() {
   else if (!reduced) raf = requestAnimationFrame(loop)
 }
 
-// 命中测试（canvas 坐标）
-function hitTest(e: MouseEvent): number {
-  if (!canvas) return -1
+// ---------- 命中测试（屏幕坐标 → 世界坐标） ----------
+function screenToWorld(sx: number, sy: number) {
+  return { x: (sx - cssW / 2) / cam.scale + cam.x, y: (sy - cssH / 2) / cam.scale + cam.y }
+}
+type Hit = { type: 'child'; idx: number } | { type: 'node'; idx: number } | { type: 'center' } | { type: 'blank' }
+function hitTest(e: MouseEvent): Hit {
+  if (!canvas) return { type: 'blank' }
   const rect = canvas.getBoundingClientRect()
-  const x = e.clientX - rect.left
-  const y = e.clientY - rect.top
+  const sx = e.clientX - rect.left
+  const sy = e.clientY - rect.top
+  const w = screenToWorld(sx, sy)
+  // 子节点（仅聚焦时）
+  if (viewMode.value === 'focus') {
+    for (let i = 0; i < childNodes.length; i++) {
+      const c = childNodes[i]
+      if (Math.hypot(w.x - c.x, w.y - c.y) <= c.r + 8) return { type: 'child', idx: i }
+    }
+  }
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i]
-    if (Math.hypot(x - n.x, y - n.y) <= n.r + 6) return i
+    if (Math.hypot(w.x - n.x, w.y - n.y) <= n.r + 6) return { type: 'node', idx: i }
   }
-  if (Math.hypot(x - cssW / 2, y - cssH / 2) <= centerR + 6) return -2
-  return -1
+  if (viewMode.value === 'overview') {
+    if (Math.hypot(w.x - cssW / 2, w.y - cssH / 2) <= centerR + 6) return { type: 'center' }
+  }
+  return { type: 'blank' }
 }
 function onMove(e: MouseEvent) {
-  const idx = hitTest(e)
+  const hit = hitTest(e)
+  const idx = hit.type === 'node' ? hit.idx : -1
   if (idx !== hoverIdx) {
     hoverIdx = idx
-    if (canvas) canvas.style.cursor = idx === -1 ? 'default' : 'pointer'
+    if (canvas) canvas.style.cursor = idx === -1 && hit.type !== 'child' ? 'default' : 'pointer'
     if (reduced) drawStatic()
   }
 }
 function onClick(e: MouseEvent) {
-  const idx = hitTest(e)
-  if (idx >= 0) openTopic(nodes[idx].topic)
-  else if (idx === -2) openCenter()
-  else closeDrawer()
+  const hit = hitTest(e)
+  if (hit.type === 'child') openChild(hit.idx >= 0 ? childNodes[hit.idx].topicIdx : 0, hit.idx)
+  else if (hit.type === 'node') focusTopic(hit.idx)
+  else if (hit.type === 'center') openCenter()
+  else {
+    if (viewMode.value === 'focus') backToOverview()
+    else closeDrawer()
+  }
 }
 
 function onFilter() { load() }
@@ -453,6 +630,7 @@ onMounted(async () => {
   canvas.addEventListener('mousemove', onMove)
   canvas.addEventListener('click', onClick)
   document.addEventListener('visibilitychange', onVisibility)
+  window.addEventListener('keydown', onKey)
   await loadChats()
   await load()
   raf = requestAnimationFrame(loop)
@@ -461,6 +639,7 @@ onUnmounted(() => {
   cancelAnimationFrame(raf)
   ro?.disconnect()
   document.removeEventListener('visibilitychange', onVisibility)
+  window.removeEventListener('keydown', onKey)
   if (canvas) {
     canvas.removeEventListener('mousemove', onMove)
     canvas.removeEventListener('click', onClick)
@@ -475,7 +654,7 @@ onUnmounted(() => {
     <div class="head">
       <div class="eyebrow">MEMORY · CONSTELLATION</div>
       <h1 class="page-title">记忆星图</h1>
-      <div class="hint">每个光点是一个主题，大小 = 记忆条数；点击查看该主题的记忆片段。</div>
+      <div class="hint">每个光点是一个主题，大小 = 记忆条数；点击主题放大看记忆片段，再点子节点看全文。</div>
     </div>
 
     <div class="toolbar">
@@ -489,30 +668,36 @@ onUnmounted(() => {
       <span class="count">{{ loading ? '加载中…' : `${total} 条记忆 · ${topics.length} 个主题` }}</span>
     </div>
 
+    <!-- A17 面包屑（聚焦时） -->
+    <div v-if="viewMode === 'focus'" class="focus-bar">
+      <span class="crumb">记忆中枢 <i>/</i> <b>{{ focusLabel }}</b></span>
+      <button class="btn btn-secondary back" @click="backToOverview">返回全景</button>
+    </div>
+
     <div class="stage">
       <div ref="el" class="canvas-wrap"></div>
       <div v-if="empty" class="empty">还没有记忆，和机器人聊几句再来</div>
     </div>
 
     <AppDrawer :open="drawerOpen" @close="closeDrawer">
-      <div v-if="drawerTopic" class="drawer-body">
-        <div class="eyebrow">THEME</div>
-        <h2 class="d-title" :style="{ color: colorOf(drawerTopic.color_index) }">
-          {{ drawerTopic.label }} · {{ drawerTopic.count.toLocaleString('zh-CN') }}
+      <!-- 子节点抽屉：单条全文 + 来源 + 时间 -->
+      <div v-if="drawerChild" class="drawer-body">
+        <div class="eyebrow">MEMORY · SINGLE</div>
+        <h2 class="d-title" :style="{ color: colorOf(topics[drawerChild.topicIdx]?.color_index ?? 0) }">
+          {{ topics[drawerChild.topicIdx]?.label }} · 片段
         </h2>
-        <div class="hint">来源会话</div>
-        <div class="d-chips">
-          <span v-for="c in drawerTopic.chats" :key="c" class="tc">{{ c }}</span>
+        <div class="single-text">{{ childSampleText() }}</div>
+        <div class="hint">来源 / 时间</div>
+        <div class="d-meta">
+          <span class="tc">{{ childSource() || '（会话）' }}</span>
+          <span class="d-time">{{ childTime() }}</span>
         </div>
-        <div class="hint">记忆片段</div>
-        <ul class="d-samples">
-          <li v-for="(s, i) in drawerTopic.samples" :key="i">{{ s }}</li>
-        </ul>
         <div class="d-foot">
           <button class="btn btn-primary" @click="viewInMemory">在记忆中查看</button>
         </div>
       </div>
 
+      <!-- 中心抽屉 -->
       <div v-else-if="drawerCenter" class="drawer-body">
         <div class="eyebrow">HUB</div>
         <h2 class="d-title d-title-gold">记忆中枢 · {{ total.toLocaleString('zh-CN') }}</h2>
@@ -536,8 +721,25 @@ onUnmounted(() => {
 .toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
 .toolbar .sel { width: 220px; }
 .count { font-size: var(--font-13); color: var(--text-2); }
+/* A17 面包屑栏 */
+.focus-bar {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 8px;
+  animation: rise 0.4s var(--ez);
+}
+.crumb {
+  font-size: var(--font-13);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+}
+.crumb i { font-style: normal; color: var(--text-3); margin: 0 4px; }
+.crumb b { color: var(--acc); font-weight: 600; }
+.back { margin-left: auto; }
 .stage { position: relative; flex: 1; min-height: 520px; }
-/* §4.5 背景层：全局点阵（FieldBackground E1/E12）透入 + 径向暗角 */
 .canvas-wrap {
   position: absolute;
   inset: 0;
@@ -570,5 +772,17 @@ onUnmounted(() => {
 }
 .d-samples li .cc-chat { color: var(--text-2); }
 .d-samples li .cc-num { float: right; font-family: var(--font-mono); color: var(--accent); }
+.single-text {
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 10px;
+  font-size: var(--font-14);
+  line-height: 1.7;
+  color: var(--text-1);
+  margin-bottom: 12px;
+}
+.d-meta { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
+.d-time { font: var(--font-12) var(--font-mono); color: var(--text-3); }
 .d-foot { margin-top: 16px; display: flex; justify-content: flex-end; }
 </style>

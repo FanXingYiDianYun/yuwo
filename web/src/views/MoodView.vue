@@ -1,9 +1,11 @@
 <script setup lang="ts">
 // UI-3b 阶段3 §4.2：记忆与做梦页——心情卡（V/E 滑条+手动+重置）
 // + 做梦状态卡（status/频率/手动触发）+ 梦日志卡（默认 done/rejected/error + 聚合行可展开全量）。
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { getDreamLog, getDreamStatus, getMood, putMood, resetMood, runMemoryDream, type DreamLogRow, type DreamStatus, type MoodState } from '../api'
 import { toast } from '../components/toast'
+import UiSlider from '../components/UiSlider.vue'
+import { usePolling } from '../composables/usePolling'
 
 // ---------- 心情 ----------
 const state = ref<MoodState | null>(null)
@@ -12,15 +14,16 @@ const eInput = ref('')
 
 const vNum = computed(() => parseFloat(vInput.value))
 const eNum = computed(() => parseFloat(eInput.value))
-const valid = computed(
-  () =>
-    !Number.isNaN(vNum.value) && !Number.isNaN(eNum.value) &&
-    vNum.value >= -1 && vNum.value <= 1 && eNum.value >= 0 && eNum.value <= 1,
-)
 const dirty = computed(() => {
   if (!state.value) return false
   return vInput.value !== String(state.value.valence) || eInput.value !== String(state.value.energy)
 })
+
+// A18：UiSlider（0~100）↔ 心情轴映射（V: -1~1 → 0~100 取 v*100+50；E: 0~1 → e*100）
+const vSlider = computed(() => Math.round((state.value ? state.value.valence : 0) * 100 + 50))
+const eSlider = computed(() => Math.round((state.value ? state.value.energy : 0) * 100))
+function onVSlider(v: number) { vInput.value = ((v - 50) / 100).toFixed(1) }
+function onESlider(v: number) { eInput.value = (v / 100).toFixed(1) }
 
 async function load() {
   try {
@@ -106,9 +109,49 @@ function fmtTime(ts: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+// A15：心情 15s + 做梦状态 15s 轮询（document.hidden 暂停）+ 更新于 + 手动刷新
+const updatedAt = ref('')
+const refreshing = ref(false)
+function markUpdated() {
+  updatedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
+}
+async function pollMood() {
+  try {
+    state.value = await getMood()
+    // 仅空闲时同步输入框（避免打断拖动）
+    if (!dirty.value) {
+      vInput.value = String(state.value.valence)
+      eInput.value = String(state.value.energy)
+    }
+  } catch { /* 保留旧数据 */ }
+  markUpdated()
+}
+async function pollDream() {
+  try {
+    const st = await getDreamStatus()
+    dreamStatus.value = st
+  } catch { /* 保留旧数据 */ }
+}
+async function refreshAll() {
+  refreshing.value = true
+  try {
+    await Promise.all([pollMood(), loadDream()])
+  } finally {
+    refreshing.value = false
+  }
+}
+const moodPoller = usePolling(pollMood, 15000)
+const dreamPoller = usePolling(() => pollDream(), 15000)
+
 onMounted(() => {
   load()
   loadDream()
+  moodPoller.start()
+  dreamPoller.start()
+})
+onUnmounted(() => {
+  moodPoller.stop()
+  dreamPoller.stop()
 })
 </script>
 
@@ -118,6 +161,12 @@ onMounted(() => {
       <div class="eyebrow">MOOD · DREAM</div>
       <h1 class="page-title">记忆与做梦</h1>
       <div class="hint">心情为机器人全局状态，不区分会话；做梦 = 记忆整理（24h 节流，启动时自动）。</div>
+      <div class="mood-live">
+        <span v-if="updatedAt" class="upd">更新于 {{ updatedAt }}</span>
+        <button class="btn btn-secondary" :disabled="refreshing" @click="refreshAll">
+          {{ refreshing ? '刷新中…' : '刷新' }}
+        </button>
+      </div>
     </div>
 
     <!-- 心情卡 -->
@@ -128,16 +177,16 @@ onMounted(() => {
       </div>
       <div class="mood-grid">
         <div class="mood-field">
-          <div class="mood-head"><span>愉悦度（-1 ~ 1）</span><b class="num">{{ state?.valence ?? '--' }}</b></div>
-          <input type="range" min="-1" max="1" step="0.1" :value="state?.valence ?? 0" @input="vInput = String(($event.target as HTMLInputElement).value)" />
+          <div class="mood-head"><span>愉悦度（-1 ~ 1）</span><b class="num">{{ vInput }}</b></div>
+          <UiSlider :model-value="vSlider" min-label="消极" max-label="积极" @update:model-value="onVSlider" />
         </div>
         <div class="mood-field">
-          <div class="mood-head"><span>活跃度（0 ~ 1）</span><b class="num">{{ state?.energy ?? '--' }}</b></div>
-          <input type="range" min="0" max="1" step="0.1" :value="state?.energy ?? 0" @input="eInput = String(($event.target as HTMLInputElement).value)" />
+          <div class="mood-head"><span>活跃度（0 ~ 1）</span><b class="num">{{ eInput }}</b></div>
+          <UiSlider :model-value="eSlider" min-label="低" max-label="高" @update:model-value="onESlider" />
         </div>
       </div>
       <div class="mood-actions">
-        <button class="btn btn-primary" :disabled="!valid || !dirty" @click="save">保存</button>
+        <button class="btn btn-primary" :disabled="!dirty" @click="save">保存</button>
         <button class="btn btn-secondary" @click="reset">重置</button>
         <span class="hint">心情由每轮对话自动更新，并随时间向基线（0.0 / 0.5）回归；手动修改立即生效。</span>
       </div>

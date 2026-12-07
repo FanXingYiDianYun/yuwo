@@ -156,14 +156,32 @@ async fn async_main(env_cfg: config::Config, store: Arc<store::ConfigRepo>) {
     // HTTP 面板（静态目录锚定：env 优先，其次 current_exe 上溯，最后相对 cwd）
     let web_dist = web::resolve_web_dir(std::env::var("YUWO_WEB_DIR").ok().as_deref());
     let app = web::router(Arc::clone(&state), web_dist);
-    let listener = match tokio::net::TcpListener::bind(&state.cfg.read().await.listen_addr).await {
+    // UI-3c A16 端口/绑定解耦：
+    //   YUWO_BIND 控制 host（默认 127.0.0.1；0.0.0.0 = 监听所有网卡，远程访问由 owner 验收）
+    //   YUWO_PORT 控制端口（默认沿用 config.json/YUWO_LISTEN 的 listen_addr；设 "0" = 随机端口）
+    // 未设 YUWO_BIND/YUWO_PORT 时完全回退既有 listen_addr（config.json 优先、YUWO_LISTEN、默认 127.0.0.1:8787）。
+    let host = std::env::var("YUWO_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = std::env::var("YUWO_PORT").unwrap_or_default();
+    let listen_addr: String = if port.is_empty() {
+        state.cfg.read().await.listen_addr.clone()
+    } else {
+        format!("{host}:{port}") // port=="0" → "{host}:0" 随机端口
+    };
+    let listener = match tokio::net::TcpListener::bind(&listen_addr).await {
         Ok(l) => l,
         Err(e) => {
-            tracing::error!("监听失败: {e}");
+            tracing::error!(
+                "监听失败: {e}（提示：端口被占用时可设 YUWO_PORT=0 随机端口，或 YUWO_PORT=<空闲端口> 换端口；远程访问另设 YUWO_BIND=0.0.0.0）"
+            );
             return;
         }
     };
-    tracing::info!("面板监听 http://{}", state.cfg.read().await.listen_addr);
+    // 端口 0 时 local_addr 返回实际分配端口 → 打印真实可访问 URL
+    let actual = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| listen_addr.clone());
+    tracing::info!("面板监听 http://{actual}");
     let _ = axum::serve(listener, app).await;
 }
 

@@ -7,6 +7,7 @@ import { LineChart, PieChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, LegendComponent, MarkPointComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import AnimatedNumber from '../components/AnimatedNumber.vue'
+import { usePolling } from '../composables/usePolling'
 import {
   getTokensSummary, getMetrics, getState,
   type TokenSummary, type MetricsView, type AppState,
@@ -56,7 +57,6 @@ const sparkEl = ref<HTMLElement | null>(null)
 let tokenChart: echarts.ECharts | null = null
 let callerChart: echarts.ECharts | null = null
 let sparkChart: echarts.ECharts | null = null
-let timer: ReturnType<typeof setInterval> | null = null
 let ro: ResizeObserver | null = null
 
 const rssMB = computed(() => (metrics.value ? metrics.value.rss_kb / 1024 : 0))
@@ -249,6 +249,35 @@ async function pollState() {
   } catch { /* 保留旧数据 */ }
 }
 
+// A15 实时刷新：state/metrics 10s 轮询（document.hidden 暂停）+ 「更新于」时间戳 + 手动刷新
+const updatedAt = ref('')
+const refreshing = ref(false)
+function markUpdated() {
+  updatedAt.value = new Date().toLocaleTimeString('zh-CN', {
+    hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
+  })
+}
+async function pollLive() {
+  const [m, s] = await Promise.all([getMetrics().catch(() => null), getState().catch(() => null)])
+  if (m) {
+    metrics.value = m
+    uptimeSecs.value = m.uptime_secs
+    rssSamples.value = [...rssSamples.value, m.rss_kb].slice(-60)
+    renderSpark()
+  }
+  if (s) state.value = s
+  markUpdated()
+}
+async function refreshAll() {
+  refreshing.value = true
+  try {
+    await Promise.all([pollSummary(), pollLive()])
+  } finally {
+    refreshing.value = false
+  }
+}
+const poller = usePolling(pollLive, 10000)
+
 function resizeAll() {
   tokenChart?.resize()
   callerChart?.resize()
@@ -259,14 +288,14 @@ onMounted(async () => {
   if (callerEl.value) callerChart = echarts.init(callerEl.value)
   if (sparkEl.value) sparkChart = echarts.init(sparkEl.value)
   await Promise.all([pollSummary(), pollMetrics(), pollState()])
+  markUpdated()
   renderSpark()
-  // 资源曲线 + ticker 10s 轮询；token/state 同步
-  timer = setInterval(() => { pollMetrics(); pollState() }, 10000)
+  poller.start()
   ro = new ResizeObserver(resizeAll)
   for (const el of [tokenEl, callerEl, sparkEl]) if (el.value) ro.observe(el.value)
 })
 onUnmounted(() => {
-  if (timer) clearInterval(timer)
+  poller.stop()
   ro?.disconnect()
   tokenChart?.dispose()
   callerChart?.dispose()
@@ -276,7 +305,15 @@ onUnmounted(() => {
 
 <template>
   <div class="dash">
-    <h1 class="page-title">仪表盘</h1>
+    <div class="dash-head">
+      <h1 class="page-title">仪表盘</h1>
+      <div class="dash-meta">
+        <span v-if="updatedAt" class="upd">更新于 {{ updatedAt }}</span>
+        <button class="btn btn-secondary" :disabled="refreshing" @click="refreshAll">
+          {{ refreshing ? '刷新中…' : '刷新' }}
+        </button>
+      </div>
+    </div>
 
     <!-- §6.1 KPI 行 -->
     <div class="kpis">
@@ -364,6 +401,10 @@ onUnmounted(() => {
 <style scoped>
 .dash { min-height: 100%; display: flex; flex-direction: column; }
 .page-title { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
+.dash-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.dash-head .page-title { margin: 0; }
+.dash-meta { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+.upd { font: var(--font-11) var(--font-mono); color: var(--text-3); }
 .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 12px; }
 .kpi { position: relative; overflow: hidden; padding: 18px 20px; min-width: 0; }
 .kpi .big-num { margin: 10px 0 6px; font: 500 46px/1.1 var(--font-mono); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
