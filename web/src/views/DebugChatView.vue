@@ -3,8 +3,8 @@
 // A3 阶段轨道五节点（组装→生成中→清洗→拆条→[发送]→完成）：点亮队列化，每个节点点亮后 ≥400ms 再点下一个；
 //    done 到达时排队播完再显示结果区（补时上限 1.2s）。映射：status(building)=组装、首个 token=生成中、
 //    stage(cleaning)/stage(splitting)、真实发送在拆条与完成之间插入「发送」。
-// A4 ||| 拆条：流式区遇 ||| 渲染为气泡分隔（不显示字面）；结果区渲染 parse_reply 同源拆条（done.bubbles，每条独立气泡）。
-// A5 控制标记不裸露：流式渲染器 normal/inMarker 状态机——遇 [[ 进入 inMarker 渲染 chip（预览不执行），遇 ]] 退出继续；页面任何位置不裸露 [[ 字面。
+// A4 三竖线拆条：流式区遇三竖线分隔符渲染为气泡分隔（不显示字面）；结果区渲染 parse_reply 同源拆条（done.bubbles，每条独立气泡）。
+// A5 控制标记不裸露：流式渲染器 normal/inMarker 状态机——遇双左方括号进入 inMarker 渲染 chip（预览不执行），遇双右方括号退出继续；页面任何位置不裸露标记字面。
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getConfig, debugChatStream, type ConfigView, type DebugDonePayload } from '../api'
 import { toast } from '../components/toast'
@@ -76,7 +76,7 @@ function stageNow(i: number): boolean {
 
 // ---------- A4 拆条 + A5 标记状态机（流式区渲染） ----------
 interface InProgress { normal: string; marker: boolean }
-// A5：normal/inMarker 状态机——[[ 进入（整段隐藏 + chip），]] 退出继续
+// A5：normal/inMarker 状态机——遇双左方括号进入（整段隐藏 + chip），遇双右方括号退出继续
 function splitMarkers(raw: string): InProgress {
   let i = 0
   let normal = ''
