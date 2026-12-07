@@ -220,10 +220,10 @@ onMounted(load)
 </script>
 
 <template>
-  <div>
-    <div class="head"><div class="eyebrow">GROUP · ADMIN</div><h1 class="page-title">群<span class="title-gradient">管</span></h1></div>
+  <div class="page-stack">
+    <div class="head"><div class="eyebrow">GROUP · ADMIN</div><h1 class="page-title">群管</h1></div>
 
-    <div class="card reveal" :style="{ '--d': '80ms' }">  style="margin-bottom: 12px">
+    <div class="card reveal d1">
       <div class="card-title-row">
         <div class="card-title">群管开关与处罚</div>
         <span class="switch-wrap">
@@ -231,7 +231,7 @@ onMounted(load)
           <ToggleSwitch v-if="loaded" :model-value="adminEnabled" @update:model-value="toggleEnabled" />
         </span>
       </div>
-      <div class="hint" style="margin-bottom: 12px">
+      <div class="hint mb-12">
         违禁词命中时：主人永不受处罚；违规者按所选方式处理并记入违规记录；禁言失败自动降级为文字提醒。命中后本次不再触发 AI 回复。
       </div>
       <FormField label="处罚方式">
@@ -251,7 +251,7 @@ onMounted(load)
       </div>
     </div>
 
-    <div class="card reveal" :style="{ '--d': '160ms' }">  style="margin-bottom: 12px">
+    <div class="card reveal d2">
       <div class="card-title-row">
         <div class="card-title">安静时段</div>
         <span class="switch-wrap">
@@ -259,7 +259,7 @@ onMounted(load)
           <ToggleSwitch v-if="loaded" :model-value="quietEnabled" @update:model-value="toggleQuiet" />
         </span>
       </div>
-      <div class="hint" style="margin-bottom: 12px">
+      <div class="hint mb-12">
         开启后，所选时间段内群里仅主人能唤醒机器人：非主人消息不回复、不收集、不触发关键词与违禁词处置。结束时间小于开始时间时自动按跨天处理（如 23:00 至 06:00）。
       </div>
       <div class="quiet-row">
@@ -275,7 +275,7 @@ onMounted(load)
       </div>
     </div>
 
-    <div class="card reveal" :style="{ '--d': '240ms' }">  style="margin-bottom: 12px">
+    <div class="card reveal d3">
       <div class="card-title">违禁词</div>
       <FormField label="违禁词列表" help="命中任一即触发处置；保存后立即生效">
         <textarea v-model="forbiddenText" class="input forbidden-input" placeholder="词1, 词2, …" />
@@ -285,7 +285,7 @@ onMounted(load)
       </div>
     </div>
 
-    <div class="card">  style="margin-bottom: 12px">
+    <div class="card mb-12">
       <div class="card-title">关键词规则</div>
       <div class="add-row">
         <input v-model="newPattern" class="input" placeholder="关键词" />
@@ -318,7 +318,7 @@ onMounted(load)
         description="添加后，消息包含关键词时将自动回复设定内容"
       />
 
-      <div v-if="rules.length < rulesTotal" style="margin-top: 12px; text-align: center">
+      <div v-if="rules.length < rulesTotal" class="more-row">
         <button class="btn btn-secondary" :disabled="rulesLoading" @click="loadRules()">加载更多</button>
       </div>
     </div>
@@ -348,7 +348,7 @@ onMounted(load)
         description="违禁词命中后会出现在这里"
       />
 
-      <div v-if="violations.length < violationsTotal" style="margin-top: 12px; text-align: center">
+      <div v-if="violations.length < violationsTotal" class="more-row">
         <button class="btn btn-secondary" :disabled="violationsLoading" @click="loadViolations()">加载更多</button>
       </div>
     </div>

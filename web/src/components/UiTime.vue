@@ -43,15 +43,18 @@ function step(which: 'h' | 'm', dir: number) {
 .ui-time { display: inline-flex; align-items: center; gap: 6px; }
 .seg { display: inline-flex; flex-direction: column; align-items: center; }
 .txt {
-  font: 600 18px/1 var(--font-mono);
+  font: 600 16px/1 var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--text-1);
   background: var(--bg-2);
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
-  padding: 6px 10px;
+  padding: 0 10px;
   min-width: 52px;
-  text-align: center;
+  height: 34px;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
 }
 .colon { font: 600 18px var(--font-mono); color: var(--t2); }
 .step {

@@ -120,10 +120,10 @@ onMounted(() => {
   <div class="bili-view">
     <div class="head">
       <div class="eyebrow">BILI · MODULE · CREDENTIAL</div>
-      <h1 class="page-title">B<span class="title-gradient">站</span></h1>
+      <h1 class="page-title">B站</h1>
     </div>
 
-    <div class="card reveal" :style="{ '--d': '80ms' }">
+    <div class="card reveal d1">
       <div class="card-title-row">
         <div class="card-title">B站链接解析</div>
         <span class="switch-wrap">
@@ -137,7 +137,7 @@ onMounted(() => {
       <div class="hint formats">支持格式：视频 BV 号 / av 号 / 完整链接 / b23.tv 短链；直播 live.bilibili.com 房间链接。动态与弹幕流需要 B站登录凭据，不实现。</div>
     </div>
 
-    <div class="card reveal" :style="{ '--d': '160ms' }">
+    <div class="card reveal d2">
       <div class="card-title-row">
         <div class="card-title">B站凭据</div>
         <button class="btn btn-secondary" :disabled="credLoading || checking" @click="checkCred">

@@ -254,13 +254,6 @@ function resizeAll() {
   callerChart?.resize()
   sparkChart?.resize()
 }
-function rebuildStyles() {
-  style = chartStyle()
-  renderToken()
-  renderCaller7()
-  renderSpark()
-}
-
 onMounted(async () => {
   if (tokenEl.value) tokenChart = echarts.init(tokenEl.value)
   if (callerEl.value) callerChart = echarts.init(callerEl.value)
@@ -271,11 +264,9 @@ onMounted(async () => {
   timer = setInterval(() => { pollMetrics(); pollState() }, 10000)
   ro = new ResizeObserver(resizeAll)
   for (const el of [tokenEl, callerEl, sparkEl]) if (el.value) ro.observe(el.value)
-  window.addEventListener('yuwo-theme', rebuildStyles)
 })
 onUnmounted(() => {
   if (timer) clearInterval(timer)
-  window.removeEventListener('yuwo-theme', rebuildStyles)
   ro?.disconnect()
   tokenChart?.dispose()
   callerChart?.dispose()
@@ -285,7 +276,7 @@ onUnmounted(() => {
 
 <template>
   <div class="dash">
-    <h1 class="page-title">仪表<span class="title-gradient">盘</span></h1>
+    <h1 class="page-title">仪表盘</h1>
 
     <!-- §6.1 KPI 行 -->
     <div class="kpis">

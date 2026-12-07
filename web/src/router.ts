@@ -6,7 +6,6 @@ import ConnectionView from './views/ConnectionView.vue'
 import ModelView from './views/ModelView.vue'
 import AccessView from './views/AccessView.vue'
 import LogsView from './views/LogsView.vue'
-import PlaceholderView from './views/PlaceholderView.vue'
 import PersonaView from './views/PersonaView.vue'
 import PersonaWizardView from './views/PersonaWizardView.vue'
 import SafetyView from './views/SafetyView.vue'
@@ -35,7 +34,7 @@ export const router = createRouter({
     // 人设
     { path: '/persona/persona', component: PersonaView },
     { path: '/persona/wizard', component: PersonaWizardView },
-    { path: '/persona/chat', component: PlaceholderView },
+    { path: '/persona/chat', redirect: '/persona/persona' }, // UI-3c A7：占位页移除，重定向人格页
     { path: '/persona/proactive', component: ProactiveView },
     { path: '/persona/mood', component: MoodView },
     { path: '/persona/memory', component: MemoryView },

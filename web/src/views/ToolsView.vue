@@ -123,10 +123,10 @@ onMounted(() => { load(); loadRules(); loadLog() })
 </script>
 
 <template>
-  <div>
-    <div class="head"><div class="eyebrow">TOOLS</div><h1 class="page-title">工<span class="title-gradient">具</span></h1></div>
+  <div class="page-stack">
+    <div class="head"><div class="eyebrow">TOOLS</div><h1 class="page-title">工具</h1></div>
 
-    <div class="card reveal" :style="{ '--d': '80ms' }">  style="margin-bottom: 12px">
+    <div class="card reveal d1">
       <div class="card-title">工具总线开关</div>
       <div class="tool-switch-row">
         <span class="switch-label">bash 安全壳</span>
@@ -157,7 +157,7 @@ onMounted(() => { load(); loadRules(); loadLog() })
       </div>
     </div>
 
-    <div class="card reveal" :style="{ '--d': '160ms' }">  style="margin-bottom: 12px">
+    <div class="card reveal d2">
       <div class="card-title">bash 白名单</div>
       <div class="tool-fixed-note">
         仅白名单内命令可执行且逐字匹配；含管道/分句/重定向/反引号/命令替换或特权命令的条目会被拒绝；执行结果截断 500 字、超时 10 秒、全程审计。
@@ -182,7 +182,7 @@ onMounted(() => { load(); loadRules(); loadLog() })
       <div v-else class="hint">暂无白名单条目（零命令可执行）</div>
     </div>
 
-    <div class="card reveal" :style="{ '--d': '240ms' }">>
+    <div class="card reveal d3">
       <div class="card-title">工具审计日志</div>
       <table v-if="logRows.length" class="tool-log">
         <thead>

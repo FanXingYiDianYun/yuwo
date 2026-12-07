@@ -5,9 +5,10 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterView, useRoute } from 'vue-router'
 import {
   Activity, BarChart3, Boxes, Bug, CircleUser, Cpu, FolderHeart, HeartPulse,
-  Image as ImageIcon, KeyRound, LayoutGrid, MessageSquare, Mic, Moon, Network,
-  Plug, ScrollText, Shield, ShieldCheck, Sparkles, Sun, Type, Users, Wrench,
+  Image as ImageIcon, KeyRound, LayoutGrid, Mic, Network,
+  Plug, ScrollText, Shield, ShieldCheck, Sparkles, Type, Users, Wrench,
 } from 'lucide-vue-next'
+import AppLogo from '../components/AppLogo.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import StatusDot from '../components/StatusDot.vue'
 import ToastHost from '../components/ToastHost.vue'
@@ -17,7 +18,6 @@ import TickerBar, { type TickerItem } from '../components/TickerBar.vue'
 import { getMetrics, getState, putConfig, type AppState, type MetricsView } from '../api'
 
 const route = useRoute()
-const theme = ref<'dark' | 'light'>('dark')
 const state = ref<AppState | null>(null)
 const metrics = ref<MetricsView | null>(null)
 const switching = ref(false)
@@ -49,14 +49,6 @@ function tickClock() {
   })
 }
 
-function toggleTheme() {
-  theme.value = theme.value === 'dark' ? 'light' : 'dark'
-  // 同步到 document 根：使 getComputedStyle(documentElement) 读到换肤值（图表 token 色），
-  // 并派发主题事件供仪表盘重建图表样式（旧 MainLayout 仅 shell 局部类，此处增强）
-  document.documentElement.classList.toggle('light', theme.value === 'light')
-  window.dispatchEvent(new CustomEvent('yuwo-theme', { detail: theme.value }))
-}
-
 async function setFlag(key: 'master_enabled' | 'trial_mode', v: boolean) {
   const old = state.value
   if (old) state.value = { ...old, [key]: v }
@@ -84,7 +76,6 @@ interface NavGroup { label: string; items: NavItem[] }
 // 四组归组（§3.4 表为准；表未列路由按语义就近——附录注明）
 const nav: NavGroup[] = [
   { label: '机器人', items: [
-    { label: '对话', to: '/persona/chat', icon: MessageSquare },
     { label: '语音', to: '/expression/voice', icon: Mic },
     { label: '人格', to: '/persona/persona', icon: CircleUser },
     { label: 'AI 娘向导', to: '/persona/wizard', icon: Sparkles },
@@ -103,8 +94,7 @@ const nav: NavGroup[] = [
   { label: '接入', items: [
     { label: '模型接入', to: '/system/model', icon: Cpu },
     { label: '连接配置', to: '/system/connection', icon: Plug },
-    { label: 'B站解析', to: '/platform/bilibili', icon: BarChart3 },
-    { label: 'B站凭据', to: '/platform/bili', icon: KeyRound },
+    { label: 'B站', to: '/platform/bilibili', icon: BarChart3 },
     { label: '群管', to: '/platform/groupadmin', icon: Shield },
   ] },
   { label: '观测', items: [
@@ -133,13 +123,12 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="shell" :class="{ light: theme === 'light' }">
+  <div class="shell">
     <FieldBackground />
     <header class="topbar">
       <div class="topbar-left">
-        <span class="mark" aria-hidden="true"></span>
-        <span class="brand">YUNO 监控</span>
-        <span class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <AppLogo />
+        <span class="brand">YUNO</span>
         <span class="chip">v{{ metrics?.version ?? '--' }}</span>
         <span class="chip">{{ metrics ? (metrics.build_mode === 'embed' ? '单文件' : '磁盘') : '--' }}</span>
       </div>
@@ -158,10 +147,6 @@ onUnmounted(() => {
           :disabled="switching"
           @update:model-value="(v: boolean) => setFlag('trial_mode', v)"
         />
-        <button class="icon-btn" type="button" aria-label="切换主题" @click="toggleTheme">
-          <Sun v-if="theme === 'dark'" :size="16" />
-          <Moon v-else :size="16" />
-        </button>
       </div>
     </header>
 

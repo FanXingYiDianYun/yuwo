@@ -116,12 +116,12 @@ onMounted(() => {
   <div class="mood-view">
     <div class="head">
       <div class="eyebrow">MOOD · DREAM</div>
-      <h1 class="page-title">记忆<span class="title-gradient">与做梦</span></h1>
+      <h1 class="page-title">记忆与做梦</h1>
       <div class="hint">心情为机器人全局状态，不区分会话；做梦 = 记忆整理（24h 节流，启动时自动）。</div>
     </div>
 
     <!-- 心情卡 -->
-    <section class="card reveal" :style="{ '--d': '80ms' }">
+    <section class="card reveal d1">
       <div class="card-title-row">
         <div class="card-title">当前心情</div>
         <span class="chip chip-info">{{ state?.descriptor ?? '--' }}</span>
@@ -144,7 +144,7 @@ onMounted(() => {
     </section>
 
     <!-- 做梦状态卡 -->
-    <section class="card reveal" :style="{ '--d': '160ms' }">
+    <section class="card reveal d2">
       <div class="card-title-row">
         <div class="card-title">记忆整理（做梦）</div>
         <button class="btn btn-primary" :disabled="dreaming" @click="runDream">
@@ -160,7 +160,7 @@ onMounted(() => {
     </section>
 
     <!-- 梦日志卡 -->
-    <section class="card reveal" :style="{ '--d': '240ms' }">
+    <section class="card reveal d3">
       <div class="card-title-row">
         <div class="card-title">梦日志（近 30 次）</div>
         <button v-if="skippedCount > 0" class="btn btn-link" @click="logExpanded = !logExpanded">

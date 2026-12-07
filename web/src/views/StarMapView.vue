@@ -440,7 +440,6 @@ function onClick(e: MouseEvent) {
 }
 
 function onFilter() { load() }
-function onThemeChange() { readColors(); drawStatic() }
 
 onMounted(async () => {
   if (!el.value) return
@@ -454,7 +453,6 @@ onMounted(async () => {
   canvas.addEventListener('mousemove', onMove)
   canvas.addEventListener('click', onClick)
   document.addEventListener('visibilitychange', onVisibility)
-  window.addEventListener('yuwo-theme', onThemeChange)
   await loadChats()
   await load()
   raf = requestAnimationFrame(loop)
@@ -463,7 +461,6 @@ onUnmounted(() => {
   cancelAnimationFrame(raf)
   ro?.disconnect()
   document.removeEventListener('visibilitychange', onVisibility)
-  window.removeEventListener('yuwo-theme', onThemeChange)
   if (canvas) {
     canvas.removeEventListener('mousemove', onMove)
     canvas.removeEventListener('click', onClick)
@@ -477,7 +474,7 @@ onUnmounted(() => {
   <div class="starmap">
     <div class="head">
       <div class="eyebrow">MEMORY · CONSTELLATION</div>
-      <h1 class="page-title">记忆<span class="title-gradient">星图</span></h1>
+      <h1 class="page-title">记忆星图</h1>
       <div class="hint">每个光点是一个主题，大小 = 记忆条数；点击查看该主题的记忆片段。</div>
     </div>
 
@@ -518,7 +515,7 @@ onUnmounted(() => {
 
       <div v-else-if="drawerCenter" class="drawer-body">
         <div class="eyebrow">HUB</div>
-        <h2 class="d-title" style="color: var(--gold)">记忆中枢 · {{ total.toLocaleString('zh-CN') }}</h2>
+        <h2 class="d-title d-title-gold">记忆中枢 · {{ total.toLocaleString('zh-CN') }}</h2>
         <div class="hint">各会话记忆条数</div>
         <ul class="d-samples">
           <li v-for="(n, c) in chatCounts" :key="c">
@@ -558,6 +555,7 @@ onUnmounted(() => {
   pointer-events: none;
 }
 .drawer-body { padding-top: 6px; }
+.d-title-gold { color: var(--gold); }
 .d-title { font-size: 18px; font-weight: 600; margin: 4px 0 14px; }
 .d-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
 .d-samples { list-style: none; margin: 6px 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }

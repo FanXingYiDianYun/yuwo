@@ -49,12 +49,12 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 </script>
 
 <template>
-  <div>
-    <div class="head"><div class="eyebrow">GATEWAY</div><h1 class="page-title">连<span class="title-gradient">接</span></h1></div>
+  <div class="page-stack-wide">
+    <div class="head"><div class="eyebrow">GATEWAY</div><h1 class="page-title">连接</h1></div>
 
     <div v-if="state?.needs_restart" class="banner">凭据已更新，重启服务后生效</div>
 
-    <div class="card reveal" :style="{ '--d': '80ms' }">  style="margin-bottom: 16px">
+    <div class="card reveal d1">
       <div class="card-title">网关状态</div>
       <div class="row">
         <StatusDot :phase="state?.gateway ?? 'not_configured'" />
@@ -62,7 +62,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
       </div>
     </div>
 
-    <div class="card reveal" :style="{ '--d': '160ms' }">>
+    <div class="card reveal d2">
       <div class="card-title">QQ 凭据</div>
       <FormField label="AppID" help="QQ 开放平台机器人 AppID">
         <input v-model="appId" class="input" />

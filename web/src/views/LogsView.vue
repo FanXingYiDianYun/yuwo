@@ -97,7 +97,7 @@ onMounted(async () => {
 
 <template>
   <div class="page">
-    <div class="head"><div class="eyebrow">LOGS</div><h1 class="page-title">日<span class="title-gradient">志</span></h1></div>
+    <div class="head"><div class="eyebrow">LOGS</div><h1 class="page-title">日志</h1></div>
     <div class="term">
       <!-- 顶部工具条 -->
       <div class="toolbar">

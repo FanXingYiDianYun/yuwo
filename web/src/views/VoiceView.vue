@@ -101,10 +101,10 @@ onMounted(load)
 </script>
 
 <template>
-  <div>
-    <div class="head"><div class="eyebrow">VOICE · TTS</div><h1 class="page-title">语<span class="title-gradient">音</span></h1></div>
+  <div class="page-stack">
+    <div class="head"><div class="eyebrow">VOICE · TTS</div><h1 class="page-title">语音</h1></div>
 
-    <div class="card reveal" :style="{ '--d': '80ms' }">  style="margin-bottom: 12px">
+    <div class="card reveal d1">
       <div class="card-title-row">
         <div class="card-title">语音输出</div>
         <span class="switch-wrap">
@@ -125,7 +125,7 @@ onMounted(load)
         <input v-model="voiceRate" class="input" placeholder="+0%" />
       </FormField>
 
-      <FormField label="聊天语音概率" help="普通聊天回复转为语音条的概率（%）；0 = 关闭（默认）。命中时整条回复合成为一条语音，由模型先输出 [[语气:...]] 决定语气；合成失败自动降级为文字。">
+      <FormField label="聊天语音概率" help="普通聊天回复转为语音条的概率（%）；0 = 关闭（默认）。命中时整条回复合成为一条语音，模型会先判定语气再合成；合成失败自动降级为文字。">
         <input
           v-model="chatVoiceProb"
           class="input"
@@ -159,7 +159,7 @@ onMounted(load)
       </div>
     </div>
 
-    <div class="card reveal" :style="{ '--d': '160ms' }">>
+    <div class="card reveal d2">
       <div class="card-title">语音输入</div>
       <div class="hint">
         收到语音消息时，将使用 QQ 官方转写文本作为消息内容进入正常对话流程，与文字消息同等处理。

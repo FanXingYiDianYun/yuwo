@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useRoute } from 'vue-router'
-import { Bot, MessageSquare, Waypoints, FolderHeart, Users, Mic, Smile, Image as ImageIcon, Tv, ShieldCheck, Boxes } from 'lucide-vue-next'
+import { Bot, Waypoints, FolderHeart, Users, Mic, Smile, Image as ImageIcon, Tv, ShieldCheck, Boxes } from 'lucide-vue-next'
 import EmptyState from '../components/EmptyState.vue'
 
 const route = useRoute()
@@ -8,7 +8,6 @@ const route = useRoute()
 // 空态文案（任务书 5.3 逐字，禁止改动）
 const EMPTIES: Record<string, { icon: typeof Bot; title: string; description: string }> = {
   '/persona/persona': { icon: Bot, title: '人格', description: '人格卡与对话风格将在 E 版本提供，所有行为约束将与人设同级、独立可编辑。' },
-  '/persona/chat': { icon: MessageSquare, title: '聊天', description: '回复风格设置将在 E 版本随人格系统提供。' },
   '/persona/proactive': { icon: Waypoints, title: '主动搭话', description: '主动搭话与官方主动消息配额管理器将在 G 版本提供。' },
   '/persona/mood': { icon: FolderHeart, title: '心情与记忆', description: '心情系统与长期记忆将在 G 版本提供。' },
   '/persona/memory': { icon: Users, title: '人物记忆', description: '人物记忆将在 G 版本提供。' },
@@ -29,7 +28,7 @@ const empty = EMPTIES[route.path]
       <div class="eyebrow">PLACEHOLDER</div>
       <h1 class="page-title">{{ empty?.title ?? '页面' }}</h1>
     </div>
-    <div class="card reveal" :style="{ '--d': '80ms' }">
+    <div class="card reveal d1">
       <EmptyState v-if="empty" :icon="empty.icon" :title="empty.title" :description="empty.description" />
     </div>
   </div>

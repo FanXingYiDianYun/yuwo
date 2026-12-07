@@ -44,12 +44,12 @@ onMounted(load)
   <div class="persona-view">
     <div class="head">
       <div class="eyebrow">PERSONA</div>
-      <h1 class="page-title">人<span class="title-gradient">格</span></h1>
+      <h1 class="page-title">人格</h1>
       <button class="btn btn-secondary wizard-entry" @click="router.push('/persona/wizard')">
         <Sparkles :size="14" /> 用 AI 娘向导生成
       </button>
     </div>
-    <div class="card reveal" :style="{ '--d': '80ms' }">
+    <div class="card reveal d1">
       <div class="card-title">人格卡</div>
       <div class="hint">人格卡全文将作为系统提示词注入每次对话，保存后对新消息立即生效。</div>
       <FormField label="人格卡内容">

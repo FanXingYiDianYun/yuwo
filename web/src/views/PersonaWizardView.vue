@@ -281,35 +281,35 @@ onMounted(load)
   <div class="wiz">
     <div class="head">
       <div class="eyebrow">PERSONA · WIZARD</div>
-      <h1 class="page-title">AI 娘<span class="title-gradient">向导</span></h1>
+      <h1 class="page-title">AI 娘向导</h1>
       <div class="hint">选择一条路线生成人格档案，进入微调层后再预览/保存/应用（应用前请人工审阅，旧卡先备份 .bak）。</div>
     </div>
 
     <!-- ============ 欢迎页：四张大路线卡 + MBTI 角落 ============ -->
     <div v-if="mode === 'welcome' && profile">
       <div class="routes">
-        <section class="kpi spot reveal" :style="{ '--d': '80ms' }" @click="onPreset(activePreset || presetItems[0]?.id)">
+        <section class="kpi spot reveal d1"  @click="onPreset(activePreset || presetItems[0]?.id)">
           <div class="route-tag">路线 1 · 预设卡</div>
           <div class="route-name">{{ activePreset ? presetItems.find((p) => p.id === activePreset)?.summary || activePreset : (presetItems[0]?.summary || presetItems[0]?.id || '载入预设') }}</div>
           <div class="route-hint">点击载入预设目录中的第一张（共 {{ presetItems.length }} 张）</div>
         </section>
-        <section class="kpi spot reveal" :style="{ '--d': '160ms' }" @click="mode = 'tune'">
+        <section class="kpi spot reveal d2"  @click="mode = 'tune'">
           <div class="route-tag">路线 2 · 滑条</div>
           <div class="route-name">直接微调</div>
           <div class="route-hint">沿用当前档案，五维滑条一步到位</div>
         </section>
-        <section class="kpi spot reveal" :style="{ '--d': '240ms' }" @click="mode = 'quiz'">
+        <section class="kpi spot reveal d3"  @click="mode = 'quiz'">
           <div class="route-tag">路线 3 · 情境问答</div>
           <div class="route-name">五题二选一</div>
           <div class="route-hint">零 LLM，答完即填入 Big Five</div>
         </section>
-        <section class="kpi spot reveal" :style="{ '--d': '320ms' }" @click="mode = 'story'">
+        <section class="kpi spot reveal d4"  @click="mode = 'story'">
           <div class="route-tag">路线 4 · 故事卡</div>
           <div class="route-name">讲个故事</div>
           <div class="route-hint">单次 LLM 推断角色（确认制不落盘）</div>
         </section>
       </div>
-      <div class="mbti-corner reveal" :style="{ '--d': '400ms' }">
+      <div class="mbti-corner reveal d5">
         <span class="hint">角落 · MBTI 快速匹配：</span>
         <button class="link" :disabled="loading" @click="mode = 'mbti'">选个 MBTI 类型</button>
       </div>
@@ -405,7 +405,7 @@ onMounted(load)
 
     <!-- ============ 微调层 ============ -->
     <div v-if="mode === 'tune' && profile">
-      <div class="card reveal" :style="{ '--d': '80ms' }">
+      <div class="card reveal d1">
         <div class="card-title">Big Five 滑条</div>
         <div v-for="d in DIMS" :key="d.key" class="dim-row">
           <span class="dim-label">{{ d.label }}</span>
@@ -420,7 +420,7 @@ onMounted(load)
         <div class="hint">移动滑条实时预览编译产物（下方）。</div>
       </div>
 
-      <div class="card reveal" :style="{ '--d': '160ms' }">
+      <div class="card reveal d2">
         <div class="card-title">descriptor_tags（建议标签，≤6 项）</div>
         <div class="tags">
           <span v-for="(t, i) in profile.descriptor_tags" :key="i" class="tc">{{ t }}</span>
@@ -428,7 +428,7 @@ onMounted(load)
         </div>
       </div>
 
-      <div class="card reveal" :style="{ '--d': '240ms' }">
+      <div class="card reveal d3">
         <div class="card-title">编译预览</div>
         <pre class="compiled">{{ compiled }}</pre>
         <div class="footer">

@@ -84,9 +84,9 @@ onMounted(load)
 
 <template>
   <div>
-    <div class="head"><div class="eyebrow">IMAGE · GEN</div><h1 class="page-title">生<span class="title-gradient">图</span></h1></div>
+    <div class="head"><div class="eyebrow">IMAGE · GEN</div><h1 class="page-title">生图</h1></div>
 
-    <div class="card reveal" :style="{ '--d': '80ms' }">  style="margin-bottom: 12px">
+    <div class="card reveal d1">
       <div class="card-title-row">
         <div class="card-title">生图</div>
         <span class="switch-wrap">
@@ -114,7 +114,7 @@ onMounted(load)
       <div v-if="result" class="result-line" :class="{ bad: !result.ok }">{{ result.text }}</div>
     </div>
 
-    <div class="card reveal" :style="{ '--d': '160ms' }">>
+    <div class="card reveal d2">
       <div class="card-title">说明</div>
       <div class="hint">
         发送 /draw 描述你想画的画面即可生成图片并发送到会话。提示词出站前会经过安全页的泄漏防护；生成的图片为二进制内容，不适用文本清洗。图片生成通常按张计费，注意端点费用。

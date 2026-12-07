@@ -10,7 +10,7 @@ const props = withDefaults(defineProps<{
   placeholder?: string
   disabled?: boolean
 }>(), { placeholder: '请选择' })
-const emit = defineEmits<{ 'update:modelValue': [v: string | number] }>()
+const emit = defineEmits<{ 'update:modelValue': [v: string | number]; change: [v: string | number] }>()
 
 const open = ref(false)
 const active = ref(-1)
@@ -24,6 +24,8 @@ function toggle() {
 }
 function pick(v: string | number) {
   emit('update:modelValue', v)
+  // A2：补齐 change 事件（原生 <select> 有、UI-3b 替换后丢失 → @change 接线断、dirty 恒 false）
+  emit('change', v)
   open.value = false
 }
 function onKey(e: KeyboardEvent) {

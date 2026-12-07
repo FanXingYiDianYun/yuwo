@@ -153,7 +153,7 @@ onMounted(() => {
   <div class="memory-view">
     <div class="head">
       <div class="eyebrow">MEMORY · PEOPLE · EXTRACT</div>
-      <h1 class="page-title">记忆<span class="title-gradient">库</span></h1>
+      <h1 class="page-title">记忆库</h1>
       <div class="tabs">
         <button class="tab" :class="{ on: tab === 'mem' }" @click="tab = 'mem'">
           <Database :size="14" /> 记忆 <span class="tab-n">{{ total }}</span>
@@ -169,7 +169,7 @@ onMounted(() => {
 
     <!-- 标签 1：记忆 -->
     <div v-show="tab === 'mem'" class="panel">
-      <section class="card reveal" :style="{ '--d': '80ms' }">
+      <section class="card reveal d1">
         <div class="toolbar">
           <input
             v-model="search"
@@ -203,11 +203,11 @@ onMounted(() => {
 
     <!-- 标签 2：人物记忆 -->
     <div v-show="tab === 'person'" class="panel">
-      <section class="card reveal" :style="{ '--d': '80ms' }">
+      <section class="card reveal d1">
         <div class="hint">
           人物记忆跟随用户（跨会话生效）：对话中用户本人透露的称呼、喜好、特征会自动记录，并注入该用户后续对话。入库前经过安全页的泄漏防护。每用户上限 50 条。
         </div>
-        <div class="toolbar" style="margin: 10px 0 14px">
+        <div class="toolbar mt-10 mb-14">
           <input v-model="personUser" class="input search" placeholder="按用户 openid 筛选（可空）" @keydown.enter="searchPersons" />
           <button class="btn btn-secondary" :disabled="personLoading" @click="searchPersons">搜索</button>
           <span class="count">共 {{ personTotal }} 条</span>
@@ -231,7 +231,7 @@ onMounted(() => {
 
     <!-- 标签 3：提取设置 -->
     <div v-show="tab === 'extract'" class="panel">
-      <section class="card reveal" :style="{ '--d': '80ms' }">
+      <section class="card reveal d1">
         <div class="row">
           <div>
             <div class="row-t">自动提取开关</div>

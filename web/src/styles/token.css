@@ -13,18 +13,6 @@
   --font-mono: ui-monospace, "JetBrains Mono", monospace;
 }
 
-.light {
-  --bg: #f7f8fa;
-  --surface: #ffffff;
-  --surface-2: #f1f3f6;
-  --border: #e2e6eb;
-  --text: #1a1d23;
-  --text-2: #5c6470;
-  --accent: #0d9488;
-  --accent-strong: #0f766e;
-  --ok: #16a34a;
-  --danger: #dc2626;
-}
 
 /* ---- D 轮追加 ---- */
 :root {

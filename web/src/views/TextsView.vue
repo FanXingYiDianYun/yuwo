@@ -58,10 +58,10 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div>
-    <div class="head"><div class="eyebrow">TEXTS</div><h1 class="page-title">预设<span class="title-gradient">文案</span></h1></div>
+  <div class="page-stack">
+    <div class="head"><div class="eyebrow">TEXTS</div><h1 class="page-title">预设文案</h1></div>
 
-    <div class="card reveal" :style="{ '--d': '80ms' }">>
+    <div class="card reveal d1">
       <div class="card-title">预设文案</div>
       <div class="desc">
         以下为机器人不经过 AI 直接回复的固定文案，均可自定义。留空保存即恢复默认。占位符 {count}（表情库张数）与 {minutes}（禁言分钟数）会在发送时自动替换。

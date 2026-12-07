@@ -83,6 +83,11 @@ function openEdit(p: Provider) {
   editing.value = JSON.parse(JSON.stringify(p)) as Provider
   editDirty.value = false
 }
+function setEditFlag(key: 'vision' | 'supports_image_gen' | 'supports_tts', v: boolean) {
+  if (!editing.value) return
+  editing.value[key] = v
+  editDirty.value = true
+}
 function applyEdit() {
   const e = editing.value
   if (!e) return
@@ -226,21 +231,21 @@ onMounted(load)
     <h1 class="page-title">模型</h1>
 
     <!-- 供应商区（紧凑卡片） -->
-    <section class="card supplier-zone" style="margin-bottom: 12px">
+    <section class="card supplier-zone mb-12">
       <div class="card-title-row">
         <div class="card-title">供应商</div>
-        <div style="display: flex; gap: 8px">
+        <div class="row-actions">
           <button class="btn btn-secondary" @click="exportProviders">导出</button>
-          <label class="btn btn-secondary" style="cursor: pointer">
+          <label class="btn btn-secondary file-label">
             导入
-            <input type="file" accept="application/json" style="display: none" @change="onImportFile" />
+            <input type="file" accept="application/json" class="hidden-input" @change="onImportFile" />
           </label>
           <button class="btn btn-primary" @click="addProvider">
-            <Plus :size="14" style="margin-right: 4px" />新增
+            <Plus :size="14" class="mr-4" />新增
           </button>
         </div>
       </div>
-      <div class="hint" style="margin-bottom: 12px">
+      <div class="hint mb-12">
         供应商 = OpenAI 兼容端点（base_url + api_key）。可标注上下文窗口与是否视觉模型；supports_image_gen 为 true 才可被生图绑定。内置 Edge TTS 供应商不可删除。拖动手柄排序后立即保存。
       </div>
 
@@ -279,12 +284,12 @@ onMounted(load)
     </section>
 
     <!-- 绑定区（独立） -->
-    <section class="card zone-bind" style="margin-bottom: 12px">
+    <section class="card zone-bind mb-12">
       <div class="card-title-row">
         <div class="card-title">模型绑定</div>
         <button class="btn btn-primary" :disabled="!dirty" @click="saveBindings">保存绑定</button>
       </div>
-      <div class="hint" style="margin-bottom: 12px">
+      <div class="hint mb-12">
         对话（LLM）、生图、识图（表情描述）与语音（TTS）分别绑定到哪个供应商；语音默认内置 Edge TTS（微软免费端点，无需密钥），可绑定标注了「支持TTS」的第三方供应商（如 breezeblue）。
       </div>
       <div class="bind-grid">
@@ -346,7 +351,7 @@ onMounted(load)
     <section class="card legacy-zone">
       <details>
         <summary>旧版直连配置（兼容）</summary>
-        <div class="hint" style="margin-top: 8px">
+        <div class="hint mt-8">
           迁移至供应商体系后可长期忽略；仅在需要绕过供应商直连调试时使用。
         </div>
       </details>
@@ -372,10 +377,19 @@ onMounted(load)
         <FormField label="上下文窗口（K）">
           <input v-model.number="editing.context_window" type="number" class="input" @input="editDirty = true" />
         </FormField>
-        <div class="check-row">
-          <label class="check"><input v-model="editing.vision" type="checkbox" @change="editDirty = true" /> 视觉模型</label>
-          <label class="check"><input v-model="editing.supports_image_gen" type="checkbox" @change="editDirty = true" /> 支持生图</label>
-          <label class="check"><input v-model="editing.supports_tts" type="checkbox" @change="editDirty = true" /> 支持TTS</label>
+        <div class="switch-rows">
+          <div class="switch-row">
+            <span class="switch-label">视觉模型</span>
+            <ToggleSwitch :model-value="editing.vision" @update:model-value="(v: boolean) => setEditFlag('vision', v)" />
+          </div>
+          <div class="switch-row">
+            <span class="switch-label">支持生图</span>
+            <ToggleSwitch :model-value="!!editing.supports_image_gen" @update:model-value="(v: boolean) => setEditFlag('supports_image_gen', v)" />
+          </div>
+          <div class="switch-row">
+            <span class="switch-label">支持TTS</span>
+            <ToggleSwitch :model-value="!!editing.supports_tts" @update:model-value="(v: boolean) => setEditFlag('supports_tts', v)" />
+          </div>
         </div>
         <FormField label="模型列表" help="逗号分隔；绑定时报具体型号">
           <input class="input" :value="(editing.models ?? []).join(', ')" @change="setModels(editing, $event)" />
@@ -447,7 +461,8 @@ onMounted(load)
 .legacy-zone details summary { cursor: pointer; color: var(--text-2); font-size: var(--font-13); }
 .drawer-body { padding-top: 6px; }
 .d-title { font-size: 18px; font-weight: 600; margin: 4px 0 14px; color: var(--text-1); }
-.check-row { display: flex; gap: 14px; margin: 10px 0 14px; }
-.check { display: inline-flex; align-items: center; gap: 5px; font-size: var(--font-13); color: var(--text-2); cursor: pointer; }
+.switch-rows { display: flex; flex-direction: column; gap: 10px; margin: 10px 0 14px; }
+.switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.switch-label { font-size: var(--font-13); color: var(--text-2); }
 .d-foot { margin-top: 16px; display: flex; justify-content: flex-end; gap: 8px; }
 </style>

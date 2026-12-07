@@ -84,23 +84,6 @@
   --topbar-h: 48px;
 }
 
-/* 亮色分支：沿用旧 .light 类名 */
-.light {
-  color-scheme: light;
-  --bg: #f5f7fb;
-  --panel: rgba(255, 255, 255, 0.82);
-  --panel2: #eef1f7;
-  --line: rgba(15, 23, 42, 0.1);
-  --line2: rgba(15, 23, 42, 0.2);
-  --t1: #17202f;
-  --t2: #55627a;
-  --t3: #7c89a0;
-  --acc: #0d9488;
-  --acc2: #0891b2;
-  --acc-soft: rgba(13, 148, 136, 0.1);
-  --shadow-card: 0 8px 32px rgba(15, 23, 42, 0.08);
-}
-
 /* ---- 全局基底（§3.1d 延续）---- */
 html, body, #app {
   height: 100%;
