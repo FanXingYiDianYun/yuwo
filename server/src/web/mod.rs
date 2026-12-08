@@ -263,6 +263,7 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/memory/{id}", axum::routing::delete(delete_memory))
         .route("/api/mood", get(get_mood).put(put_mood))
         .route("/api/mood/reset", post(reset_mood))
+        .route("/api/mood/history", get(mood_history))
         .route("/api/voice/test", post(voice_test))
         .route("/api/proactive", post(send_proactive_msg))
         .route("/api/proactive/quota", get(proactive_quota))
@@ -2782,17 +2783,18 @@ async fn delete_memory(
     Json(serde_json::json!({ "ok": state.store.memory_delete(id) }))
 }
 
-/// GET /api/mood。
+/// GET /api/mood（M1：返回结算值；M2：滞回标签）。
 async fn get_mood(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
-    let (v, e, at) = state.store.get_mood();
+    let (_, _, at) = state.store.get_mood();
+    let (v, e, descriptor) = state.mood_view().await;
     Json(serde_json::json!({
         "valence": v, "energy": e,
-        "descriptor": crate::chat::mood::mood_descriptor(v, e),
+        "descriptor": descriptor,
         "updated_at": at,
     }))
 }
 
-/// PUT /api/mood {"valence","energy"}：校验范围后写 kv。
+/// PUT /api/mood {"valence","energy"}：校验范围后直写（手动值不受拉扯钳制）+ 记历史 source=manual。
 async fn put_mood(
     State(state): State<std::sync::Arc<AppState>>,
     Json(body): Json<serde_json::Value>,
@@ -2808,25 +2810,39 @@ async fn put_mood(
     }
     let now = crate::chat::memory::now_secs();
     state.store.set_mood(v as f32, e as f32, now);
-    let (v, e, at) = state.store.get_mood();
+    let (lv, le, descriptor) = state.mood_view().await;
+    state.store.set_mood_label(descriptor);
+    state.store.append_mood_history(now, "manual", lv, le, descriptor);
     Ok(Json(serde_json::json!({
-        "valence": v, "energy": e,
-        "descriptor": crate::chat::mood::mood_descriptor(v, e),
-        "updated_at": at,
+        "valence": lv, "energy": le,
+        "descriptor": descriptor,
+        "updated_at": now,
     })))
 }
 
-/// POST /api/mood/reset：回到基线。
+/// POST /api/mood/reset：回到基线（直写）+ 记历史 source=reset。
 async fn reset_mood(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
     let now = crate::chat::memory::now_secs();
     let (bv, be) = crate::chat::mood::MOOD_BASELINE;
     state.store.set_mood(bv, be, now);
     let (v, e, at) = state.store.get_mood();
+    let descriptor = crate::chat::mood::mood_descriptor(v, e, None);
+    state.store.set_mood_label(descriptor);
+    state.store.append_mood_history(now, "reset", v, e, descriptor);
     Json(serde_json::json!({
         "valence": v, "energy": e,
-        "descriptor": crate::chat::mood::mood_descriptor(v, e),
+        "descriptor": descriptor,
         "updated_at": at,
     }))
+}
+
+/// M3：GET /api/mood/history?limit=200（上限钳 500）。
+async fn mood_history(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let limit: usize = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(200).clamp(1, 500);
+    Json(serde_json::json!({ "items": state.store.mood_history(limit) }))
 }
 
 /// GET /api/modules。

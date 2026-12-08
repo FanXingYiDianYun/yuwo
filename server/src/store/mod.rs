@@ -1314,6 +1314,51 @@ impl ConfigRepo {
         let _ = self.set("mood.updated_at", &now.to_string());
     }
 
+    /// M2：上次落库标签（滞回记忆；无记录 → None）。
+    pub fn get_mood_label(&self) -> Option<String> {
+        self.get("mood.label")
+    }
+
+    /// M2：写入标签（仅随 mood 写入更新；读取侧结算不写回）。
+    pub fn set_mood_label(&self, label: &str) {
+        let _ = self.set("mood.label", label);
+    }
+
+    /// M3：追加一条心情历史（append-only jsonl，data_dir/mood_history.jsonl）。
+    /// source: extract | manual | reset。写失败仅 warn，绝不阻塞主链路。
+    pub fn append_mood_history(&self, ts: i64, source: &str, valence: f32, energy: f32, label: &str) {
+        use std::io::Write;
+        let line = serde_json::json!({
+            "ts": ts, "source": source,
+            "valence": valence, "energy": energy, "label": label,
+        });
+        let path = self.data_dir.join("mood_history.jsonl");
+        match std::fs::OpenOptions::new().append(true).create(true).open(&path) {
+            Ok(mut f) => {
+                if let Err(e) = writeln!(f, "{line}") {
+                    tracing::warn!("mood_history 写入失败: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("mood_history 打开失败: {e}"),
+        }
+    }
+
+    /// M3：读最近 limit 条心情历史（jsonl 尾行优先，返回按 ts 升序的切片）。
+    /// 文件不存在 / 坏行（非 JSON）跳过。
+    pub fn mood_history(&self, limit: usize) -> Vec<serde_json::Value> {
+        let path = self.data_dir.join("mood_history.jsonl");
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let mut all: Vec<serde_json::Value> = content
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let start = all.len().saturating_sub(limit);
+        all.drain(..start);
+        all
+    }
+
     /// 供应商列表（JSON 存 kv："providers.list"）。
     pub fn providers_get(&self) -> Vec<serde_json::Value> {
         let raw = self.get("providers.list").unwrap_or_default();
@@ -1661,11 +1706,16 @@ pub fn kv_set(conn: &Connection, key: &str, value: &str) -> Result<(), anyhow::E
 /// 配置仓库：内部 Mutex 串行化同步写；键前缀 "cfg."。
 pub struct ConfigRepo {
     conn: Mutex<Connection>,
+    /// M3：数据目录（mood_history.jsonl 文件型存储锚点；open 入参内聚，避免上层再线程化）
+    data_dir: std::path::PathBuf,
 }
 
 impl ConfigRepo {
     pub fn open(data_dir: &str) -> Result<Self, anyhow::Error> {
-        Ok(Self { conn: Mutex::new(open(data_dir)?) })
+        Ok(Self {
+            conn: Mutex::new(open(data_dir)?),
+            data_dir: std::path::PathBuf::from(data_dir),
+        })
     }
 
     /// 读取配置项。

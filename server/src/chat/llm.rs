@@ -138,7 +138,16 @@ impl LlmClient {
             .as_str()
             .map(|s| s.to_string())
             .ok_or_else(|| LlmError::Request(format!("响应缺少 choices[0].message.content: {}", truncate(&text, 200))))?;
-        Ok((content, parse_usage(&v)))
+        let usage = parse_usage(&v);
+        // R9①：截断归因——每次调用记 finish_reason + completion_tokens（DEBUG 级，不记内容）；
+        // finish_reason=="length" 即 LLM 侧截断信号
+        tracing::debug!(
+            "LLM 非流式完成: finish_reason={:?} completion_tokens={} model={}",
+            v["choices"][0]["finish_reason"].as_str(),
+            usage.completion_tokens,
+            self.model
+        );
+        Ok((content, usage))
     }
 
     /// 一次补全（既有签名逐字不动；委托 complete_inner 取 content，usage 丢弃——零漂移）。
@@ -193,9 +202,12 @@ impl LlmClient {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, LlmError>>();
         use futures_util::StreamExt as _;
         let stream = resp.bytes_stream();
+        let model = self.model.clone();
         tokio::spawn(async move {
             let mut stream = stream;
             let mut buf: Vec<u8> = Vec::new();
+            // R9①：跟踪是否收到 [DONE]——连接结束却未见 [DONE] → 流侧截断信号
+            let mut got_done = false;
             // 按 \n\n 分帧（SSE 事件以空行分隔；残帧攒到下一个事件）
             while let Some(chunk) = stream.next().await {
                 let chunk = match chunk {
@@ -209,14 +221,20 @@ impl LlmClient {
                 // 逐帧处理完整事件
                 while let Some(pos) = find_double_newline(&buf) {
                     let frame: Vec<u8> = buf.drain(..pos + 2).collect();
-                    if let Some(content) = parse_sse_data(&frame)
-                        && !content.is_empty()
-                    {
-                        let _ = tx.send(Ok(content));
+                    match parse_sse_frame(&frame) {
+                        SseFrame::Done => got_done = true,
+                        SseFrame::Content(content) if !content.is_empty() => {
+                            let _ = tx.send(Ok(content));
+                        }
+                        _ => {}
                     }
                 }
             }
-            // 连接结束（无 [DONE] 也结束）：不补发 done，让调用方 recv None 收尾
+            if !got_done {
+                // R9①：流提前终止（无 [DONE] 即连接结束）——截断归因的流侧证据；
+                // 行为不变（仍不补发 done，调用方 recv None 收尾），仅记 WARN
+                tracing::warn!("流提前终止：连接结束但未收到 [DONE]，回复可能被截断 model={}", model);
+            }
         });
         Ok(rx)
     }
@@ -227,10 +245,21 @@ fn find_double_newline(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\n\n")
 }
 
+/// SSE 帧解析结果（R9①：区分 [DONE] 与空帧，供 got_done 跟踪）。
+#[derive(Debug)]
+enum SseFrame {
+    /// 普通内容帧（可能为空串 = null content 跳过）
+    Content(String),
+    /// data: [DONE] 结束标记
+    Done,
+    /// 无 data 行 / 非 JSON（keepalive 等）
+    Skip,
+}
+
 /// 解析一个 SSE 事件帧：跳过非 data: 行，收集 data: 行（concat 后 JSON 解析）；只取 delta.content；
-/// 推理模型的 delta.reasoning_content 一律忽略；"data: [DONE]" → None（结束标记，不发内容）。
+/// 推理模型的 delta.reasoning_content 一律忽略；"data: [DONE]" → Done。
 /// 非 JSON data 行（如 keepalive 注释包成 data）→ 静默跳过。
-fn parse_sse_data(frame: &[u8]) -> Option<String> {
+fn parse_sse_frame(frame: &[u8]) -> SseFrame {
     let text = String::from_utf8_lossy(frame);
     let mut data = String::new();
     let mut is_done = false;
@@ -245,18 +274,19 @@ fn parse_sse_data(frame: &[u8]) -> Option<String> {
         }
     }
     if is_done {
-        return None;
+        return SseFrame::Done;
     }
     if data.is_empty() {
-        return None;
+        return SseFrame::Skip;
     }
     let v: serde_json::Value = match serde_json::from_str(&data) {
         Ok(v) => v,
-        Err(_) => return None,
+        Err(_) => return SseFrame::Skip,
     };
-    v["choices"][0]["delta"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
+    match v["choices"][0]["delta"]["content"].as_str() {
+        Some(s) => SseFrame::Content(s.to_string()),
+        None => SseFrame::Skip,
+    }
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -334,9 +364,17 @@ impl LlmClient {
         let content = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| LlmError::Request(format!("响应缺少 content: {}", truncate(&text, 200))))?;
+        // R9①：提取调用同样记 finish_reason + completion_tokens（DEBUG 级，不记内容）
+        let usage = parse_usage(&v);
+        tracing::debug!(
+            "LLM JSON 提取完成: finish_reason={:?} completion_tokens={} model={}",
+            v["choices"][0]["finish_reason"].as_str(),
+            usage.completion_tokens,
+            self.model
+        );
         // 直接解析；失败 → 取 {..} 子串再解析
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(content) {
-            return Ok((parsed, parse_usage(&v)));
+            return Ok((parsed, usage));
         }
         let first = content.find('{').ok_or_else(|| {
             LlmError::Request(format!("content 非 JSON: {}", truncate(content, 200)))
@@ -504,6 +542,55 @@ data: [DONE]
             }
         }
         assert_eq!(out, "答案", "只累计 content，reasoning/null 帧应被忽略: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn llm_stream_without_done_still_delivers() {
+        // R9①：连接结束但无 [DONE] → 内容照常投递（行为不变），内部记 WARN"流提前终止"（副作用不断言）。
+        // 校验 got_done 逻辑不吞帧、recv None 正常收尾。
+        const SSE_NO_DONE: &str = "\
+data: {\"choices\":[{\"delta\":{\"content\":\"前半\"}}]}
+
+data: {\"choices\":[{\"delta\":{\"content\":\"后半\"}}]}
+
+";
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    axum::body::Body::from(SSE_NO_DONE.as_bytes().to_vec()),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = LlmClient::new(&format!("http://{addr}"), "k", "m");
+        let mut rx = client.complete_stream(&turns()).await.expect("应建立流");
+        let mut out = String::new();
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok(delta) => out.push_str(&delta),
+                Err(e) => panic!("无 [DONE] 流不应报读错: {e}"),
+            }
+        }
+        assert_eq!(out, "前半后半", "无 [DONE] 也应收齐已发帧: {out:?}");
+    }
+
+    #[test]
+    fn parse_sse_frame_classifies() {
+        // R9①：SseFrame 三态——[DONE] → Done，内容帧 → Content，空/垃圾帧 → Skip
+        let done = br#"data: [DONE]"#;
+        assert!(matches!(parse_sse_frame(done), SseFrame::Done));
+        let content = br#"data: {"choices":[{"delta":{"content":"hi"}}]}"#;
+        match parse_sse_frame(content) {
+            SseFrame::Content(s) => assert_eq!(s, "hi"),
+            other => panic!("应 Content，实际 {other:?}"),
+        }
+        let empty = br#": keepalive comment"#;
+        assert!(matches!(parse_sse_frame(empty), SseFrame::Skip));
     }
 
     #[tokio::test]

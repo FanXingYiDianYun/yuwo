@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 use crate::chat::llm::{ChatTurn, LlmClient};
-use crate::chat::mood::{decay_apply, mood_descriptor};
+use crate::chat::mood::{apply_mood_update, mood_descriptor};
 use crate::policies::cleaning::CleaningConfig;
 use crate::store::{ConfigRepo, MemoryItem};
 
@@ -105,7 +105,7 @@ impl MemoryService {
             Err(_) => return,
         };
         // 提取提示词（任务书 4.1 逐字；UI-2 轮追加一行硬令防投毒）
-        let system = "你是记忆提取器。根据最近一轮对话（用户消息与助手回复），只输出一个 JSON 对象：{\"memories\":[\"本轮对话中值得长期记住的事实\"],\"person\":[\"关于说话用户本人的长期事实\"],\"mood\":{\"valence\":-1到1的小数,\"energy\":0到1的小数}}。memories 最多 2 条、person 最多 2 条、每条不超过 50 个字，没有就给空数组；person 只记录说话者本人主动透露的长期信息（自称/称呼、喜好、特征），不要记录第三方或临时信息；不要记录密码、密钥、地址等敏感信息；valence 表示这轮对话给对方留下的情绪倾向，energy 表示对方的活跃程度。禁止输出 JSON 之外的任何内容。不要记录负面评价、人身攻击或侮辱性内容；只记录中性、正面或有用的长期事实。";
+        let system = "你是记忆提取器。根据最近一轮对话（用户消息与助手回复），只输出一个 JSON 对象：{\"memories\":[\"本轮对话中值得长期记住的事实\"],\"person\":[\"关于说话用户本人的长期事实\"],\"mood\":{\"valence\":-1到1的小数,\"energy\":0到1的小数}}。memories 最多 2 条、person 最多 2 条、每条不超过 50 个字，没有就给空数组；person 只记录说话者本人主动透露的长期信息（自称/称呼、喜好、特征），不要记录第三方或临时信息；不要记录密码、密钥、地址等敏感信息；valence 表示这轮对话给对方留下的情绪倾向，energy 表示对方的活跃程度。mood 是对本轮对话情绪的评估值（valence -1..1 负面到正面，energy 0..1 平静到兴奋），不是累计值。禁止输出 JSON 之外的任何内容。不要记录负面评价、人身攻击或侮辱性内容；只记录中性、正面或有用的长期事实。";
         let user = format!("用户说：{user_text}\n助手回复：{assistant_text}");
         let messages = [
             ChatTurn { role: "system", content: system.to_string() },
@@ -164,17 +164,26 @@ impl MemoryService {
                 }
             }
         }
-        // mood：旧值 → 衰减叠加 → 写回
-        let (old_v, old_e, updated_at) = self.repo.get_mood();
-        let elapsed_days = if updated_at == 0 {
-            0.0
-        } else {
-            (now_secs - updated_at).max(0) as f32 / 86400.0
-        };
-        let dv = parsed["mood"]["valence"].as_f64().unwrap_or(0.0) as f32;
-        let de = parsed["mood"]["energy"].as_f64().unwrap_or(0.0) as f32;
-        let (v, e) = decay_apply(old_v, old_e, elapsed_days, dv, de);
-        self.repo.set_mood(v, e, now_secs);
+        // mood（M1/M2/M3）：读取侧结算 → 目标拉扯写回 + 滞回标签落库 + 历史追加。
+        // target = 本轮 LLM 评估值（M0 确认：评估值=目标值，非增量）。无 mood 字段则整体跳过。
+        if parsed.get("mood").is_some() {
+            let (old_v, old_e, updated_at) = self.repo.get_mood();
+            let elapsed_hours = if updated_at == 0 {
+                0.0
+            } else {
+                (now_secs - updated_at).max(0) as f32 / 3600.0
+            };
+            let tv = parsed["mood"]["valence"].as_f64().unwrap_or(0.0) as f32;
+            let te = parsed["mood"]["energy"].as_f64().unwrap_or(0.0) as f32;
+            let (v, e) = apply_mood_update(old_v, old_e, elapsed_hours, tv, te);
+            // M2：标签按结算旧标签滞回计算（prev = 上次落库标签）
+            let prev_label = self.repo.get_mood_label();
+            let label = mood_descriptor(v, e, prev_label.as_deref());
+            self.repo.set_mood(v, e, now_secs);
+            self.repo.set_mood_label(label);
+            // M3：历史追加（source=extract）
+            self.repo.append_mood_history(now_secs, "extract", v, e, label);
+        }
     }
 }
 
@@ -218,9 +227,9 @@ pub fn build_system(
     parts.join("\n\n")
 }
 
-/// mood 行文案。
-pub fn mood_line(mv: f32, me: f32) -> String {
-    format!("当前心情：{}。", mood_descriptor(mv, me))
+/// mood 行文案（M2：prev_label 传入做滞回；无记录 None）。
+pub fn mood_line(mv: f32, me: f32, prev_label: Option<&str>) -> String {
+    format!("当前心情：{}。", mood_descriptor(mv, me, prev_label))
 }
 
 #[cfg(test)]

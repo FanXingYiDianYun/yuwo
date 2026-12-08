@@ -134,13 +134,23 @@ impl AppState {
         }
     }
 
-    /// 当前心情（无记录 → None）。
+    /// 当前心情（M1：读取侧结算，只读不写回；无记录 → baseline）。
+    /// hub 注入与面板读取共用此结算逻辑，保证两处一致。
     pub async fn get_mood(&self) -> (f32, f32) {
         let (v, e, at) = self.store.get_mood();
         if at == 0 {
             return (MOOD_BASE.0, MOOD_BASE.1);
         }
-        (v, e)
+        let elapsed_hours = (crate::chat::memory::now_secs() - at).max(0) as f32 / 3600.0;
+        crate::chat::mood::settle_mood(v, e, elapsed_hours)
+    }
+
+    /// M1/M2：面板共用视图——结算值 + 滞回标签（prev_label 取存储标签做滞回记忆，读取侧不写回）。
+    pub async fn mood_view(&self) -> (f32, f32, &'static str) {
+        let (v, e) = self.get_mood().await;
+        let prev = self.store.get_mood_label();
+        let descriptor = crate::chat::mood::mood_descriptor(v, e, prev.as_deref());
+        (v, e, descriptor)
     }
 
     /// 是否存在心情记录。

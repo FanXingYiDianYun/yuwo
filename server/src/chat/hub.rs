@@ -1351,8 +1351,10 @@ pub(crate) async fn build_main_messages(
     // 7) 组装 messages：system = 心情行 → 会话记忆块 → 人物记忆块 → 表情包目录 → 人格 → 行为边界（边界最后=最高遵从显著性）
     let persona = state.policies.read_persona();
     let boundary = state.policies.read_boundary();
+    // M1/M2：注入共用结算视图（面板与注入同函数保证一致）；prev_label 做滞回（读取侧不写回）
     let (mv, me) = state.get_mood().await;
-    let mood_text = if state.has_mood_record().await { mood_line(mv, me) } else { String::new() };
+    let prev_label = state.store.get_mood_label();
+    let mood_text = if state.has_mood_record().await { mood_line(mv, me, prev_label.as_deref()) } else { String::new() };
     let mut memory_block = state.memory.inject_context(chat).await;
     let injects = modules.collect_injections(ctx).await;
     if !injects.is_empty() {

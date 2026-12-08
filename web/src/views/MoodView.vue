@@ -1,11 +1,31 @@
 <script setup lang="ts">
 // UI-3b 阶段3 §4.2：记忆与做梦页——心情卡（V/E 滑条+手动+重置）
 // + 做梦状态卡（status/频率/手动触发）+ 梦日志卡（默认 done/rejected/error + 聚合行可展开全量）。
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { getDreamLog, getDreamStatus, getMood, putMood, resetMood, runMemoryDream, type DreamLogRow, type DreamStatus, type MoodState } from '../api'
+// UI-3d M3：心情历史双线 sparkline（v/e 两系列最近 200 点，复用仪表盘 ECharts 模式）。
+import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import * as echarts from 'echarts/core'
+import { LineChart } from 'echarts/charts'
+import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import { getDreamLog, getDreamStatus, getMood, getMoodHistory, putMood, resetMood, runMemoryDream, type DreamLogRow, type DreamStatus, type MoodHistoryPoint, type MoodState } from '../api'
 import { toast } from '../components/toast'
 import UiSlider from '../components/UiSlider.vue'
 import { usePolling } from '../composables/usePolling'
+
+echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
+
+// 图表字体/颜色读 CSS token（随主题）
+function chartStyle() {
+  const cs = getComputedStyle(document.documentElement)
+  return {
+    fontFamily: `${cs.getPropertyValue('--font-mono').trim()}, sans-serif`,
+    text2: cs.getPropertyValue('--text-2').trim() || '#9aa7bd',
+    text3: cs.getPropertyValue('--text-3').trim() || '#64748b',
+    border: cs.getPropertyValue('--border').trim() || 'rgba(255,255,255,.08)',
+    accent: cs.getPropertyValue('--accent').trim() || '#7c8cff',
+    accent2: cs.getPropertyValue('--accent-2').trim() || '#22d3ee',
+  }
+}
 
 // ---------- 心情 ----------
 const state = ref<MoodState | null>(null)
@@ -49,11 +69,54 @@ async function load() {
   } catch { /* toast 已提示 */ }
 }
 
+// ---------- M3：心情历史双线 sparkline ----------
+const hist = shallowRef<MoodHistoryPoint[]>([])
+const histEl = ref<HTMLElement | null>(null)
+let histChart: echarts.ECharts | null = null
+let histRo: ResizeObserver | null = null
+const SOURCE_ZH: Record<string, string> = { extract: '对话提取', manual: '手动', reset: '重置' }
+
+async function loadHistory() {
+  try {
+    const r = await getMoodHistory(200)
+    hist.value = r.items
+    renderHistory()
+  } catch { /* toast 已提示 */ }
+}
+
+function renderHistory() {
+  if (!histChart) return
+  const st = chartStyle()
+  const pts = hist.value
+  const xs = pts.map((p) => new Date(p.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' }))
+  histChart.setOption({
+    textStyle: { fontFamily: st.fontFamily },
+    color: [st.accent, st.accent2],
+    grid: { left: 34, right: 12, top: 28, bottom: 22 },
+    legend: { show: pts.length > 0, top: 2, right: 4, textStyle: { color: st.text2, fontSize: 11, fontFamily: st.fontFamily }, data: ['愉悦度', '活跃度'] },
+    xAxis: { type: 'category', data: xs, axisLabel: { color: st.text3, fontSize: 10, fontFamily: st.fontFamily }, axisLine: { lineStyle: { color: st.border } } },
+    yAxis: { type: 'value', min: -1, max: 1, splitLine: { lineStyle: { color: st.border } }, axisLabel: { color: st.text3, fontSize: 10, fontFamily: st.fontFamily } },
+    tooltip: {
+      trigger: 'axis',
+      formatter: (params: Array<{ dataIndex: number }>) => {
+        const p = pts[params[0]?.dataIndex ?? 0]
+        if (!p) return ''
+        return `${new Date(p.ts * 1000).toLocaleString('zh-CN', { hour12: false })}<br/>愉悦度 ${p.valence.toFixed(2)} · 活跃度 ${p.energy.toFixed(2)}<br/>${p.label}（${SOURCE_ZH[p.source] ?? p.source}）`
+      },
+    },
+    series: [
+      { name: '愉悦度', type: 'line', smooth: true, showSymbol: false, data: pts.map((p) => +p.valence.toFixed(3)), lineStyle: { width: 1.5 } },
+      { name: '活跃度', type: 'line', smooth: true, showSymbol: false, data: pts.map((p) => +p.energy.toFixed(3)), lineStyle: { width: 1.5 } },
+    ],
+  })
+}
+
 async function save() {
   try {
     state.value = await putMood(vNum.value, eNum.value)
     vInput.value = String(state.value.valence)
     eInput.value = String(state.value.energy)
+    await loadHistory() // M3：手动写入即入历史
     toast('已保存')
   } catch { /* toast 已提示 */ }
 }
@@ -63,6 +126,7 @@ async function reset() {
     state.value = await resetMood()
     vInput.value = String(state.value.valence)
     eInput.value = String(state.value.energy)
+    await loadHistory() // M3：重置即入历史
     toast('已重置')
   } catch { /* toast 已提示 */ }
 }
@@ -139,6 +203,8 @@ async function pollMood() {
       vInput.value = String(state.value.valence)
       eInput.value = String(state.value.energy)
     }
+    // M3：轮询顺带增量刷新历史（对话提取后曲线可见）
+    await loadHistory()
   } catch { /* 保留旧数据 */ }
   markUpdated()
 }
@@ -164,10 +230,20 @@ onMounted(() => {
   loadDream()
   moodPoller.start()
   dreamPoller.start()
+  // M3：历史双线 sparkline（先 init 再拉数，renderHistory 依赖图表实例）
+  if (histEl.value) {
+    histChart = echarts.init(histEl.value)
+    histRo = new ResizeObserver(() => histChart?.resize())
+    histRo.observe(histEl.value)
+  }
+  loadHistory()
 })
 onUnmounted(() => {
   moodPoller.stop()
   dreamPoller.stop()
+  histRo?.disconnect()
+  histChart?.dispose()
+  histChart = null
 })
 </script>
 
@@ -204,7 +280,18 @@ onUnmounted(() => {
       <div class="mood-actions">
         <button class="btn btn-primary" :disabled="!dirty" @click="save">保存</button>
         <button class="btn btn-secondary" @click="reset">重置</button>
-        <span class="hint">心情由每轮对话自动更新，并随时间向基线（0.0 / 0.5）回归；手动修改立即生效。</span>
+        <span class="hint">心情由每轮对话温和更新（目标拉扯+非对称衰减：负面缠绵、正面快退）；标签滞回防抖；手动修改立即生效。</span>
+      </div>
+    </section>
+
+    <!-- M3：心情历史（v/e 双线，最近 200 点） -->
+    <section class="card reveal">
+      <div class="card-title-row">
+        <div class="card-title">心情历史（最近 {{ hist.length }} 点）</div>
+        <button class="btn btn-link" @click="loadHistory">刷新历史</button>
+      </div>
+      <div ref="histEl" class="hist-chart">
+        <div v-if="!hist.length" class="hint hist-empty">暂无历史——对话提取/手动保存/重置后自动记录。</div>
       </div>
     </section>
 
@@ -273,6 +360,10 @@ onUnmounted(() => {
   height: 4px;
 }
 .mood-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* M3：历史双线 sparkline 容器 */
+.hist-chart { height: 150px; width: 100%; position: relative; }
+.hist-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+.card-title-row .btn-link { margin-left: auto; }
 .dream-status { display: flex; gap: 18px; flex-wrap: wrap; margin-bottom: 8px; }
 .ds-item { font-size: var(--font-13); color: var(--text-2); }
 .ds-item b { font-size: var(--font-14); color: var(--text-1); }

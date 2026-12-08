@@ -429,6 +429,19 @@ export function resetMood(): Promise<MoodState> {
   return request<MoodState>('/mood/reset', { method: 'POST' })
 }
 
+// M3：心情历史点（append-only jsonl；v/e 双线 sparkline 数据源）
+export interface MoodHistoryPoint {
+  ts: number
+  source: 'extract' | 'manual' | 'reset' | string
+  valence: number
+  energy: number
+  label: string
+}
+
+export function getMoodHistory(limit = 200): Promise<{ items: MoodHistoryPoint[] }> {
+  return request<{ items: MoodHistoryPoint[] }>(`/mood/history?limit=${limit}`)
+}
+
 export function getChatlogDates(): Promise<{ dates: string[] }> {
   return request<{ dates: string[] }>('/chatlog/dates')
 }
