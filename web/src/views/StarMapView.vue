@@ -166,6 +166,84 @@ let camTo = { x: 0, y: 0, scale: 1 }
 let camAnimStart = 0
 let camAnimating = false
 let camP = 0 // 焦点进度（0 全景 ↔ 1 聚焦）
+const CAM_ANIM_MS = 800 // R7④：聚焦过渡 800ms easeOutCubic（上轮 600ms 偏硬）
+
+// ---------- R7 相机交互（拖拽平移 + 惯性 / 滚轮阻尼缩放 / 帧预算） ----------
+const ZOOM_MIN = 0.6
+const ZOOM_MAX = 2.4
+const ZOOM_LERP = 0.12        // 每帧 lerp 系数（R7③）
+const INERTIA_DECAY = 0.94    // 每帧速度衰减（R7②）
+const INERTIA_STOP = 0.05     // <0.05 世界 px/帧 → 停止
+const DRAG_SUPPRESS_PX = 4    // 拖动距离 >4px 判定拖拽（抑制误触发点击）
+const PRIMITIVES_BUDGET = 1500 // R7⑦ 帧预算
+let scaleTarget = 1
+let dragging = false
+let dragMoved = false
+let dragStart = { x: 0, y: 0 }
+let lastPointer = { x: 0, y: 0 }
+const velHist: { t: number; x: number; y: number }[] = []
+let inertVX = 0
+let inertVY = 0
+let inertLast = 0
+let primBudget = PRIMITIVES_BUDGET // 每帧重置
+function spendPrim(n: number): boolean {
+  primBudget -= n
+  return primBudget > 0
+}
+// 子节点悬浮 tooltip（R7⑤：全文浮层 div）
+const tip = ref<{ x: number; y: number; text: string } | null>(null)
+
+function onWheel(e: WheelEvent) {
+  if (reduced) return
+  e.preventDefault()
+  const f = Math.exp(-e.deltaY * 0.0015)
+  scaleTarget = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, scaleTarget * f))
+  camAnimating = false // 滚轮接管：取消焦点动画/惯性
+  inertVX = 0
+  inertVY = 0
+}
+function onPointerDown(e: PointerEvent) {
+  if (reduced) return
+  dragging = true
+  dragMoved = false
+  dragStart = { x: e.clientX, y: e.clientY }
+  lastPointer = { x: e.clientX, y: e.clientY }
+  velHist.length = 0
+  velHist.push({ t: performance.now(), x: cam.x, y: cam.y })
+  inertVX = 0
+  inertVY = 0
+  camAnimating = false
+  tip.value = null
+  canvas?.setPointerCapture?.(e.pointerId)
+}
+function onPointerMove(e: PointerEvent) {
+  if (!dragging) return
+  const dx = e.clientX - lastPointer.x
+  const dy = e.clientY - lastPointer.y
+  cam.x -= dx / cam.scale
+  cam.y -= dy / cam.scale
+  lastPointer = { x: e.clientX, y: e.clientY }
+  if (Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y) > DRAG_SUPPRESS_PX) {
+    dragMoved = true
+    hoverIdx = -1
+  }
+  const now = performance.now()
+  velHist.push({ t: now, x: cam.x, y: cam.y })
+  if (velHist.length > 3) velHist.shift() // 近 3 帧速度采样
+}
+function onPointerUp(e: PointerEvent) {
+  if (!dragging) return
+  dragging = false
+  canvas?.releasePointerCapture?.(e.pointerId)
+  // 释放惯性：速度 = 采样窗口内世界位移 / 时间
+  const a = velHist[0]
+  const b = velHist[velHist.length - 1]
+  if (a && b && b.t > a.t) {
+    inertVX = (b.x - a.x) / (b.t - a.t) // 世界 px/ms
+    inertVY = (b.y - a.y) / (b.t - a.t)
+    inertLast = performance.now()
+  }
+}
 
 function buildChildren(ti: number) {
   const p = nodes[ti]
@@ -206,6 +284,9 @@ function backToOverview() {
 function startCam(to: { x: number; y: number; scale: number }, isFocus: boolean) {
   camFrom = { ...cam }
   camTo = to
+  scaleTarget = to.scale
+  inertVX = 0
+  inertVY = 0
   if (reduced) {
     cam = { ...to }
     camP = isFocus ? 1 : 0
@@ -215,6 +296,9 @@ function startCam(to: { x: number; y: number; scale: number }, isFocus: boolean)
   camAnimating = true
   // camP：focus 0→1；overview 1→0
   camP = isFocus ? 0 : 1
+}
+function easeOutCubic(p: number): number {
+  return 1 - Math.pow(1 - p, 3)
 }
 function onKey(e: KeyboardEvent) {
   if (e.key === 'Escape' && viewMode.value === 'focus') backToOverview()
@@ -303,16 +387,33 @@ function draw(now: number) {
   if (!ctx) return
   const C = ctx
   const t = now / 1000
+  primBudget = PRIMITIVES_BUDGET // R7⑦：每帧重置图元预算
 
-  // 相机插值（600ms ease）
+  // 相机插值（R7④ 800ms easeOutCubic）+ R7② 拖拽惯性 + R7③ 滚轮阻尼 lerp
   if (camAnimating) {
-    const p = Math.min(1, (now - camAnimStart) / 600)
-    const e = 1 - Math.pow(1 - p, 3)
+    const p = Math.min(1, (now - camAnimStart) / CAM_ANIM_MS)
+    const e = easeOutCubic(p)
     cam.x = camFrom.x + (camTo.x - camFrom.x) * e
     cam.y = camFrom.y + (camTo.y - camFrom.y) * e
     cam.scale = camFrom.scale + (camTo.scale - camFrom.scale) * e
     camP = viewMode.value === 'focus' ? e : 1 - e
     if (p >= 1) camAnimating = false
+  } else if (!dragging) {
+    // R7② 惯性（速度 0.94/帧衰减，<0.05 停止）
+    if (Math.abs(inertVX) > INERTIA_STOP || Math.abs(inertVY) > INERTIA_STOP) {
+      const dt = Math.max(1, now - inertLast)
+      inertVX *= INERTIA_DECAY
+      inertVY *= INERTIA_DECAY
+      cam.x -= inertVX * dt
+      cam.y -= inertVY * dt
+      inertLast = now
+      if (Math.abs(inertVX) <= INERTIA_STOP && Math.abs(inertVY) <= INERTIA_STOP) { inertVX = 0; inertVY = 0 }
+    }
+    // R7③ 滚轮缩放阻尼（每帧 lerp 0.12 逼近目标）
+    if (Math.abs(cam.scale - scaleTarget) > 0.001) {
+      cam.scale += (scaleTarget - cam.scale) * ZOOM_LERP
+      if (Math.abs(cam.scale - scaleTarget) <= 0.001) cam.scale = scaleTarget
+    }
   }
 
   C.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -334,7 +435,7 @@ function draw(now: number) {
     const ca = focused ? 0.15 : 1
     C.save()
     C.globalAlpha = ca
-    C.shadowBlur = rr * 1.8 * (reduced ? 1 : 1 + 0.25 * Math.sin(t * 1.2 + centerPhase))
+    C.shadowBlur = rr * 2.2 * (reduced ? 1 : 1 + 0.2 * Math.sin(t * 1.2 + centerPhase)) // R7① ≥2.2×r
     C.shadowColor = GOLD
     const cg = C.createRadialGradient(cx0, cy0, 0, cx0, cy0, rr)
     cg.addColorStop(0, hexA('#ffffff', 0.95))
@@ -344,6 +445,14 @@ function draw(now: number) {
     C.fillStyle = cg
     C.beginPath()
     C.arc(cx0, cy0, rr, 0, Math.PI * 2)
+    C.fill()
+    // R7① 第二层 halo（外圈 r×1.6，alpha .12）
+    const hg = C.createRadialGradient(cx0, cy0, rr * 0.6, cx0, cy0, rr * 1.6)
+    hg.addColorStop(0, hexA(GOLD, 0.12))
+    hg.addColorStop(1, hexA(GOLD, 0))
+    C.fillStyle = hg
+    C.beginPath()
+    C.arc(cx0, cy0, rr * 1.6, 0, Math.PI * 2)
     C.fill()
     C.restore()
     for (const ring of centerRings) {
@@ -421,7 +530,7 @@ function draw(now: number) {
     // 光球 + 呼吸
     const breath = reduced ? 1 : 1 + 0.06 * Math.sin(t * 1.2 + n.phase)
     const rr = n.r * breath
-    const blur = n.r * 1.8 * (reduced ? 1 : 1 + 0.25 * Math.sin(t * 1.2 + n.phase)) * (isHover ? 1.6 : 1)
+    const blur = n.r * 2.2 * (reduced ? 1 : 1 + 0.2 * Math.sin(t * 1.2 + n.phase)) * (isHover ? 1.6 : 1) // R7① ≥2.2×r
     C.save()
     C.globalAlpha = nodeAlpha
     C.shadowBlur = blur
@@ -435,7 +544,31 @@ function draw(now: number) {
     C.beginPath()
     C.arc(n.x, n.y, rr, 0, Math.PI * 2)
     C.fill()
+    // R7① 第二层 halo（外圈 r×1.6，alpha .12）
+    const ngh = C.createRadialGradient(n.x, n.y, rr * 0.5, n.x, n.y, rr * 1.6)
+    ngh.addColorStop(0, hexA(col, 0.12))
+    ngh.addColorStop(1, hexA(col, 0))
+    C.fillStyle = ngh
+    C.beginPath()
+    C.arc(n.x, n.y, rr * 1.6, 0, Math.PI * 2)
+    C.fill()
     C.restore()
+    // R7⑥ 聚焦态：父节点环高亮（双环金边）
+    if (isFocus) {
+      C.save()
+      C.globalAlpha = nodeAlpha
+      C.strokeStyle = hexA('#ffffff', 0.5)
+      C.lineWidth = 1.5
+      C.beginPath()
+      C.arc(n.x, n.y, rr + 6, 0, Math.PI * 2)
+      C.stroke()
+      C.strokeStyle = hexA(GOLD, 0.4)
+      C.lineWidth = 1
+      C.beginPath()
+      C.arc(n.x, n.y, rr + 11, 0, Math.PI * 2)
+      C.stroke()
+      C.restore()
+    }
     // 椭圆轨道环
     for (const ring of nodeMeta[i].rings) {
       const a = reduced ? ring.angle0 : ring.angle0 + t * ring.omega
@@ -445,9 +578,10 @@ function draw(now: number) {
       C.ellipse(n.x, n.y, rr * ring.radius, rr * ring.radius * ring.squash, a, 0, Math.PI * 2)
       C.stroke()
     }
-    // 内部闪烁
+    // 内部闪烁（R7⑦ 帧预算：超限停画，视觉降级不崩帧）
     if (!reduced && !focused) {
       for (const sp of nodeMeta[i].sparks) {
+        if (!spendPrim(1)) break
         const alpha = 0.3 + 0.7 * (0.5 + 0.5 * Math.sin((Math.PI * 2 * t) / sp.period + sp.phase))
         C.globalAlpha = alpha
         C.fillStyle = col
@@ -495,23 +629,31 @@ function draw(now: number) {
     C.globalAlpha = 1
 
     // A17 子节点（聚焦主题 samples 环绕展开，淡入 + 从父节点飞出）
+    // R7⑥ 入场交错 40ms/个 + 父→子二次贝塞尔；R7⑤ 标签两行折行 + pill 底 + hover tooltip
     if (isFocus && childNodes.length) {
       const parent = n
       childNodes.forEach((cn, k) => {
+        // R7⑥ 交错：每个子节点入场延迟 k*40ms（easeOutCubic，起点晚 120ms 让父镜头先动）
+        const localP = reduced ? 1 : Math.max(0, Math.min(1, (now - camAnimStart - 120 - k * 40) / 500))
+        const cP = easeOutCubic(localP) * camP
         // 飞出插值
-        const cx = parent.x + (cn.fx - parent.x) * camP
-        const cy = parent.y + (cn.fy - parent.y) * camP
-        // 父→子 细边
-        C.strokeStyle = hexA(col, 0.3 * camP)
-        C.lineWidth = 1
-        C.beginPath()
-        C.moveTo(parent.x, parent.y)
-        C.lineTo(cx, cy)
-        C.stroke()
-        // 子节点光球
+        const cx = parent.x + (cn.fx - parent.x) * cP
+        const cy = parent.y + (cn.fy - parent.y) * cP
+        // 父→子 二次贝塞尔（R7⑥；控制点向父侧外扩，弧线柔和）
+        if (cP > 0.02 && spendPrim(2)) {
+          const mx = (parent.x + cx) / 2 + (parent.y - cy) * 0.18
+          const my = (parent.y + cy) / 2 - (parent.x - cx) * 0.18
+          C.strokeStyle = hexA(col, 0.3 * cP)
+          C.lineWidth = 1
+          C.beginPath()
+          C.moveTo(parent.x, parent.y)
+          C.quadraticCurveTo(mx, my, cx, cy)
+          C.stroke()
+        }
+        // 子节点光球（R7① 辉光 ≥2.2r + halo）
         C.save()
-        C.globalAlpha = camP
-        C.shadowBlur = cn.r * 2
+        C.globalAlpha = cP
+        C.shadowBlur = cn.r * 2.2
         C.shadowColor = col
         const cg = C.createRadialGradient(cx, cy, 0, cx, cy, cn.r + 3)
         cg.addColorStop(0, hexA('#ffffff', 0.9))
@@ -522,18 +664,12 @@ function draw(now: number) {
         C.arc(cx, cy, cn.r + 3, 0, Math.PI * 2)
         C.fill()
         C.restore()
-        // 子节点标签（截 12 字）
-        C.globalAlpha = camP
-        C.font = `500 12px sans-serif`
-        C.textAlign = 'left'
-        C.textBaseline = 'middle'
-        C.strokeStyle = hexA(INK, 0.9)
-        C.lineWidth = 3
-        C.strokeText(cn.label, cx + cn.r + 5, cy)
-        C.fillStyle = col
-        C.fillText(cn.label, cx + cn.r + 5, cy)
+        // 子节点标签（R7⑤：两行折行 measureText + 深色 pill 底 rgba(11,15,26,.72) 圆角 6）
+        if (cP > 0.05 && spendPrim(3)) {
+          drawChildLabel(C, cn, cx + cn.r + 6, cy, cP, col)
+        }
         C.globalAlpha = 1
-        // 命中用：缓存子节点当前位置
+        // 命中用：缓存子节点当前位置（含交错进度，点击早于入场完成仍可命中最终位）
         childNodes[k].x = cx
         childNodes[k].y = cy
       })
@@ -542,6 +678,44 @@ function draw(now: number) {
 
   ;(window as unknown as Record<string, number>).__smFrames =
     ((window as unknown as Record<string, number>).__smFrames ?? 0) + 1
+}
+
+// R7⑤：子节点标签——两行折行（measureText 按 12 字上限切两行）+ 深色 pill 底（rgba(11,15,26,.72) 圆角 6）
+function drawChildLabel(C: CanvasRenderingContext2D, cn: ChildNode, x: number, y: number, alpha: number, col: string) {
+  const L = cn.label // 已截 12 字 + 「…」
+  const mid = Math.ceil([...L].length / 2)
+  const chars = [...L]
+  const l1 = chars.slice(0, mid).join('')
+  const l2 = chars.slice(mid).join('')
+  const lines = l2 ? [l1, l2] : [l1]
+  C.save()
+  C.globalAlpha = alpha
+  C.font = '500 11px sans-serif'
+  C.textAlign = 'left'
+  C.textBaseline = 'top'
+  const lh = 13
+  const w = Math.max(C.measureText(l1).width, l2 ? C.measureText(l2).width : 0) + 12
+  const h = lines.length * lh + 8
+  // 深色 pill 底
+  C.fillStyle = 'rgba(11, 15, 26, 0.72)'
+  roundRect(C, x - 6, y - h / 2, w, h, 6)
+  C.fill()
+  C.strokeStyle = hexA(col, 0.4)
+  C.lineWidth = 1
+  roundRect(C, x - 6, y - h / 2, w, h, 6)
+  C.stroke()
+  C.fillStyle = '#E5EAF2'
+  lines.forEach((ln, i) => C.fillText(ln, x, y - h / 2 + 4 + i * lh))
+  C.restore()
+}
+function roundRect(C: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
+  C.beginPath()
+  C.moveTo(x + r, y)
+  C.arcTo(x + w, y, x + w, y + h, r)
+  C.arcTo(x + w, y + h, x, y + h, r)
+  C.arcTo(x, y + h, x, y, r)
+  C.arcTo(x, y, x + w, y, r)
+  C.closePath()
 }
 
 function hexA(hex: string, a: number): string {
@@ -597,6 +771,7 @@ function hitTest(e: MouseEvent): Hit {
   return { type: 'blank' }
 }
 function onMove(e: MouseEvent) {
+  if (dragging) { tip.value = null; return } // 拖拽中不显 tooltip
   const hit = hitTest(e)
   const idx = hit.type === 'node' ? hit.idx : -1
   if (idx !== hoverIdx) {
@@ -604,8 +779,23 @@ function onMove(e: MouseEvent) {
     if (canvas) canvas.style.cursor = idx === -1 && hit.type !== 'child' ? 'default' : 'pointer'
     if (reduced) drawStatic()
   }
+  // R7⑤：子节点 hover → 全文 tooltip（浮层 div）
+  if (hit.type === 'child') {
+    const rect = canvas!.getBoundingClientRect()
+    const c = childNodes[hit.idx]
+    const t = topics.value[c.topicIdx]
+    const full = t?.samples[c.sampleIdx] ?? ''
+    tip.value = {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+      text: full,
+    }
+  } else {
+    tip.value = null
+  }
 }
 function onClick(e: MouseEvent) {
+  if (dragMoved) { dragMoved = false; return } // R7②：拖动 >4px 已判定拖拽，抑制误触发点击
   const hit = hitTest(e)
   if (hit.type === 'child') openChild(hit.idx >= 0 ? childNodes[hit.idx].topicIdx : 0, hit.idx)
   else if (hit.type === 'node') focusTopic(hit.idx)
@@ -629,6 +819,12 @@ onMounted(async () => {
   resize()
   canvas.addEventListener('mousemove', onMove)
   canvas.addEventListener('click', onClick)
+  // R7 相机交互：指针拖拽平移 + 滚轮缩放
+  canvas.addEventListener('pointerdown', onPointerDown)
+  canvas.addEventListener('pointermove', onPointerMove)
+  canvas.addEventListener('pointerup', onPointerUp)
+  canvas.addEventListener('pointercancel', onPointerUp)
+  canvas.addEventListener('wheel', onWheel, { passive: false })
   document.addEventListener('visibilitychange', onVisibility)
   window.addEventListener('keydown', onKey)
   await loadChats()
@@ -643,6 +839,11 @@ onUnmounted(() => {
   if (canvas) {
     canvas.removeEventListener('mousemove', onMove)
     canvas.removeEventListener('click', onClick)
+    canvas.removeEventListener('pointerdown', onPointerDown)
+    canvas.removeEventListener('pointermove', onPointerMove)
+    canvas.removeEventListener('pointerup', onPointerUp)
+    canvas.removeEventListener('pointercancel', onPointerUp)
+    canvas.removeEventListener('wheel', onWheel)
   }
   canvas = null
   ctx = null
@@ -677,6 +878,8 @@ onUnmounted(() => {
     <div class="stage">
       <div ref="el" class="canvas-wrap"></div>
       <div v-if="empty" class="empty">还没有记忆，和机器人聊几句再来</div>
+      <!-- R7⑤：子节点悬浮全文 tooltip（浮层 div，跟随指针，不遮挡命中） -->
+      <div v-if="tip" class="sm-tip" :style="{ left: tip.x + 'px', top: tip.y + 'px' }">{{ tip.text }}</div>
     </div>
 
     <AppDrawer :open="drawerOpen" @close="closeDrawer">
@@ -755,6 +958,23 @@ onUnmounted(() => {
   font-size: var(--font-13);
   color: var(--text-3);
   pointer-events: none;
+}
+/* R7⑤：子节点悬浮全文 tooltip（浮层 div；深色底、跟随指针、不拦截事件） */
+.sm-tip {
+  position: absolute;
+  z-index: 3;
+  transform: translate(14px, 14px);
+  max-width: 260px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: rgba(11, 15, 26, 0.86);
+  border: 1px solid var(--line2);
+  color: var(--text-1);
+  font-size: var(--font-12);
+  line-height: 1.55;
+  pointer-events: none;
+  backdrop-filter: blur(6px);
+  word-break: break-word;
 }
 .drawer-body { padding-top: 6px; }
 .d-title-gold { color: var(--gold); }

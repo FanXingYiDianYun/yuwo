@@ -74,32 +74,90 @@ function stageNow(i: number): boolean {
   return i === litCount.value - 1 && litCount.value < stages.value.length
 }
 
-// ---------- A4 拆条 + A5 标记状态机（流式区渲染） ----------
-interface InProgress { normal: string; marker: boolean }
-// A5：normal/inMarker 状态机——遇双左方括号进入（整段隐藏 + chip），遇双右方括号退出继续
-function splitMarkers(raw: string): InProgress {
+// ---------- A4 拆条 + R2 标记分段（流式区渲染） ----------
+// R2：解析标记类型与载荷——工具类（tool/bash/draw/sing/meme）→ 扳手 chip 琥珀；
+// 语音类（voice）→ 麦克风 chip 青色；表情类（表情:N）→ 笑脸 chip 绿色。
+// 流式区在标记出现位置内联渲染 chip（未完成标记按前缀分类、完整载荷等待中）。
+type MarkerKind = 'tool' | 'voice' | 'sticker'
+interface MarkerInfo { kind: MarkerKind; raw: string; complete: boolean }
+type Seg = { t: 'text'; v: string } | { t: 'marker'; m: MarkerInfo }
+
+function markerKind(m: string): MarkerKind {
+  const inner = m.replace(/^\[\[/, '').replace(/\]\]$/, '')
+  if (inner.startsWith('表情')) return 'sticker'
+  if (inner.toUpperCase().startsWith('VOICE')) return 'voice'
+  return 'tool'
+}
+// 中间截断至 24 字（首 10 + … + 末 13），完整原文走 tooltip
+function midTrunc(s: string, n = 24): string {
+  if ([...s].length <= n) return s
+  const c = [...s]
+  return c.slice(0, 10).join('') + '…' + c.slice(-13).join('')
+}
+// 标记展示文案（去双括号后的载荷）
+function markerPayload(m: MarkerInfo): string {
+  let inner = m.raw.replace(/^\[\[/, '').replace(/\]\]$/, '')
+  if (m.kind === 'tool') {
+    // tool:draw:描述 → 保留 "draw:描述"；bash:CMD → 保留 CMD
+    inner = inner.replace(/^tool:/, '')
+    if (inner.startsWith('bash:')) inner = inner.slice(5)
+  } else if (m.kind === 'sticker') {
+    inner = inner.replace(/^表情:/, '') // 序号/名称
+  } else if (m.kind === 'voice') {
+    inner = inner.replace(/^voice:/i, '') // 载荷（可空 = 命中）
+  }
+  return inner
+}
+const CHIP_LABEL: Record<MarkerKind, string> = { tool: '工具', voice: '语音', sticker: '表情' }
+function chipText(m: MarkerInfo): string {
+  const p = markerPayload(m)
+  return p === '' ? '命中' : midTrunc(p)
+}
+// 分段解析：文本段 + 标记段（标记在出现位置内联；未闭合标记 complete=false）
+function parseSegments(raw: string): Seg[] {
+  const segs: Seg[] = []
   let i = 0
-  let normal = ''
-  let marker = false
   while (i < raw.length) {
     if (raw[i] === '[' && raw[i + 1] === '[') {
-      marker = true
       const close = raw.indexOf(']]', i + 2)
-      if (close >= 0) i = close + 2
-      else { i = raw.length; break } // 等待 ]]
+      if (close >= 0) {
+        const m = raw.slice(i, close + 2)
+        segs.push({ t: 'marker', m: { kind: markerKind(m), raw: m, complete: true } })
+        i = close + 2
+      } else {
+        const partial = raw.slice(i)
+        segs.push({ t: 'marker', m: { kind: markerKind(partial), raw: partial, complete: false } })
+        i = raw.length
+      }
     } else {
-      normal += raw[i++]
+      const nx = raw.indexOf('[[', i)
+      const end = nx >= 0 ? nx : raw.length
+      segs.push({ t: 'text', v: raw.slice(i, end) })
+      i = end
     }
   }
-  return { normal, marker }
+  return segs
 }
 const streamComplete = computed(() => streamText.value.split('|||').slice(0, -1))
-const streamCur = computed(() => {
+// 当前段的分段（文本 + 标记）+ 最后一文本段的 settled/tail（E1 流式尾迹）
+const curView = computed(() => {
   const parts = streamText.value.split('|||')
-  return splitMarkers(parts[parts.length - 1] ?? '')
+  const segs = parseSegments(parts[parts.length - 1] ?? '')
+  const textIdx: number[] = segs.map((s, i) => (s.t === 'text' ? i : -1)).filter((i) => i >= 0)
+  const lastText = textIdx.length ? textIdx[textIdx.length - 1] : -1
+  return { segs, lastText }
 })
-const curSettled = computed(() => streamCur.value.normal.slice(0, -8))
-const curTail = computed(() => streamCur.value.normal.slice(-8))
+// 结果区 chips（R2 同款 + 计数）：由 done.markers 构造
+interface ResultChip { kind: MarkerKind; text: string; count: number | null }
+const resultChips = computed<ResultChip[]>(() => {
+  const mk = done.value?.markers
+  if (!mk) return []
+  const out: ResultChip[] = []
+  if (mk.stickers != null) out.push({ kind: 'sticker', text: `表情 ${mk.stickers}`, count: mk.stickers })
+  if (mk.voice) out.push({ kind: 'voice', text: '语音', count: 1 })
+  if (mk.tool) out.push({ kind: 'tool', text: mk.tool, count: 1 })
+  return out
+})
 
 function stageEvent(stage: string) {
   switch (stage) {
@@ -247,12 +305,25 @@ onMounted(loadModel)
         </template>
       </div>
 
-      <!-- A4：流式区 —— 已完成段独立气泡 + 当前段（settled/tail/caret）+ A5 标记 chip -->
+      <!-- A4：流式区 —— 已完成段独立气泡 + 当前段（settled/tail/caret）+ R2 标记内联 chip -->
       <div v-if="streamText || busy || errorText" class="stream">
         <div v-for="(b, i) in streamComplete" :key="'c' + i" class="bubble">{{ b }}</div>
         <div class="bubble cur">
-          <span v-if="curSettled" class="settled">{{ curSettled }}</span><span v-if="busy && curTail" class="tail">{{ curTail }}</span><span v-if="busy" class="caret">▍</span>
-          <span v-if="streamCur.marker" class="marker-chip">检测到工具/语音标记（预览不执行）</span>
+          <template v-for="(seg, si) in curView.segs" :key="si">
+            <template v-if="seg.t === 'text'">
+              <template v-if="si === curView.lastText">
+                <span class="settled">{{ seg.v.slice(0, -8) }}</span><span v-if="busy" class="tail">{{ seg.v.slice(-8) }}</span>
+              </template>
+              <template v-else>{{ seg.v }}</template>
+            </template>
+            <span v-else class="mchip" :class="['mchip-' + seg.m.kind]" :title="seg.m.raw">
+              <svg v-if="seg.m.kind === 'tool'" class="mi" viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.1-.6-.6-2.1 2.3-2.9Z" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/></svg>
+              <svg v-else-if="seg.m.kind === 'voice'" class="mi" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M6 11a6 6 0 0 0 12 0M12 17v4" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/></svg>
+              <svg v-else class="mi" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M9 10h.01M15 10h.01M8.5 14.5a4.5 4.5 0 0 0 7 0" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/></svg>
+              {{ CHIP_LABEL[seg.m.kind] }}<b v-if="chipText(seg.m)">{{ chipText(seg.m) }}</b>
+            </span>
+          </template>
+          <span v-if="busy" class="caret">▍</span>
         </div>
       </div>
       <div v-if="errorText" class="stream-error">{{ errorText }}</div>
@@ -274,9 +345,13 @@ onMounted(loadModel)
           <div v-for="(b, i) in done.bubbles" :key="i" class="bubble out">{{ b }}</div>
         </div>
         <div class="chips">
-          <span class="tc">表情 {{ done.markers.stickers ?? 0 }}（不执行）</span>
-          <span class="tc">语气 {{ done.markers.voice ? '命中' : '—' }}（不执行）</span>
-          <span class="tc">工具 {{ done.markers.tool ?? '—' }}（不执行）</span>
+          <span v-for="c in resultChips" :key="c.kind" class="mchip" :class="'mchip-' + c.kind">
+            <svg v-if="c.kind === 'tool'" class="mi" viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.1-.6-.6-2.1 2.3-2.9Z" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/></svg>
+            <svg v-else-if="c.kind === 'voice'" class="mi" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M6 11a6 6 0 0 0 12 0M12 17v4" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/></svg>
+            <svg v-else class="mi" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M9 10h.01M15 10h.01M8.5 14.5a4.5 4.5 0 0 0 7 0" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/></svg>
+            {{ CHIP_LABEL[c.kind] }}<b>{{ c.text }}</b>
+          </span>
+          <span class="chips-note">（预览不执行）</span>
         </div>
       </div>
     </section>
@@ -316,17 +391,23 @@ onMounted(loadModel)
 .bubble.cur { background: transparent; border: 0; margin-left: 0; }
 .bubble.out { margin: 6px 0 6px 0; max-width: 90%; }
 .stream-error { color: var(--danger); font-size: var(--font-13); margin-top: 8px; }
-.marker-chip {
-  display: inline-block;
-  margin-left: 8px;
+/* R2 标记 chip（工具琥珀 / 语音青 / 表情绿，内联 SVG 16px stroke1.5，载荷截 24 字 tooltip 全文） */
+.mchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0 4px;
   font: var(--font-11) var(--font-mono);
-  color: var(--warn);
-  background: rgba(251, 191, 36, 0.1);
-  border: 1px solid rgba(251, 191, 36, 0.35);
   border-radius: var(--r-pill);
   padding: 2px 10px;
   vertical-align: middle;
+  cursor: help;
 }
+.mchip b { font-weight: 600; color: var(--text-1); }
+.mchip .mi { width: 16px; height: 16px; flex: none; }
+.mchip-tool { color: #f59e0b; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.4); }
+.mchip-voice { color: #22d3ee; background: rgba(34, 211, 238, 0.1); border: 1px solid rgba(34, 211, 238, 0.4); }
+.mchip-sticker { color: #34d399; background: rgba(52, 211, 153, 0.1); border: 1px solid rgba(52, 211, 153, 0.4); }
 /* meta / 明细 */
 .meta-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .tc b { color: var(--text-1); font-weight: 600; }

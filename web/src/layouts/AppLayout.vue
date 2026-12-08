@@ -128,7 +128,7 @@ onUnmounted(() => {
     <header class="topbar">
       <div class="topbar-left">
         <AppLogo />
-        <span class="brand">YUNO</span>
+        <span class="brand">yuwo</span>
         <span class="chip">v{{ metrics?.version ?? '--' }}</span>
         <span class="chip">{{ metrics ? (metrics.build_mode === 'embed' ? '单文件' : '磁盘') : '--' }}</span>
       </div>

@@ -155,10 +155,14 @@ textarea.input { height: auto; padding: 8px 12px; resize: vertical; }
   color: var(--text-2);
 }
 
-/* E4/A11 页面大标题：整体渐变扫光（UI-3c A11——替代局部 span 包裹，全页一致） */
+/* E4/A11 页面大标题：整体渐变扫光（UI-3c A11——替代局部 span 包裹，全页一致）
+   UI-3d R1 收窄：高亮带视觉宽 ≈ 标题文字宽 28%（渐变亮区 44.5%~51.5% = 7% 渐变带 × background-size 400%）；
+   周期 6s = 单次扫过 2.5s（关键帧 0→41.67%，ease-in-out）+ 停顿 3.5s（41.67%→100% 保持）。
+   计算式：窗口 = 100%/400% = 25% 渐变带；亮区 7% 渐变带 × 4 = 28% 元素宽（目标 25%~30%）；
+   background-position P% → 窗口起点 x = 0.75P（渐变带 %）；亮区 [44.5,51.5] 右入：x+25=44.5 → P=26；左出：x=51.5 → P=68.67。 */
 .page-title {
-  background: linear-gradient(100deg, var(--t1) 20%, var(--acc) 40%, var(--acc2) 52%, var(--t1) 72%);
-  background-size: 220% 100%;
+  background: linear-gradient(100deg, var(--t1) 0%, var(--t1) 44.5%, var(--acc) 47%, var(--acc2) 49%, var(--t1) 51.5%, var(--t1) 100%);
+  background-size: 400% 100%;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
@@ -166,16 +170,17 @@ textarea.input { height: auto; padding: 8px 12px; resize: vertical; }
 }
 .title-gradient {
   font-style: normal;
-  background: linear-gradient(100deg, var(--t1) 20%, var(--acc) 40%, var(--acc2) 52%, var(--t1) 72%);
-  background-size: 220% 100%;
+  background: linear-gradient(100deg, var(--t1) 0%, var(--t1) 44.5%, var(--acc) 47%, var(--acc2) 49%, var(--t1) 51.5%, var(--t1) 100%);
+  background-size: 400% 100%;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
   animation: sheen 6s ease-in-out infinite;
 }
 @keyframes sheen {
-  0%, 18% { background-position: 110% 0; }
-  52%, 100% { background-position: -40% 0; }
+  0% { background-position: 26% 0; }       /* 亮带右缘贴窗口右缘（x=19.5：44.5-25） */
+  41.67% { background-position: 68.67% 0; } /* 2.5s/6s：亮带左缘贴窗口左缘（x=51.5） */
+  100% { background-position: 68.67% 0; }  /* 余 3.5s 停顿 */
 }
 
 /* E11/E19 入场编排（rise 模糊+上移+缩放，逐级 delay 用 --d） */

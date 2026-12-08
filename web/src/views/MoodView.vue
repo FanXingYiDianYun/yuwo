@@ -16,14 +16,30 @@ const vNum = computed(() => parseFloat(vInput.value))
 const eNum = computed(() => parseFloat(eInput.value))
 const dirty = computed(() => {
   if (!state.value) return false
-  return vInput.value !== String(state.value.valence) || eInput.value !== String(state.value.energy)
+  // R6：数值比较（vInput 可能为 "1.00" 形式，避免 String 字面比较误判恒脏）
+  const v = parseFloat(vInput.value)
+  const e = parseFloat(eInput.value)
+  return Number.isNaN(v) || Number.isNaN(e)
+    || Math.abs(v - state.value.valence) > 1e-9
+    || Math.abs(e - state.value.energy) > 1e-9
 })
 
-// A18：UiSlider（0~100）↔ 心情轴映射（V: -1~1 → 0~100 取 v*50+50；E: 0~1 → e*100）
-const vSlider = computed(() => Math.round((state.value ? state.value.valence : 0) * 50 + 50))
-const eSlider = computed(() => Math.round((state.value ? state.value.energy : 0) * 100))
-function onVSlider(v: number) { vInput.value = ((v - 50) / 50).toFixed(1) }
-function onESlider(v: number) { eInput.value = (v / 100).toFixed(1) }
+// R6：UiSlider（0~100）↔ 心情轴映射（V: -1~1 → 0~100 取 v*50+50；E: 0~1 → e*100）。
+// 手柄单一数据源 = 本地编辑值（vInput/eInput，映射回 0~100 后派生手柄位置）——
+//  拖动即时 emit → 写本地值 → 手柄即时跟手（拖动中禁用过渡）；
+//  外部值变化（load/poll/save 同步本地值）→ 手柄 160ms 缓动跟随，无需手动刷新。
+const clampV = (x: number) => Math.max(-1, Math.min(1, x))
+const clampE = (x: number) => Math.max(0, Math.min(1, x))
+const vSlider = computed(() => {
+  const x = vInput.value !== '' && !Number.isNaN(vNum.value) ? clampV(vNum.value) : (state.value?.valence ?? 0)
+  return Math.round(x * 50 + 50)
+})
+const eSlider = computed(() => {
+  const x = eInput.value !== '' && !Number.isNaN(eNum.value) ? clampE(eNum.value) : (state.value?.energy ?? 0)
+  return Math.round(x * 100)
+})
+function onVSlider(v: number) { vInput.value = ((v - 50) / 50).toFixed(2) }
+function onESlider(v: number) { eInput.value = (v / 100).toFixed(2) }
 
 async function load() {
   try {

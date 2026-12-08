@@ -257,8 +257,15 @@ function markUpdated() {
     hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
   })
 }
+// R5：轮询数据引用变化 → 三图 setOption 更新系列（Token 折线/调用方环形/RSS spark 随 10s 轮询刷新，
+// 不再仅手动刷新时更新；KPI 数字与 ticker 依赖 metrics/state，随同刷新，行为不变）。
 async function pollLive() {
-  const [m, s] = await Promise.all([getMetrics().catch(() => null), getState().catch(() => null)])
+  const [m, s, sum] = await Promise.all([
+    getMetrics().catch(() => null),
+    getState().catch(() => null),
+    // summary 轮询失败静默（保留旧数据），不与 metrics/state 互卡
+    Promise.all([getTokensSummary(14).catch(() => null), getTokensSummary(7).catch(() => null)]),
+  ])
   if (m) {
     metrics.value = m
     uptimeSecs.value = m.uptime_secs
@@ -266,6 +273,12 @@ async function pollLive() {
     renderSpark()
   }
   if (s) state.value = s
+  if (sum[0]) summary.value = sum[0]
+  if (sum[1]) callerRows.value = sum[1].by_caller
+  if (sum[0] || sum[1]) {
+    renderToken()
+    renderCaller7()
+  }
   markUpdated()
 }
 async function refreshAll() {

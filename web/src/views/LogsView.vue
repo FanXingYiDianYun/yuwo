@@ -1,10 +1,12 @@
 <script setup lang="ts">
-// UI-3c A15+A19：日志页——Ubuntu 终端观感（窗口 chrome 标题栏 36px 三圆 + ztk@yuwo 标题；
-// 正文 bg #300A24 文本 #EEEEEE mono 12.5/1.55；行 = 提示符列 ztk@yuwo:~$（绿 #50FA7B 弱化定宽）
-// + 时间 #A0A0A0 + 级别色（INFO #8BE9FD / WARN #FFD75F / ERROR #FF6B6B）+ 消息；
-// 底部装饰行 ztk@yuwo:~$ + 闪烁光标；工具栏终端标签页风；滚动条 6px 紫 #6A2C6E）。
+// UI-3c A15 / UI-3d R8：日志页——取神不取形（Ubuntu bash 的配色节奏/mono 韵律/舒适对比，
+// 而非红绿灯与假提示符）：
+// 容器 = 站内 .card 玻璃卡；工具栏站内风格（日期 UiSelect + 跟随开关 + 下载 + 路径设置，sticky）；
+// 日志行 = 时间列（固定 64px text-3）+ 级别标签（固定 44px，INFO #7FD1E8 / WARN #FFD75F /
+// ERROR #FF6E6E / DEBUG text-3）+ 消息（text-1 mono 12.5/1.65）；行 hover 微亮 rgba(45,212,191,.05)；
+// 「回到底部」浮动按钮（滚离最新位时出现）；跟随激活态以提示符绿 #50FA7B 点缀（唯一 Ubuntu 直引）。
 // A15「跟随」开关：开且处于日志底（视口顶，最新行处）时每 3s 增量拉取 + 更新于 + 手动刷新。
-// 既有功能全保留：日期选择（UiSelect）/上翻分页（500 行）/下载/路径设置/需重启标记。
+// 既有功能全保留：日期选择/上翻分页（500 行）/下载/路径设置/需重启标记。
 import '@fontsource/jetbrains-mono/400.css'
 import { onMounted, ref } from 'vue'
 import { getLogDates, getLogs, downloadLogUrl, getLogDir, putLogDir, type LogsResult } from '../api'
@@ -52,7 +54,8 @@ async function followTick() {
 const followPoller = usePolling(followTick, 3000, { immediate: false, enabled: follow })
 
 // ---------- 行解析：时间 / 级别 / 消息 ----------
-const LEVEL_CLASS: Record<string, string> = { INFO: 'lv-info', WARN: 'lv-warn', ERROR: 'lv-error' }
+// R8 级别色：INFO #7FD1E8 / WARN #FFD75F / ERROR #FF6E6E / DEBUG·TRACE text-3
+const LEVEL_CLASS: Record<string, string> = { INFO: 'lv-info', WARN: 'lv-warn', ERROR: 'lv-error', DEBUG: 'lv-dim', TRACE: 'lv-dim' }
 function lineParts(row: string): { ts: string; level: string; msg: string } {
   const i = row.indexOf(' ')
   const ts = row.slice(0, i > 0 ? i : 0)
@@ -92,9 +95,12 @@ async function load(reset: boolean) {
   }
 }
 
+// R8：「回到底部」浮动按钮（滚离底部时出现；行序新→旧，底部 = 当前已加载段的最旧行/上翻触发位）
+const showBackBottom = ref(false)
 let scrollTimer: ReturnType<typeof setTimeout> | null = null
 function onScroll(e: Event) {
   const el = e.target as HTMLElement
+  showBackBottom.value = el.scrollTop + el.clientHeight < el.scrollHeight - 8
   // scroll 顶部触发上翻（防抖 300ms）
   if (el.scrollTop <= 4 && !loading.value && offset.value < totalLines.value) {
     if (scrollTimer) clearTimeout(scrollTimer)
@@ -103,6 +109,9 @@ function onScroll(e: Event) {
       load(false)
     }, 300)
   }
+}
+function backToBottom() {
+  bodyEl.value?.scrollTo({ top: bodyEl.value.scrollHeight, behavior: 'smooth' })
 }
 
 async function loadDir() {
@@ -162,45 +171,41 @@ onMounted(async () => {
       </div>
     </div>
 
-    <div class="term">
-      <!-- A19 窗口 chrome 标题栏（36px 三圆 + ztk@yuwo 标题） -->
-      <div class="titlebar">
-        <span class="dot dot-r"></span>
-        <span class="dot dot-y"></span>
-        <span class="dot dot-g"></span>
-        <span class="tb-title">ztk@yuwo: ~/yuwo/logs</span>
-      </div>
-
-      <!-- 工具栏（终端标签页风） -->
+    <!-- R8：站内玻璃卡容器（无红绿灯/无假提示符/无紫底） -->
+    <div class="card log-card">
+      <!-- 工具栏：站内风格（sticky） -->
       <div class="toolbar">
-        <div class="tab" :class="{ on: true }">
-          <UiSelect v-model="date" :items="dates.map((d) => ({ label: d, value: d }))" @change="load(true)" />
-        </div>
-        <button class="tab-btn" :disabled="!date || loading" @click="load(true)">跳到最新</button>
-        <button class="tab-btn" :disabled="!date" @click="download">下载</button>
+        <UiSelect v-model="date" class="tab" :items="dates.map((d) => ({ label: d, value: d }))" @change="load(true)" />
+        <button class="btn btn-secondary" :disabled="!date || loading" @click="load(true)">跳到最新</button>
+        <button class="btn btn-secondary" :disabled="!date" @click="download">下载</button>
         <span class="count">{{ result ? `${totalLines} 行` : '' }}</span>
         <span v-if="needsRestart" class="restart-tag">需重启生效</span>
         <div class="dirbox">
-          <input v-model="dirInput" class="dir-input" placeholder="日志保存路径（留空=默认）" maxlength="512" />
-          <button class="tab-btn" @click="saveDir">保存路径</button>
+          <input v-model="dirInput" class="input dir-input" placeholder="日志保存路径（留空=默认）" maxlength="512" />
+          <button class="btn btn-secondary" @click="saveDir">保存路径</button>
         </div>
       </div>
 
-      <!-- 正文：提示符列 + 时间 + 级别色 + 消息 -->
-      <div ref="bodyEl" class="body" @scroll="onScroll">
-        <div v-if="loading && offset === 0" class="hint">加载中…</div>
-        <div v-else-if="!result || !result.rows.length" class="hint">（无日志行）</div>
-        <div v-for="(row, i) in result?.rows ?? []" :key="offset + i" class="line">
-          <span class="prompt">ztk@yuwo:~$</span>
-          <span class="ts">{{ lineParts(row).ts }}</span>
-          <span class="lv" :class="LEVEL_CLASS[lineParts(row).level] ?? 'lv-dim'">{{ lineParts(row).level }}</span>
-          <span class="msg">{{ lineParts(row).msg }}</span>
+      <!-- 正文：时间列 64px + 级别 44px + 消息 mono -->
+      <div class="log-wrap">
+        <div ref="bodyEl" class="body" @scroll="onScroll">
+          <div v-if="loading && offset === 0" class="hint">加载中…</div>
+          <div v-else-if="!result || !result.rows.length" class="hint">（无日志行）</div>
+          <div v-for="(row, i) in result?.rows ?? []" :key="offset + i" class="line">
+            <span class="ts">{{ lineParts(row).ts }}</span>
+            <span class="lv" :class="LEVEL_CLASS[lineParts(row).level] ?? 'lv-dim'">{{ lineParts(row).level }}</span>
+            <span class="msg">{{ lineParts(row).msg }}</span>
+          </div>
+          <div v-if="result && offset + PAGE < totalLines" class="more">继续上翻加载更早日志</div>
         </div>
-        <div v-if="result && offset + PAGE < totalLines" class="more">继续上翻加载更早日志</div>
-        <!-- A19 底部装饰行 + 闪烁光标 -->
-        <div class="prompt-line">
-          <span class="prompt">ztk@yuwo:~$</span><span class="cursor"></span>
-        </div>
+        <!-- R8：「回到底部」浮动按钮（滚离底部时出现） -->
+        <button v-if="showBackBottom" class="back-bottom" @click="backToBottom">回到底部</button>
+      </div>
+
+      <!-- R8：跟随激活态——提示符绿点缀（唯一 Ubuntu 直引） -->
+      <div class="follow-foot" :class="{ on: follow }">
+        <span class="fdot" aria-hidden="true"></span>
+        <span>跟随最新{{ follow ? ' 开' : ' 关' }} · 每 3s 增量拉取（仅停在新位时刷新）</span>
       </div>
     </div>
   </div>
@@ -213,135 +218,111 @@ onMounted(async () => {
 .page-title { font-size: 16px; font-weight: 600; }
 .live { margin-left: auto; display: flex; align-items: center; gap: 10px; }
 .upd { font: var(--font-11) var(--font-mono); color: var(--text-3); }
-.follow-label { display: inline-flex; align-items: center; gap: 6px; font-size: var(--font-12); color: var(--text-2); }
 
-/* A19：窗口 chrome 标题栏 36px（三圆 + 标题） */
-.term {
+/* R8：站内玻璃卡容器（零紫底/零红绿灯） */
+.log-card {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #300A24;
-  border: 1px solid #6A2C6E;
-  border-radius: 8px;
   overflow: hidden;
-  font-family: 'JetBrains Mono', Consolas, monospace;
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: #EEEEEE;
-}
-.titlebar {
-  height: 36px;
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 14px;
-  background: #3B0F2E;
-  border-bottom: 1px solid #6A2C6E;
-}
-.dot { width: 12px; height: 12px; border-radius: 50%; flex: none; }
-.dot-r { background: #FF5F56; }
-.dot-y { background: #FFBD2E; }
-.dot-g { background: #27C93F; }
-.tb-title {
-  margin-left: 8px;
-  font: 12px var(--font-mono);
-  color: #B57EBD;
-  user-select: none;
 }
 
-/* 工具栏：终端标签页风 */
+/* 工具栏：站内风格（sticky 于卡顶） */
 .toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
-  padding: 8px 12px;
-  border-bottom: 1px solid #6A2C6E;
-  background: #3B0F2E;
-}
-.tab { flex: 1; min-width: 180px; }
-.tab .ui-select { width: 100%; }
-.tab .ui-select-trigger {
-  background: #300A24;
-  border-color: #6A2C6E;
-  color: #EEEEEE;
-  height: 30px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-}
-.tab-btn {
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 6px;
-  border: 1px solid #6A2C6E;
-  background: transparent;
-  color: #EEEEEE;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ez);
-}
-.tab-btn:hover:not(:disabled) { background: rgba(106, 44, 110, 0.4); }
-.tab-btn:disabled { opacity: 0.5; cursor: default; }
-.count { color: #A0A0A0; font-size: 11px; }
-.restart-tag { color: #FFBD2E; font-size: 11px; }
-.dirbox { display: flex; gap: 6px; margin-left: auto; align-items: center; }
-.dir-input {
-  width: 240px;
-  height: 30px;
-  background: #300A24;
-  color: #EEEEEE;
-  border: 1px solid #6A2C6E;
-  border-radius: 6px;
-  padding: 0 8px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  box-sizing: border-box;
-}
-.dir-input::placeholder { color: #A0A0A0; }
-
-/* 正文 */
-.body {
-  flex: 1;
-  overflow-y: auto;
   padding: 10px 14px;
-  scrollbar-color: #6A2C6E #300A24;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-glass);
+  backdrop-filter: blur(10px);
 }
-/* A19 滚动条 6px 紫 #6A2C6E */
-.body::-webkit-scrollbar { width: 6px; }
-.body::-webkit-scrollbar-track { background: #300A24; }
-.body::-webkit-scrollbar-thumb { background: #6A2C6E; border-radius: 3px; }
-.line { display: flex; gap: 8px; white-space: pre-wrap; word-break: break-all; }
-/* 提示符列：绿 #50FA7B 弱化，定宽 */
-.prompt {
-  color: #50FA7B;
-  opacity: 0.55;
-  flex: 0 0 128px;
-  user-select: none;
+.tab { width: 200px; }
+.tab .ui-select { width: 100%; }
+.count { font: var(--font-11) var(--font-mono); color: var(--text-3); }
+.restart-tag { font: var(--font-11) var(--font-mono); color: var(--warn); }
+.dirbox { display: flex; gap: 6px; margin-left: auto; align-items: center; }
+.dir-input { width: 240px; }
+
+/* 正文区（浮动按钮定位锚点） */
+.log-wrap { flex: 1; min-height: 0; position: relative; }
+.body {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  padding: 8px 14px;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.65;
+  scrollbar-color: var(--line2) transparent;
 }
-/* 时间 #A0A0A0 */
-.ts { color: #A0A0A0; flex: none; white-space: pre; }
-/* 级别色：INFO #8BE9FD / WARN #FFD75F / ERROR #FF6B6B */
-.lv { flex: none; width: 44px; }
-.lv-info { color: #8BE9FD; }
+/* 日志行：hover 微亮 rgba(45,212,191,.05) */
+.line {
+  display: flex;
+  gap: 8px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  padding: 1px 6px;
+  margin: 0 -6px;
+  border-radius: 4px;
+}
+.line:hover { background: rgba(45, 212, 191, 0.05); }
+/* 时间列：固定 64px text-3 */
+.ts {
+  flex: none;
+  width: 64px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: pre;
+}
+/* 级别标签：固定 44px；INFO #7FD1E8 / WARN #FFD75F / ERROR #FF6E6E / DEBUG·TRACE text-3 */
+.lv { flex: none; width: 44px; font-weight: 600; }
+.lv-info { color: #7FD1E8; }
 .lv-warn { color: #FFD75F; }
-.lv-error { color: #FF6B6B; }
-.lv-dim { color: #A0A0A0; }
-.msg { color: #EEEEEE; }
-.hint, .more { color: #A0A0A0; padding: 4px 0; }
-/* 底部装饰行 + 闪烁光标 */
-.prompt-line { display: flex; gap: 8px; margin-top: 6px; }
-.cursor {
-  width: 8px;
-  height: 14px;
-  background: #50FA7B;
-  opacity: 0.7;
-  animation: log-cursor 1s steps(1) infinite;
+.lv-error { color: #FF6E6E; }
+.lv-dim { color: var(--text-3); }
+/* 消息：text-1 */
+.msg { color: var(--text-1); }
+.hint, .more { color: var(--text-3); padding: 4px 6px; }
+
+/* R8「回到底部」浮动按钮（滚离底部时出现，卡内右下角） */
+.back-bottom {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 2;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line2);
+  background: var(--bg-glass);
+  backdrop-filter: blur(8px);
+  color: var(--text-1);
+  font: var(--font-12) var(--font-mono);
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  transition: border-color var(--dur-fast) var(--ez);
 }
-@keyframes log-cursor { 50% { opacity: 0.15; } }
-@media (prefers-reduced-motion: reduce) {
-  .cursor { animation: none; }
+.back-bottom:hover { border-color: var(--acc); }
+
+/* R8 跟随激活态：提示符绿 #50FA7B 点缀（唯一 Ubuntu 直引） */
+.follow-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  font: var(--font-11) var(--font-mono);
+  color: var(--text-3);
 }
+.fdot { width: 8px; height: 8px; border-radius: 50%; background: var(--line2); }
+.follow-foot.on { color: var(--text-2); }
+.follow-foot.on .fdot { background: #50FA7B; box-shadow: 0 0 8px rgba(80, 250, 123, 0.6); }
 </style>

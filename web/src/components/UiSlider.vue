@@ -1,8 +1,10 @@
 <script setup lang="ts">
-// UI-3c A18：自绘滑块（0~100 刻度）。owner 设计图规格：
+// UI-3c A18 / UI-3d R6：自绘滑块（0~100 刻度），单一数据源 = modelValue。
 // 轨道 8px 高 radius 4 底色 #1F5F8B 内阴影；5 档刻度(0/25/50/75/100) 天蓝 #4FC3F7 2×10px 轨道上下两侧；
 // 滑块 10×34px 竖向胶囊 绿 #2ECC71 顶部高光 hover brightness1.08 active scale .96 零位移；
 // 拖动时滑块上方气泡显示数值(mono 13px)，右侧常驻读数；两端标签「低」「高」；键盘 ←→ 步长 2；disabled 态。
+// R6：手柄位置 = modelValue 派生（computed，无内部初始化拷贝）；拖动即时 emit；
+// 外部值变化时手柄 160ms ease-out 缓动跟随（.dragging 时禁用过渡，保证拖动跟手）。
 import { computed, ref } from 'vue'
 
 const props = withDefaults(defineProps<{
@@ -65,7 +67,7 @@ const reduced =
 </script>
 
 <template>
-  <div class="ui-slider" :class="{ disabled }">
+  <div class="ui-slider" :class="{ disabled, dragging }">
     <span class="end-label min">{{ minLabel }}</span>
     <div class="track-wrap">
       <div
@@ -142,8 +144,11 @@ const reduced =
   background: #2ECC71;
   box-shadow: inset 0 2px 2px rgba(255, 255, 255, 0.5), 0 2px 6px rgba(0, 0, 0, 0.4);
   cursor: grab;
-  transition: filter var(--dur-fast) var(--ez), transform 150ms var(--ez);
+  /* R6：外部值变化时手柄 160ms ease-out 缓动跟随（left 位移）；transform 保留 hover 缩放 */
+  transition: left 160ms ease-out, filter var(--dur-fast) var(--ez), transform 150ms var(--ez);
 }
+/* R6：拖动中禁用 left 过渡（跟手），仅保留缩放 */
+.ui-slider.dragging .thumb { transition: filter var(--dur-fast) var(--ez), transform 150ms var(--ez); }
 .thumb:hover { filter: brightness(1.08); }
 .thumb:active { transform: scale(0.96); cursor: grabbing; }
 /* 数值气泡（拖动时） */

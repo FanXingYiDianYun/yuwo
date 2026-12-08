@@ -22,10 +22,12 @@ function toggle() {
 </template>
 
 <style scoped>
+/* UI-3d R4：开关高度对齐 34px（与按钮/输入/下拉同排统一高度，getBoundingClientRect=34±1） */
 .track {
-  width: 36px;
-  height: 20px;
-  border-radius: 10px;
+  width: 48px;
+  height: 34px;
+  box-sizing: border-box; /* UI-3d R4：含 1px border 渲染 34px */
+  border-radius: 17px;
   border: 1px solid var(--border);
   background: var(--surface-2);
   position: relative;
@@ -36,13 +38,13 @@ function toggle() {
 .track:disabled { opacity: 0.5; cursor: not-allowed; }
 .knob {
   position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 14px;
-  height: 14px;
+  top: 4px;
+  left: 4px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
   background: var(--surface);
   transition: left 0.15s;
 }
-.track.on .knob { left: 18px; }
+.track.on .knob { left: 20px; }
 </style>
