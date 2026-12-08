@@ -1,14 +1,16 @@
 <script setup lang="ts">
-// UI-3b E24 光球/粒子/轨道 + UI-3c A17 二级探索：
-// 状态机 overview/focus(topicIdx)；点击主题 → 镜头动画 600ms ease（中心移到该节点、scale 1.6）；
-// 该主题 samples（≤8）作为子节点环绕展开（环半径 70~90，淡入 + 从父节点飞出）；父→子细边；
-// 其他主题 alpha 降至 .15；顶部面包屑「记忆中枢 / {label}」+「返回全景」按钮 + Esc + 点空白返回；
-// 子节点点击 → AppDrawer 显示该条全文（来源/时间）；子节点标签截 12 字；帧预算 ≤1500；reduced-motion 直接切换。
+// UI-3b E24 光球/粒子/轨道 + UI-3c A17 二级探索 + UI-3d R7 相机质感 + UI-3e S1 物理/丝线/锁60帧：
+// 状态机 overview/focus(topicIdx)；点击主题 → 镜头动画 800ms easeOutCubic；子节点 samples（≤8）聚焦展开。
+// S1：createCappedLoop 锁 60 帧（dt 驱动，探针 __smFps）；springSim 物理（中心/主题/父→子链路，
+// 拖一颗邻居被丝线带着阻尼跟随、松手回弹带惯性、hover 磁吸）；链路二次贝塞尔丝线（垂摆 sin(t*0.8+phase)*8、
+// 渐变描边、每链 2~3 颗粒子带 8px 彗尾流动）。辉光/轨道环/标签/聚焦/面包屑沿用 R7。
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { getMemories, getMemoryGraph, type MemoryItem, type StarTopic } from '../api'
 import AppDrawer from '../components/AppDrawer.vue'
 import UiSelect from '../components/UiSelect.vue'
+import { createCappedLoop } from '../utils/cappedRaf'
+import { step as simStep, dragFollow, type SimLink, type SimNode } from '../utils/springSim'
 
 const router = useRouter()
 
@@ -123,7 +125,6 @@ let ctx: CanvasRenderingContext2D | null = null
 let cssW = 0
 let cssH = 0
 let dpr = 1
-let raf = 0
 let ro: ResizeObserver | null = null
 
 const reduced =
@@ -138,15 +139,22 @@ function hash01(i: number, salt: number): number {
   return (h >>> 0) / 4294967295
 }
 
-interface NodePos { x: number; y: number; r: number; angle: number; phase: number; topic: StarTopic }
+interface NodePos { x: number; y: number; hx: number; hy: number; r: number; angle: number; phase: number; topic: StarTopic }
 interface NodeSpark { a: number; rad: number; size: number; period: number; phase: number }
 interface EdgeParticle { period: number; offset: number }
 interface Ring { radius: number; omega: number; angle0: number; squash: number }
 interface NodeMeta { sparks: NodeSpark[]; edge: EdgeParticle[]; rings: Ring[] }
-interface ChildNode { x: number; y: number; fx: number; fy: number; r: number; topicIdx: number; sampleIdx: number; label: string }
+interface ChildNode { x: number; y: number; hx: number; hy: number; r: number; topicIdx: number; sampleIdx: number; label: string; phase: number }
 
 let nodes: NodePos[] = []
 let nodeMeta: NodeMeta[] = []
+// ---------- S1.2 物理状态（sim 索引：0 = 中心，1..n = 主题；focus 时追加子节点） ----------
+let sim: SimNode[] = []
+let simLinks: SimLink[] = []
+let simChildBase = 0 // 子节点在 sim 中的起始下标（focus 时）
+let dragIdx = -1 // sim 中被拖拽节点下标（-1 无）
+let dragTarget = { x: 0, y: 0 } // 指针世界坐标（拖拽跟随目标）
+let magnetPos: { x: number; y: number } | null = null // hover 磁吸目标（世界坐标，60px 内生效）
 let centerR = 30
 let centerPhase = 0
 let centerRings: Ring[] = []
@@ -202,6 +210,13 @@ function onWheel(e: WheelEvent) {
   inertVX = 0
   inertVY = 0
 }
+// S1.2 指针 → sim 下标：0 = 中心，1..n = 主题，>=simChildBase = 子节点（仅 focus）
+function simIndexOfHit(hit: Hit): number {
+  if (hit.type === 'center') return 0
+  if (hit.type === 'node') return hit.idx + 1
+  if (hit.type === 'child') return simChildBase + hit.idx
+  return -1
+}
 function onPointerDown(e: PointerEvent) {
   if (reduced) return
   dragging = true
@@ -214,18 +229,40 @@ function onPointerDown(e: PointerEvent) {
   inertVY = 0
   camAnimating = false
   tip.value = null
+  // S1.2：命中节点 → 拖该节点（邻居被丝线带动）；空白 → 相机平移（原行为）
+  const hit = hitTest(e)
+  dragIdx = simIndexOfHit(hit)
+  if (dragIdx >= 0) {
+    const w = screenToWorld(...canvasLocal(e))
+    dragTarget = { x: w.x, y: w.y }
+  }
   canvas?.setPointerCapture?.(e.pointerId)
 }
+function canvasLocal(e: PointerEvent | MouseEvent): [number, number] {
+  const rect = canvas!.getBoundingClientRect()
+  return [e.clientX - rect.left, e.clientY - rect.top]
+}
 function onPointerMove(e: PointerEvent) {
+  // S1.2 hover 磁吸目标（世界坐标；step 内 MAGNET_R 生效，无需额外开关）
+  if (!dragging) {
+    const w = screenToWorld(...canvasLocal(e))
+    magnetPos = { x: w.x, y: w.y }
+  }
   if (!dragging) return
   const dx = e.clientX - lastPointer.x
   const dy = e.clientY - lastPointer.y
-  cam.x -= dx / cam.scale
-  cam.y -= dy / cam.scale
+  if (dragIdx >= 0) {
+    // 拖节点：更新跟随目标（世界坐标）
+    const w = screenToWorld(...canvasLocal(e))
+    dragTarget = { x: w.x, y: w.y }
+  } else {
+    cam.x -= dx / cam.scale
+    cam.y -= dy / cam.scale
+  }
   lastPointer = { x: e.clientX, y: e.clientY }
   if (Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y) > DRAG_SUPPRESS_PX) {
     dragMoved = true
-    hoverIdx = -1
+    if (dragIdx < 0) hoverIdx = -1
   }
   const now = performance.now()
   velHist.push({ t: now, x: cam.x, y: cam.y })
@@ -235,7 +272,8 @@ function onPointerUp(e: PointerEvent) {
   if (!dragging) return
   dragging = false
   canvas?.releasePointerCapture?.(e.pointerId)
-  // 释放惯性：速度 = 采样窗口内世界位移 / 时间
+  if (dragIdx >= 0) { dragIdx = -1; return } // 松手：节点保留 vel，物理回弹带惯性
+  // 释放相机惯性：速度 = 采样窗口内世界位移 / 时间
   const a = velHist[0]
   const b = velHist[velHist.length - 1]
   if (a && b && b.t > a.t) {
@@ -245,6 +283,24 @@ function onPointerUp(e: PointerEvent) {
   }
 }
 
+// ---------- S1.2：sim 装配（0 = 中心，1..n = 主题节点；focus 时追加子节点） ----------
+function buildSim(cx: number, cy: number) {
+  sim = [{ x: cx, y: cy, vx: 0, vy: 0, homeX: cx, homeY: cy }]
+  for (const n of nodes) sim.push({ x: n.x, y: n.y, vx: 0, vy: 0, homeX: n.hx, homeY: n.hy })
+  simLinks = nodes.map((_, i) => ({ a: 0, b: i + 1 }))
+  simChildBase = 0
+  dragIdx = -1
+  magnetPos = null
+}
+// 截回只含中心→主题的 sim（退出 focus / 切换 focus 时清子节点链路与节点）
+function trimChildSim() {
+  if (simChildBase > 0) {
+    sim.length = simChildBase
+    simLinks.length = nodes.length
+    simChildBase = 0
+    dragIdx = -1 // 拖拽目标已随子节点移除
+  }
+}
 function buildChildren(ti: number) {
   const p = nodes[ti]
   if (!p) { childNodes = []; return }
@@ -255,14 +311,23 @@ function buildChildren(ti: number) {
     const ringR = 70 + hash01(ti * 10 + k, 51) * 20 // 70~90
     return {
       x: p.x, y: p.y, // 起点 = 父节点（飞出）
-      fx: p.x + Math.cos(a) * ringR,
-      fy: p.y + Math.sin(a) * ringR,
+      hx: p.hx + Math.cos(a) * ringR,
+      hy: p.hy + Math.sin(a) * ringR,
       r: 6,
       topicIdx: ti,
       sampleIdx: k,
       label: [...s].slice(0, 12).join('') + (s.length > 12 ? '…' : ''),
+      phase: hash01(ti * 10 + k, 61) * Math.PI * 2, // S1.3 丝线摆动相位
     }
   })
+  // 子节点入 sim：home = 目标环位，起点 = 父 home（物理上从父位置飞出）
+  simChildBase = sim.length
+  const parent = sim[ti + 1]
+  for (const cn of childNodes) {
+    sim.push({ x: parent ? parent.x : cn.hx, y: parent ? parent.y : cn.hy, vx: 0, vy: 0, homeX: cn.hx, homeY: cn.hy })
+  }
+  // 父→子链路（参与物理）+ 子节点相位
+  for (let k = 0; k < childNodes.length; k++) simLinks.push({ a: ti + 1, b: simChildBase + k })
 }
 
 function focusTopic(ti: number) {
@@ -270,6 +335,7 @@ function focusTopic(ti: number) {
   viewMode.value = 'focus'
   focusIdx.value = ti
   focusLabel.value = nodes[ti].topic.label
+  trimChildSim() // 切换 focus 主题时先清旧子节点
   buildChildren(ti)
   startCam({ x: nodes[ti].x, y: nodes[ti].y, scale: 1.6 }, true)
 }
@@ -279,6 +345,7 @@ function backToOverview() {
   focusIdx.value = -1
   focusLabel.value = ''
   childNodes = []
+  trimChildSim()
   startCam({ x: cssW / 2, y: cssH / 2, scale: 1 }, false)
 }
 function startCam(to: { x: number; y: number; scale: number }, isFocus: boolean) {
@@ -333,15 +400,16 @@ function recomputeLayout() {
     const jit = (hash01(k, 7) - 0.5) * (8 * Math.PI / 180)
     const ang = base + jit
     const r = Math.min(34, Math.max(12, 12 + 22 * Math.sqrt(t.count / maxCount)))
-    nodes.push({ x: cx + r1 * Math.cos(ang), y: cy + r1 * Math.sin(ang), r, angle: ang, phase: hash01(k, 5) * Math.PI * 2, topic: t })
+    nodes.push({ x: cx + r1 * Math.cos(ang), y: cy + r1 * Math.sin(ang), hx: cx + r1 * Math.cos(ang), hy: cy + r1 * Math.sin(ang), r, angle: ang, phase: hash01(k, 5) * Math.PI * 2, topic: t })
   })
   outer.forEach((t, k) => {
     const base = -Math.PI / 2 + Math.PI / Math.max(1, outer.length) + (k * 2 * Math.PI) / Math.max(1, outer.length)
     const jit = (hash01(k + 100, 7) - 0.5) * (8 * Math.PI / 180)
     const ang = base + jit
     const r = Math.min(34, Math.max(12, 12 + 22 * Math.sqrt(t.count / maxCount)))
-    nodes.push({ x: cx + r2 * Math.cos(ang), y: cy + r2 * Math.sin(ang), r, angle: ang, phase: hash01(k + 100, 5) * Math.PI * 2, topic: t })
+    nodes.push({ x: cx + r2 * Math.cos(ang), y: cy + r2 * Math.sin(ang), hx: cx + r2 * Math.cos(ang), hy: cy + r2 * Math.sin(ang), r, angle: ang, phase: hash01(k + 100, 5) * Math.PI * 2, topic: t })
   })
+  buildSim(cx, cy)
 
   nodeMeta = nodes.map((n, i) => {
     const cnt = Math.round(24 + n.r)
@@ -383,11 +451,35 @@ function resize() {
 }
 
 // ---------- 绘制 ----------
-function draw(now: number) {
+function draw(dt: number, now: number) {
   if (!ctx) return
   const C = ctx
   const t = now / 1000
   primBudget = PRIMITIVES_BUDGET // R7⑦：每帧重置图元预算
+
+  // ---------- S1.2：物理步进（dt 驱动；reduced 时跳过演化，直接贴 home） ----------
+  if (reduced) {
+    sim[0] = { x: cssW / 2, y: cssH / 2, vx: 0, vy: 0, homeX: cssW / 2, homeY: cssH / 2 }
+    nodes.forEach((n) => { n.x = n.hx; n.y = n.hy })
+    childNodes.forEach((cn) => { cn.x = cn.hx; cn.y = cn.hy })
+  } else {
+    if (dragIdx >= 0 && sim[dragIdx]) dragFollow(sim[dragIdx], dragTarget.x, dragTarget.y, dt)
+    simStep(sim, simLinks, dt, dragIdx >= 0 ? dragIdx : null, magnetPos)
+    // 同步物理 → 渲染对象
+    nodes.forEach((n, i) => { const p = sim[i + 1]; if (p) { n.x = p.x; n.y = p.y } })
+    childNodes.forEach((cn, k) => { const p = sim[simChildBase + k]; if (p) { cn.x = p.x; cn.y = p.y } })
+  }
+  const centerX = sim[0] ? sim[0].x : cssW / 2
+  const centerY = sim[0] ? sim[0].y : cssH / 2
+
+  // S1.1 探针：最近 1 秒帧数
+  {
+    const w = window as unknown as Record<string, unknown>
+    const q = (w.__smFpsTimes as number[]) || (w.__smFpsTimes = [])
+    q.push(now)
+    while (q.length && now - q[0] > 1000) q.shift()
+    w.__smFps = q.length
+  }
 
   // 相机插值（R7④ 800ms easeOutCubic）+ R7② 拖拽惯性 + R7③ 滚轮阻尼 lerp
   if (camAnimating) {
@@ -426,10 +518,10 @@ function draw(now: number) {
   const focused = viewMode.value === 'focus' && focusIdx.value >= 0
   const dimAlpha = focused ? 0.15 : 1
 
-  // 中心金球 + 双轨道环（overview 中心 / focus 时作为父节点背景）
+  // 中心金球 + 双轨道环（S1：位置随物理 sim[0]；R7 辉光/halo 沿用）
   {
-    const cx0 = cssW / 2
-    const cy0 = cssH / 2
+    const cx0 = centerX
+    const cy0 = centerY
     const breath = reduced ? 1 : 1 + 0.06 * Math.sin(t * 1.2 + centerPhase)
     const rr = centerR * breath
     const ca = focused ? 0.15 : 1
@@ -486,46 +578,10 @@ function draw(now: number) {
     const isFocus = i === focusIdx.value
     const isHover = i === hoverIdx
     const nodeAlpha = focused ? (isFocus ? 1 : dimAlpha) : 1
-    // 中心→主题 边（focus 时仅画聚焦主题那条，其余淡出）
-    if (!focused || isFocus) {
-      const cx0 = cssW / 2
-      const cy0 = cssH / 2
-      const ea = isFocus ? 1 : dimAlpha
-      const grad = C.createLinearGradient(cx0, cy0, n.x, n.y)
-      grad.addColorStop(0, hexA(col, 0.35 * ea))
-      grad.addColorStop(1, hexA(col, 0.08 * ea))
-      C.strokeStyle = grad
-      C.lineWidth = 1
-      C.beginPath()
-      C.moveTo(cx0, cy0)
-      C.lineTo(n.x, n.y)
-      C.stroke()
-      if (!reduced && isFocus) {
-        const dx = n.x - cx0
-        const dy = n.y - cy0
-        const len = Math.hypot(dx, dy) || 1
-        const ux = dx / len
-        const uy = dy / len
-        for (const ep of nodeMeta[i].edge) {
-          const prog = ((t / ep.period + ep.offset) % 1)
-          const px = cx0 + dx * prog
-          const py = cy0 + dy * prog
-          const tg = C.createLinearGradient(px - ux * 8, py - uy * 8, px, py)
-          tg.addColorStop(0, hexA(col, 0))
-          tg.addColorStop(1, hexA(col, 0.55))
-          C.strokeStyle = tg
-          C.lineWidth = 1.6
-          C.beginPath()
-          C.moveTo(px - ux * 8, py - uy * 8)
-          C.lineTo(px, py)
-          C.stroke()
-          C.fillStyle = col
-          C.beginPath()
-          C.arc(px, py, 2, 0, Math.PI * 2)
-          C.fill()
-        }
-        C.lineWidth = 1
-      }
+    // S1.3 中心→主题 丝线（二次贝塞尔 + 轻摆 + 渐变 + 粒子彗尾；reduced 画直线无粒子）
+    if (spendPrim(4)) {
+      const ea = focused && !isFocus ? dimAlpha : 1
+      drawThread(C, centerX, centerY, n.x, n.y, GOLD, col, ea, nodeMeta[i].edge.slice(0, 3), centerPhase + i * 1.7, reduced)
     }
     // 光球 + 呼吸
     const breath = reduced ? 1 : 1 + 0.06 * Math.sin(t * 1.2 + n.phase)
@@ -628,27 +684,18 @@ function draw(now: number) {
     C.fillText(cntStr, x0 + wLabel, ly)
     C.globalAlpha = 1
 
-    // A17 子节点（聚焦主题 samples 环绕展开，淡入 + 从父节点飞出）
-    // R7⑥ 入场交错 40ms/个 + 父→子二次贝塞尔；R7⑤ 标签两行折行 + pill 底 + hover tooltip
+    // A17/R7⑥/S1：子节点（位置物理驱动，入场淡入交错 40ms/个；父→子丝线同样参与物理）
     if (isFocus && childNodes.length) {
       const parent = n
       childNodes.forEach((cn, k) => {
-        // R7⑥ 交错：每个子节点入场延迟 k*40ms（easeOutCubic，起点晚 120ms 让父镜头先动）
+        // R7⑥ 交错淡入（easeOutCubic；位置由物理给出，不再插值飞出）
         const localP = reduced ? 1 : Math.max(0, Math.min(1, (now - camAnimStart - 120 - k * 40) / 500))
         const cP = easeOutCubic(localP) * camP
-        // 飞出插值
-        const cx = parent.x + (cn.fx - parent.x) * cP
-        const cy = parent.y + (cn.fy - parent.y) * cP
-        // 父→子 二次贝塞尔（R7⑥；控制点向父侧外扩，弧线柔和）
-        if (cP > 0.02 && spendPrim(2)) {
-          const mx = (parent.x + cx) / 2 + (parent.y - cy) * 0.18
-          const my = (parent.y + cy) / 2 - (parent.x - cx) * 0.18
-          C.strokeStyle = hexA(col, 0.3 * cP)
-          C.lineWidth = 1
-          C.beginPath()
-          C.moveTo(parent.x, parent.y)
-          C.quadraticCurveTo(mx, my, cx, cy)
-          C.stroke()
+        const cx = cn.x
+        const cy = cn.y
+        // S1.3 父→子 丝线（物理位 + 轻摆 + 粒子彗尾）
+        if (cP > 0.02 && spendPrim(4)) {
+          drawThread(C, parent.x, parent.y, cx, cy, col, col, cP, [{ period: 2.6 + cn.phase, offset: cn.phase / 6.283 }], cn.phase, reduced)
         }
         // 子节点光球（R7① 辉光 ≥2.2r + halo）
         C.save()
@@ -664,14 +711,11 @@ function draw(now: number) {
         C.arc(cx, cy, cn.r + 3, 0, Math.PI * 2)
         C.fill()
         C.restore()
-        // 子节点标签（R7⑤：两行折行 measureText + 深色 pill 底 rgba(11,15,26,.72) 圆角 6）
+        // 子节点标签（R7⑤：两行折行 + 深色 pill 底）
         if (cP > 0.05 && spendPrim(3)) {
           drawChildLabel(C, cn, cx + cn.r + 6, cy, cP, col)
         }
         C.globalAlpha = 1
-        // 命中用：缓存子节点当前位置（含交错进度，点击早于入场完成仍可命中最终位）
-        childNodes[k].x = cx
-        childNodes[k].y = cy
       })
     }
   })
@@ -731,16 +775,84 @@ function hexA(hex: string, a: number): string {
   return `rgba(${r},${g},${b},${a})`
 }
 
-function drawStatic() { draw(performance.now()) }
-
-function loop(now: number) {
-  if (reduced) { drawStatic(); return }
-  if (!document.hidden) draw(now)
-  raf = requestAnimationFrame(loop)
+// S1.3 丝线：二次贝塞尔（控制点垂直轻摆 sin(t*0.8+phase)×8）、渐变描边（起点 alpha .5 → 终点簇色 alpha .15）、
+// lineWidth 1.2、shadowBlur 6；每链 ≤3 颗粒子带 8px 彗尾沿曲线流动（dt 累积时钟驱动）。reduced 画直线无粒子。
+function bez1(a: number, q: number, b: number, s: number): number {
+  const u = 1 - s
+  return u * u * a + 2 * u * s * q + s * s * b
 }
+function drawThread(
+  C: CanvasRenderingContext2D,
+  ax: number, ay: number, bx: number, by: number,
+  c0: string, c1: string, alpha: number,
+  particles: EdgeParticle[], phase: number,
+  noMotion: boolean,
+) {
+  const dx = bx - ax
+  const dy = by - ay
+  const len = Math.hypot(dx, dy) || 1
+  let qx: number
+  let qy: number
+  if (noMotion) {
+    qx = (ax + bx) / 2
+    qy = (ay + by) / 2
+  } else {
+    const off = Math.sin(clock * 0.8 + phase) * 8
+    qx = (ax + bx) / 2 + (-dy / len) * off
+    qy = (ay + by) / 2 + (dx / len) * off
+  }
+  C.save()
+  const grad = C.createLinearGradient(ax, ay, bx, by)
+  grad.addColorStop(0, hexA(c0, 0.5 * alpha))
+  grad.addColorStop(1, hexA(c1, 0.15 * alpha))
+  C.strokeStyle = grad
+  C.lineWidth = 1.2
+  if (!noMotion) {
+    C.shadowBlur = 6
+    C.shadowColor = hexA(c1, 0.3 * alpha)
+  }
+  C.beginPath()
+  C.moveTo(ax, ay)
+  C.quadraticCurveTo(qx, qy, bx, by)
+  C.stroke()
+  C.shadowBlur = 0
+  if (noMotion) { C.restore(); return }
+  for (const ep of particles) {
+    const s = ((clock / ep.period + ep.offset) % 1)
+    const s2 = Math.max(0, s - 8 / len) // 8px 彗尾（沿曲线弧长参数近似）
+    const px = bez1(ax, qx, bx, s)
+    const py = bez1(ay, qy, by, s)
+    const tx = bez1(ax, qx, bx, s2)
+    const ty = bez1(ay, qy, by, s2)
+    const tg = C.createLinearGradient(tx, ty, px, py)
+    tg.addColorStop(0, hexA(c1, 0))
+    tg.addColorStop(1, hexA(c1, 0.55 * alpha))
+    C.strokeStyle = tg
+    C.lineWidth = 1.6
+    C.beginPath()
+    C.moveTo(tx, ty)
+    C.lineTo(px, py)
+    C.stroke()
+    C.fillStyle = c1
+    C.beginPath()
+    C.arc(px, py, 2, 0, Math.PI * 2)
+    C.fill()
+  }
+  C.restore()
+}
+
+function drawStatic() { draw(1 / 60, performance.now()) }
+
+// S1.1：限帧 60 的共享循环（dt 驱动；后台 hidden 暂停）
+let clock = 0 // dt 累积时钟（丝线摆动/粒子流动）
+const capped = createCappedLoop((dt, now) => {
+  clock += dt
+  draw(dt, now)
+}, 60)
 function onVisibility() {
-  if (document.hidden) cancelAnimationFrame(raf)
-  else if (!reduced) raf = requestAnimationFrame(loop)
+  if (reduced) return
+  if (document.hidden) capped.stop()
+  else capped.start()
 }
 
 // ---------- 命中测试（屏幕坐标 → 世界坐标） ----------
@@ -829,10 +941,10 @@ onMounted(async () => {
   window.addEventListener('keydown', onKey)
   await loadChats()
   await load()
-  raf = requestAnimationFrame(loop)
+  if (!reduced) capped.start()
 })
 onUnmounted(() => {
-  cancelAnimationFrame(raf)
+  capped.stop()
   ro?.disconnect()
   document.removeEventListener('visibilitychange', onVisibility)
   window.removeEventListener('keydown', onKey)

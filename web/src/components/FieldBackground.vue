@@ -2,12 +2,12 @@
 // UI-3b E1+E2：全站固定背景层（mockup 已批准效果手写复刻）。
 // 点阵 canvas（驻波 + 鼠标斥力）+ orb 漂移 + vignette 暗角 + 噪点 overlay + glowcursor 追光。
 import { onMounted, onUnmounted, ref } from 'vue'
+import { createCappedLoop } from '../utils/cappedRaf' // UI-3e S1.1：与星图共享限帧循环（60 帧，dt 驱动）
 
 const wrap = ref<HTMLDivElement | null>(null)
 const glow = ref<HTMLDivElement | null>(null)
 let canvas: HTMLCanvasElement | null = null
 let ctx: CanvasRenderingContext2D | null = null
-let raf = 0
 let W = 0
 let H = 0
 let pts: Array<{ x: number; y: number }> = []
@@ -17,6 +17,7 @@ let tmx = -1e4
 let tmy = -1e4
 let gx = 0
 let gy = 0
+let clock = 0 // dt 累积（驻波相位帧率无关）
 
 const reduced =
   typeof window !== 'undefined' &&
@@ -34,16 +35,20 @@ function build() {
   }
 }
 
-function loop(t: number) {
+// S1.1：限帧 60 + dt 驱动（lerp 系数按帧数折算，帧率无关；reduced 静态一帧不跑）
+const capped = createCappedLoop((dt) => {
   if (!ctx || !glow.value) return
-  mx += (tmx - mx) * 0.08
-  my += (tmy - my) * 0.08
-  gx += (tmx - gx) * 0.05
-  gy += (tmy - gy) * 0.05
+  clock += dt
+  const k = 1 - Math.pow(1 - 0.08, dt * 60)
+  const kg = 1 - Math.pow(1 - 0.05, dt * 60)
+  mx += (tmx - mx) * k
+  my += (tmy - my) * k
+  gx += (tmx - gx) * kg
+  gy += (tmy - gy) * kg
   glow.value.style.left = gx + 'px'
   glow.value.style.top = gy + 'px'
   ctx.clearRect(0, 0, W, H)
-  const tt = t * 0.0006
+  const tt = clock * 0.6
   for (const p of pts) {
     const dx = p.x - mx
     const dy = p.y - my
@@ -62,8 +67,7 @@ function loop(t: number) {
     ctx.fillStyle = `rgba(158, 238, 224, ${a})`
     ctx.fillRect(p.x + ox - 1, p.y + oy - 1, 2, 2)
   }
-  raf = requestAnimationFrame(loop)
-}
+}, 60)
 
 onMounted(() => {
   if (!wrap.value) return
@@ -86,12 +90,12 @@ onMounted(() => {
   } else {
     gx = window.innerWidth / 2
     gy = window.innerHeight * 0.3
-    raf = requestAnimationFrame(loop)
+    capped.start()
   }
 })
 
 onUnmounted(() => {
-  cancelAnimationFrame(raf)
+  capped.stop()
   window.removeEventListener('resize', build)
   if (canvas) canvas.remove()
   canvas = null
