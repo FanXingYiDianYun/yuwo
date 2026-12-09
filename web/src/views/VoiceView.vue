@@ -1,11 +1,28 @@
 <script setup lang="ts">
+// UI-3e D4 3.3：供应商绑定收口——本页新增只读「当前绑定」chip（来自 bindings+providers）与「去模型接入」
+// 链接；实测本页无供应商下拉（voice_voice/voice_rate 为内置 Edge TTS 必要配置，非绑定选择），
+// 按任务书 3.3「其余设置全保留」原样不动。绑定解析口径对齐后端 resolve_tts_route：
+// binding.tts 空或 builtin-edge-tts → 内置；命中 providers 行 → 供应商名（音色 = binding.tts_voice，空=默认）。
 import { computed, onMounted, ref } from 'vue'
-import { getConfig, putConfig, testVoice } from '../api'
+import { useRouter } from 'vue-router'
+import { getConfig, getProviderBindings, getProviders, putConfig, testVoice, type ProviderBindings } from '../api'
 import { toast } from '../components/toast'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import FormField from '../components/FormField.vue'
 
+const router = useRouter()
 const loaded = ref(false)
+// ---------- 绑定 chip ----------
+const bindings = ref<ProviderBindings | null>(null)
+const providerNames = ref<Record<string, string>>({})
+const BUILTIN_TTS_ID = 'builtin-edge-tts'
+const ttsBindingText = computed(() => {
+  const b = bindings.value?.tts?.trim() ?? ''
+  if (!b || b === BUILTIN_TTS_ID) return '当前绑定：Edge TTS（内置）'
+  const name = providerNames.value[b] ?? b
+  const voice = bindings.value?.tts_voice?.trim()
+  return `当前绑定：${name}${voice ? ` · 音色 ${voice}` : ''}`
+})
 const voiceEnabled = ref(true)
 const voiceVoice = ref('')
 const voiceRate = ref('')
@@ -30,6 +47,11 @@ const dirty = computed(
 const voiceValid = computed(() => voiceVoice.value.trim().length > 0 && voiceRate.value.trim().length > 0)
 
 async function load() {
+  try {
+    const [b, ps] = await Promise.all([getProviderBindings(), getProviders()])
+    bindings.value = b
+    providerNames.value = Object.fromEntries(ps.items.map((p) => [p.id, p.name]))
+  } catch { /* chip 留空不阻塞本页 */ }
   try {
     const cfg = await getConfig()
     voiceEnabled.value = cfg.voice_enabled
@@ -116,6 +138,11 @@ onMounted(load)
           />
         </span>
       </div>
+      <!-- D4 3.3：只读绑定 chip + 去模型接入（供应商选择收口在模型接入页） -->
+      <div class="bind-row">
+        <span class="bind-chip"><i class="bind-dot" aria-hidden="true"></i>{{ ttsBindingText }}</span>
+        <button class="btn btn-link" @click="router.push('/system/model')">去模型接入</button>
+      </div>
 
       <FormField label="音色" help="Edge TTS 音色名，常用 zh-CN-XiaoxiaoNeural、zh-CN-YunxiNeural、zh-CN-YunyangNeural">
         <input v-model="voiceVoice" class="input" placeholder="zh-CN-XiaoxiaoNeural" />
@@ -170,6 +197,17 @@ onMounted(load)
 
 <style scoped>
 .page-title { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
+.bind-row { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.bind-chip {
+  display: inline-flex; align-items: center; gap: 7px;
+  height: 26px; padding: 0 12px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line2);
+  background: var(--bg-glass);
+  color: var(--text-2);
+  font-size: var(--font-12);
+}
+.bind-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--acc); }
 .card-title-row {
   display: flex;
   align-items: center;

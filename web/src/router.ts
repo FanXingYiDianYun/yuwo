@@ -7,12 +7,10 @@ import ModelView from './views/ModelView.vue'
 import AccessView from './views/AccessView.vue'
 import LogsView from './views/LogsView.vue'
 import PersonaView from './views/PersonaView.vue'
-import PersonaWizardView from './views/PersonaWizardView.vue'
 import SafetyView from './views/SafetyView.vue'
 import ModulesView from './views/ModulesView.vue'
 import StickersView from './views/StickersView.vue'
 import MemoryView from './views/MemoryView.vue'
-import MoodView from './views/MoodView.vue'
 import VoiceView from './views/VoiceView.vue'
 import ProactiveView from './views/ProactiveView.vue'
 import BilibiliView from './views/BilibiliView.vue'
@@ -31,12 +29,12 @@ export const router = createRouter({
     { path: '/platform/debug', component: DebugChatView },
     // UI-3a 轮：星图主题聚合（零 token 短语 DF 签名聚类 + 自研 canvas 径向星图）
     { path: '/platform/graph', component: StarMapView },
-    // 人设
+    // 人设（UI-3e D4：向导/心情并入人格页标签，做梦并入记忆页标签；旧路径零删除，重定向带 tab）
     { path: '/persona/persona', component: PersonaView },
-    { path: '/persona/wizard', component: PersonaWizardView },
+    { path: '/persona/wizard', redirect: { path: '/persona/persona', query: { tab: 'wizard' } } },
     { path: '/persona/chat', redirect: '/persona/persona' }, // UI-3c A7：占位页移除，重定向人格页
     { path: '/persona/proactive', component: ProactiveView },
-    { path: '/persona/mood', component: MoodView },
+    { path: '/persona/mood', redirect: { path: '/persona/persona', query: { tab: 'mood' } } },
     { path: '/persona/memory', component: MemoryView },
     // 表达
     { path: '/expression/voice', component: VoiceView },

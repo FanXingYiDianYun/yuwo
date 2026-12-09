@@ -1,14 +1,36 @@
 <script setup lang="ts">
-// UI-3b 阶段3 §4.1：记忆库三标签（记忆 / 人物记忆 / 提取设置），梦日志归 /persona/mood 页。
-import { computed, onMounted, ref } from 'vue'
-import { Brain, Database, User, X } from 'lucide-vue-next'
-import { addMemory, deleteMemory, deletePerson, getConfig, getMemories, getPersons, getExtractScope, putConfig, putExtractScope, type ExtractScope, type MemoryItem, type PersonItem } from '../api'
+// UI-3e D4：记忆库四标签（记忆 / 人物记忆 / 做梦与梦日志 / 提取设置）。
+// 「做梦与梦日志」自 MoodView 迁入（状态卡+手动整理+梦日志表）；旧路径 /persona/mood 重定向到
+// /persona/persona?tab=mood（心情已归人格页）。tab 接 route.query.tab，直访+刷新保持。
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { Brain, Database, MoonStar, User, X } from 'lucide-vue-next'
+import {
+  addMemory, deleteMemory, deletePerson, getConfig, getMemories, getPersons, getExtractScope,
+  putConfig, putExtractScope, getDreamLog, getDreamStatus, runMemoryDream,
+  type ExtractScope, type MemoryItem, type PersonItem, type DreamLogRow, type DreamStatus,
+} from '../api'
 import { toast } from '../components/toast'
 import EmptyState from '../components/EmptyState.vue'
 import UiSelect from '../components/UiSelect.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
+import { usePolling } from '../composables/usePolling'
 
-const tab = ref<'mem' | 'person' | 'extract'>('mem')
+// ---------- tab = route.query.tab（缺省 mem） ----------
+type Tab = 'mem' | 'person' | 'dream' | 'extract'
+const route = useRoute()
+const router = useRouter()
+function tabFromQuery(): Tab {
+  const t = route.query.tab
+  const v = Array.isArray(t) ? t[0] : t
+  return v === 'person' || v === 'dream' || v === 'extract' ? v : 'mem'
+}
+const tab = ref<Tab>(tabFromQuery())
+watch(() => route.query.tab, () => { tab.value = tabFromQuery() })
+function setTab(t: Tab) {
+  if (t === tab.value) return
+  router.replace({ query: { ...route.query, tab: t === 'mem' ? undefined : t } })
+}
 
 const items = ref<MemoryItem[]>([])
 const total = ref(0)
@@ -142,12 +164,72 @@ function fmtTime(ts: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+// ---------- D4：做梦与梦日志（自 MoodView 迁入） ----------
+const dreamStatus = ref<DreamStatus | null>(null)
+const dreamLog = ref<DreamLogRow[]>([])
+const dreaming = ref(false)
+const logExpanded = ref(false)
+
+const DREAM_STATUS: Record<string, { label: string; cls: string }> = {
+  done: { label: '已完成', cls: 'chip-ok' },
+  rejected: { label: '已拒收', cls: 'chip-danger' },
+  skipped: { label: '已跳过（节流）', cls: 'chip-muted' },
+  error: { label: '出错', cls: 'chip-danger' },
+}
+
+function lastDreamText(s: DreamStatus | null): string {
+  if (!s || !s.last_at) return '从未'
+  const sec = Math.max(0, Math.floor(Date.now() / 1000) - s.last_at)
+  if (sec < 3600) return `${sec} 秒前`
+  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时前`
+  if (sec < 86400 * 30) return `${Math.floor(sec / 86400)} 天前`
+  if (sec < 86400 * 365) return `${Math.floor(sec / (86400 * 30))} 个月前`
+  return '超过一年'
+}
+
+// 默认只显示 done/rejected/error；skipped 折叠进聚合行
+const visibleLog = computed(() =>
+  logExpanded.value ? dreamLog.value : dreamLog.value.filter((r) => r.status !== 'skipped'),
+)
+const skippedCount = computed(() => dreamLog.value.filter((r) => r.status === 'skipped').length)
+
+async function loadDream() {
+  try {
+    const [st, lg] = await Promise.all([getDreamStatus(), getDreamLog(30)])
+    dreamStatus.value = st
+    dreamLog.value = lg.items
+  } catch { /* toast 已提示 */ }
+}
+
+async function runDream() {
+  dreaming.value = true
+  try {
+    const r = await runMemoryDream(true)
+    if (r.groups > 0) {
+      toast(`整理完成：合并 ${r.merged} 条、删除 ${r.dropped} 条`)
+    } else {
+      toast('已跳过（24h 内）')
+    }
+    await loadDream()
+  } catch { /* toast 已提示 */ } finally {
+    dreaming.value = false
+  }
+}
+
+// 做梦状态 15s 轮询（document.hidden 暂停，usePolling 内置）
+const dreamPoller = usePolling(async () => {
+  try { dreamStatus.value = await getDreamStatus() } catch { /* 保留旧数据 */ }
+}, 15000)
+
 onMounted(() => {
   load(true)
   loadExtractFlag()
   loadPersons(true)
   loadExtractScope()
+  loadDream()
+  dreamPoller.start()
 })
+onBeforeUnmount(() => dreamPoller.stop())
 </script>
 <template>
   <div class="memory-view">
@@ -155,13 +237,16 @@ onMounted(() => {
       <div class="eyebrow">MEMORY · PEOPLE · EXTRACT</div>
       <h1 class="page-title">记忆库</h1>
       <div class="tabs">
-        <button class="tab" :class="{ on: tab === 'mem' }" @click="tab = 'mem'">
+        <button class="tab" :class="{ on: tab === 'mem' }" @click="setTab('mem')">
           <Database :size="14" /> 记忆 <span class="tab-n">{{ total }}</span>
         </button>
-        <button class="tab" :class="{ on: tab === 'person' }" @click="tab = 'person'">
+        <button class="tab" :class="{ on: tab === 'person' }" @click="setTab('person')">
           <User :size="14" /> 人物记忆 <span class="tab-n">{{ personTotal }}</span>
         </button>
-        <button class="tab" :class="{ on: tab === 'extract' }" @click="tab = 'extract'">
+        <button class="tab" :class="{ on: tab === 'dream' }" @click="setTab('dream')">
+          <MoonStar :size="14" /> 做梦与梦日志 <span v-if="dreamLog.length" class="tab-n">{{ dreamLog.length }}</span>
+        </button>
+        <button class="tab" :class="{ on: tab === 'extract' }" @click="setTab('extract')">
           <Brain :size="14" /> 提取设置
         </button>
       </div>
@@ -229,7 +314,56 @@ onMounted(() => {
       </section>
     </div>
 
-    <!-- 标签 3：提取设置 -->
+    <!-- 标签 3：做梦与梦日志（自 MoodView 迁入） -->
+    <div v-show="tab === 'dream'" class="panel">
+      <div class="hint">心情为机器人全局状态，已归入「人格 › 心情」标签；本页负责记忆整理（做梦）。做梦 = 记忆整理（24h 节流，启动时自动）。</div>
+      <!-- 做梦状态卡 -->
+      <section class="card reveal d1">
+        <div class="card-title-row">
+          <div class="card-title">记忆整理（做梦）</div>
+          <button class="btn btn-primary" :disabled="dreaming" @click="runDream">
+            {{ dreaming ? '整理中…' : '整理一次' }}
+          </button>
+        </div>
+        <div class="dream-status">
+          <span class="ds-item">上次整理：<b class="num">{{ lastDreamText(dreamStatus) }}</b></span>
+          <span class="ds-item">备份：<b class="num">{{ dreamStatus?.backups.length ?? 0 }}</b> 份</span>
+          <span class="ds-item">频率：距上次 ≥ 24 小时自动进行</span>
+        </div>
+        <div class="hint">整理前自动备份最近 5 份，LLM 输出经三重校验（覆盖完整/删减限比/失败回滚），任何校验不过该组保持原状。</div>
+      </section>
+      <!-- 梦日志卡 -->
+      <section class="card reveal d2">
+        <div class="card-title-row">
+          <div class="card-title">梦日志（近 30 次）</div>
+          <button v-if="skippedCount > 0" class="btn btn-link" @click="logExpanded = !logExpanded">
+            {{ logExpanded ? '收起节流行' : `另有 ${skippedCount} 次节流跳过，展开全量` }}
+          </button>
+        </div>
+        <table v-if="visibleLog.length" class="dream-table">
+          <thead>
+            <tr>
+              <th class="th">时间</th><th class="th">会话</th><th class="th">状态</th>
+              <th class="th">保留</th><th class="th">合并</th><th class="th">删除</th><th class="th">摘要</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(row, i) in visibleLog" :key="row.id" class="tbl-row" :style="{ '--i': i }">
+              <td class="td num">{{ fmtTime(row.created_at) }}</td>
+              <td class="td mono">{{ row.chat_id || '（全局）' }}</td>
+              <td class="td"><span class="chip" :class="DREAM_STATUS[row.status]?.cls ?? 'chip-muted'">{{ DREAM_STATUS[row.status]?.label ?? row.status }}</span></td>
+              <td class="td num">{{ row.kept }}</td>
+              <td class="td num">{{ row.merged }}</td>
+              <td class="td num">{{ row.dropped }}</td>
+              <td class="td detail" :title="row.detail">{{ row.detail || '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else class="hint">暂无梦日志记录。</div>
+      </section>
+    </div>
+
+    <!-- 标签 4：提取设置 -->
     <div v-show="tab === 'extract'" class="panel">
       <section class="card reveal d1">
         <div class="row">

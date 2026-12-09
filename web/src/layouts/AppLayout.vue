@@ -6,7 +6,7 @@ import { RouterView, useRoute } from 'vue-router'
 import {
   Activity, BarChart3, Boxes, Bug, CircleUser, Cpu, FolderHeart, HeartPulse,
   Image as ImageIcon, KeyRound, LayoutGrid, Mic, Network,
-  Plug, ScrollText, Shield, ShieldCheck, Sparkles, Type, Users, Wrench,
+  Plug, ScrollText, Shield, ShieldCheck, Type, Wrench,
 } from 'lucide-vue-next'
 import AppLogo from '../components/AppLogo.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
@@ -78,7 +78,6 @@ const nav: NavGroup[] = [
   { label: '机器人', items: [
     { label: '语音', to: '/expression/voice', icon: Mic },
     { label: '人格', to: '/persona/persona', icon: CircleUser },
-    { label: 'AI 娘向导', to: '/persona/wizard', icon: Sparkles },
     { label: '主动搭话', to: '/persona/proactive', icon: HeartPulse },
     { label: '表情库', to: '/expression/stickers', icon: ImageIcon },
     { label: '生图', to: '/expression/image', icon: BarChart3 },
@@ -87,8 +86,8 @@ const nav: NavGroup[] = [
     { label: '模板文案', to: '/settings/texts', icon: Type },
   ] },
   { label: '记忆', items: [
-    { label: '记忆与做梦', to: '/persona/mood', icon: FolderHeart },
-    { label: '人物记忆', to: '/persona/memory', icon: Users },
+    // UI-3e D4：记忆与做梦/人物记忆收进记忆库四标签，侧栏单一入口（星图保留）
+    { label: '记忆库', to: '/persona/memory', icon: FolderHeart },
     { label: '星图', to: '/platform/graph', icon: Network },
   ] },
   { label: '接入', items: [

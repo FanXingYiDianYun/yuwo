@@ -1,11 +1,26 @@
 <script setup lang="ts">
+// UI-3e D4 3.3：与 VoiceView 对称——只读「当前绑定」chip（来自 bindings+providers）+「去模型接入」链接；
+// 本页无供应商下拉（端点/模型名/尺寸为手动覆盖配置，绑定命中时后端优先使用绑定），其余设置全保留。
+// 绑定解析口径对齐后端 imagegen 解析：binding.image 命中供应商行 → 名 + 绑定模型（空=端点默认）。
 import { computed, onMounted, ref } from 'vue'
-import { getConfig, putConfig, testImage } from '../api'
+import { useRouter } from 'vue-router'
+import { getConfig, getProviderBindings, getProviders, putConfig, testImage, type ProviderBindings } from '../api'
 import { toast } from '../components/toast'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import FormField from '../components/FormField.vue'
 
+const router = useRouter()
 const loaded = ref(false)
+// ---------- 绑定 chip ----------
+const bindings = ref<ProviderBindings | null>(null)
+const providerNames = ref<Record<string, string>>({})
+const imageBindingText = computed(() => {
+  const b = bindings.value?.image?.trim() ?? ''
+  if (!b) return '当前绑定：未绑定（跟随下方手动端点）'
+  const name = providerNames.value[b] ?? b
+  const model = bindings.value?.image_model?.trim()
+  return `当前绑定：${name}${model ? ` · 模型 ${model}` : ''}`
+})
 const genEnabled = ref(true)
 const baseUrl = ref('')
 const model = ref('')
@@ -19,6 +34,11 @@ const dirty = computed(
 )
 
 async function load() {
+  try {
+    const [b, ps] = await Promise.all([getProviderBindings(), getProviders()])
+    bindings.value = b
+    providerNames.value = Object.fromEntries(ps.items.map((p) => [p.id, p.name]))
+  } catch { /* chip 留空不阻塞本页 */ }
   try {
     const cfg = await getConfig()
     genEnabled.value = cfg.image_gen_enabled
@@ -94,6 +114,11 @@ onMounted(load)
           <ToggleSwitch v-if="loaded" :model-value="genEnabled" @update:model-value="toggleEnabled" />
         </span>
       </div>
+      <!-- D4 3.3：只读绑定 chip + 去模型接入（供应商选择收口在模型接入页） -->
+      <div class="bind-row">
+        <span class="bind-chip"><i class="bind-dot" aria-hidden="true"></i>{{ imageBindingText }}</span>
+        <button class="btn btn-link" @click="router.push('/system/model')">去模型接入</button>
+      </div>
 
       <FormField label="端点地址" help="OpenAI 兼容 /v1/images/generations 的基址；绑定生图供应商时优先使用绑定，此处为未绑定时的手动覆盖">
         <input v-model="baseUrl" class="input" placeholder="留空跟随模型端点" />
@@ -126,6 +151,17 @@ onMounted(load)
 <style scoped>
 .page-title { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
 .card-title { font-size: var(--font-14); font-weight: 600; }
+.bind-row { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.bind-chip {
+  display: inline-flex; align-items: center; gap: 7px;
+  height: 26px; padding: 0 12px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line2);
+  background: var(--bg-glass);
+  color: var(--text-2);
+  font-size: var(--font-12);
+}
+.bind-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--acc); }
 .card-title-row {
   display: flex;
   align-items: center;
