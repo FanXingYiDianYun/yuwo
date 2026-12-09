@@ -4,6 +4,8 @@ import { Send } from 'lucide-vue-next'
 import { getProactiveLog, getProactiveQuota, getState as getProactiveState, sendProactive, type ProactiveEntry } from '../api'
 import FormField from '../components/FormField.vue'
 import EmptyState from '../components/EmptyState.vue'
+import { useChatName } from '../composables/useChatName'
+import UiSelect from '../components/UiSelect.vue'
 
 const chatId = ref('')
 const content = ref('')
@@ -19,6 +21,27 @@ const logTotal = ref(0)
 const logOffset = ref(0)
 const logLoading = ref(false)
 
+// UI-3e C1 4.4：目标会话选择（/api/chats 并集别名 + 自定义 ID）
+const { chats, refresh: refreshChats } = useChatName()
+// 日志表「会话」列：命中并集显示「别名 · 原始 ID」，未命中仅原始 ID
+const sessionLabel = (cid: string) => {
+  const hit = chats.value.find((c) => c.chat_id === cid)
+  return hit ? `${hit.alias} · ${cid}` : cid
+}
+const CUSTOM_ID = '__custom__'
+const customMode = ref(false)
+const chatSel = computed({
+  get: () => (customMode.value ? CUSTOM_ID : chatId.value),
+  set: (v) => {
+    if (v === CUSTOM_ID) { customMode.value = true; chatId.value = '' }
+    else { customMode.value = false; chatId.value = String(v); refreshQuota() }
+  },
+})
+const chatItems = computed(() => [
+  { label: '请选择会话', value: '' },
+  ...chats.value.map((c) => ({ label: `${c.alias} · ${c.kind === 'group' ? '群' : '私'} · ${c.chat_id}`, value: c.chat_id })),
+  { label: '自定义 ID', value: CUSTOM_ID },
+])
 const chatIdRe = /^(c2c|group):[0-9A-Za-z]{16,64}$/
 const chatValid = computed(() => chatIdRe.test(chatId.value.trim()))
 const contentLen = computed(() => [...content.value].length)
@@ -90,6 +113,7 @@ onMounted(async () => {
     const st = await getProactiveState()
     trialOn.value = st.trial_mode
   } catch { /* toast 已提示 */ }
+  refreshChats()
   await loadLog(true)
 })
 </script>
@@ -101,8 +125,11 @@ onMounted(async () => {
     <div class="card reveal d1">
       <div class="card-title">主动说一句</div>
 
-      <FormField label="会话 ID" help="从访问日志或日志页复制会话 ID，格式 c2c:… 或 group:…">
-        <input v-model="chatId" class="input" placeholder="c2c:… 或 group:…" @input="refreshQuota" />
+      <FormField label="目标会话" help="下拉为已知会话（别名 + 原始 ID）；也可选「自定义 ID」手输 c2c:… / group:…">
+        <div class="chat-id-wrap">
+          <UiSelect v-model="chatSel" :items="chatItems" :disabled="sending" placeholder="请选择会话" />
+          <input v-if="customMode" v-model="chatId" class="input" placeholder="c2c:… 或 group:…" @input="refreshQuota" />
+        </div>
       </FormField>
       <div class="quota-line">
         <template v-if="quota && quotaChat === chatId.trim()">
@@ -137,7 +164,7 @@ onMounted(async () => {
         <tbody>
           <tr v-for="it in logItems" :key="it.id">
             <td class="td nowrap">{{ fmtTime(it.sent_at) }}</td>
-            <td class="td mono">{{ it.chat_id }}</td>
+            <td class="td mono" :title="it.chat_id">{{ sessionLabel(it.chat_id) }}</td>
             <td class="td">{{ it.content }}</td>
             <td class="td">
               <span class="chip" :class="STATUS_MAP[it.status]?.cls ?? 'chip-muted'">
@@ -181,6 +208,7 @@ onMounted(async () => {
 .quota-line { font-size: var(--font-13); color: var(--text-2); margin: -6px 0 12px; }
 .quota-bad { color: var(--danger); margin-left: 8px; }
 .content-input { resize: vertical; }
+.chat-id-wrap { display: flex; flex-direction: column; gap: 8px; }
 .char-count { font-size: var(--font-12); color: var(--text-2); text-align: right; margin: -8px 0 12px; }
 .char-count.over { color: var(--danger); }
 .actions { display: flex; gap: 8px; }

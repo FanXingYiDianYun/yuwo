@@ -111,6 +111,11 @@ impl SessionManager {
     pub async fn len(&self) -> usize {
         self.map.read().await.len()
     }
+
+    /// C1：当前内存中的全部会话 chat_id（供 /api/chats 并集）。
+    pub async fn keys(&self) -> Vec<String> {
+        self.map.read().await.keys().cloned().collect()
+    }
 }
 
 #[cfg(test)]

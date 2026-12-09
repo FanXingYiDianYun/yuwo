@@ -9,6 +9,8 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getConfig, debugChatStream, type ConfigView, type DebugDonePayload } from '../api'
 import { toast } from '../components/toast'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
+import UiSelect from '../components/UiSelect.vue'
+import { useChatName } from '../composables/useChatName'
 
 // 快捷提示词（4 条固定示例，点击填入输入框——仅填充，不自动发送）
 const QUICK_PROMPTS = [
@@ -20,6 +22,22 @@ const QUICK_PROMPTS = [
 
 const input = ref('')
 const chatId = ref('')
+// UI-3e C1 4.4：chat_id 输入 → 下拉（/api/chats 并集，显示别名）+「自定义 ID」
+const { chats, refresh: refreshChats } = useChatName()
+const CUSTOM_ID = '__custom__'
+const customMode = ref(false)
+const chatSel = computed({
+  get: () => (customMode.value ? CUSTOM_ID : chatId.value),
+  set: (v) => {
+    if (v === CUSTOM_ID) { customMode.value = true; chatId.value = '' }
+    else { customMode.value = false; chatId.value = String(v) }
+  },
+})
+const chatItems = computed(() => [
+  { label: '默认（owner 私聊）', value: '' },
+  ...chats.value.map((c) => ({ label: `${c.alias} · ${c.kind === 'group' ? '群' : '私'}`, value: c.chat_id })),
+  { label: '自定义 ID', value: CUSTOM_ID },
+])
 const realSend = ref(false)
 const busy = ref(false)
 const done = ref<DebugDonePayload | null>(null)
@@ -249,7 +267,7 @@ const metaText = computed(() =>
   busy.value || showDone.value ? `${((t1.value - t0.value) / 1000).toFixed(1)}s` : '',
 )
 
-onMounted(loadModel)
+onMounted(() => { loadModel(); refreshChats() })
 </script>
 
 <template>
@@ -275,7 +293,10 @@ onMounted(loadModel)
           <div class="quick">
             <button v-for="p in QUICK_PROMPTS" :key="p" class="tc" :disabled="busy" @click="fillPrompt(p)">{{ p }}</button>
           </div>
-          <input v-model="chatId" class="cid" placeholder="chat_id（默认 owner 私聊）" :disabled="busy" maxlength="128" />
+          <div class="cid-wrap">
+            <UiSelect v-model="chatSel" class="cid-select" :items="chatItems" :disabled="busy" placeholder="chat_id（默认 owner 私聊）" />
+            <input v-if="customMode" v-model="chatId" class="cid" placeholder="手输 group:XX / c2c:XX" :disabled="busy" maxlength="128" />
+          </div>
           <label class="real">
             <ToggleSwitch :model-value="realSend" :disabled="busy" @update:model-value="realSend = $event" />
             <span>真实发送</span>
@@ -421,6 +442,10 @@ onMounted(loadModel)
 .askbar-foot { display: flex; align-items: center; gap: 10px; padding: 6px 12px 10px; flex-wrap: wrap; }
 .quick { display: flex; gap: 6px; flex-wrap: wrap; flex: 1; min-width: 0; }
 .quick .tc { cursor: pointer; font-size: var(--font-11); }
+.cid-wrap { display: flex; align-items: center; gap: 8px; }
+.cid-select { width: 180px; flex: none; }
+/* C1：UiSelect 触发器高度适配 28px 工具条行 */
+.cid-select :deep(.ui-select-trigger) { height: 28px; font: var(--font-11) var(--font-mono); }
 .cid {
   width: 180px;
   height: 28px;

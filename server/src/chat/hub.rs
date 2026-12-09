@@ -62,6 +62,11 @@ impl Hub {
             DispatchEvent::C2cMessage(m) => m.attachments.clone(),
             DispatchEvent::Other { .. } => Vec::new(),
         };
+        // UI-3e C1 自动规则：群事件取 author.member_nickname（match 消耗 ev 前先取）
+        let group_nickname: Option<String> = match &ev {
+            DispatchEvent::GroupAtMessage(m) => m.author.member_nickname.clone(),
+            _ => None,
+        };
         let (chat, sender_openid, msg_id, text) = match ev {
             DispatchEvent::GroupAtMessage(m) => (
                 ChatId::Group(m.group_openid.clone()),
@@ -112,6 +117,16 @@ impl Hub {
             // 绑定流程需要完整 openid：这里允许完整打印
             tracing::info!("access deny: chat_id={chat} sender={sender_openid} reason={reason}");
             return;
+        }
+
+        // UI-3e C1 自动规则（4.3）：群事件带 nickname → 写 source=auto（manual 存在则不覆盖）。
+        if let Some(nick) = group_nickname.filter(|s| !s.trim().is_empty()) {
+            let cid = chat.to_string();
+            match self.state.store.record_group_alias(&cid, &nick) {
+                Ok(true) => tracing::debug!("别名自动更新: {cid} <- {nick}"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("别名自动写入失败: {e}"),
+            }
         }
 
         // 1.5) 总开关：关闭时跳过（不 chatlog、不记历史；访问日志已记，绑定流程可用）

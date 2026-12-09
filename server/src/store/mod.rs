@@ -1757,7 +1757,61 @@ impl ConfigRepo {
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("kv 删除失败: {e}"))
     }
+
+    // ---------- UI-3e C1：会话别名（kv raw 家族 "chat_aliases"，与 cfg.* 隔离） ----------
+
+    /// 读别名表（chat_id → {name, source}）。缺失/坏 JSON → 空表。
+    pub fn get_chat_aliases(&self) -> serde_json::Map<String, serde_json::Value> {
+        match self.get_raw(CHAT_ALIASES_KEY) {
+            Some(s) => serde_json::from_str::<serde_json::Value>(&s)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default(),
+            None => serde_json::Map::new(),
+        }
+    }
+
+    /// 写单条别名（读-改-写整表；source = "manual" | "auto"）。
+    pub fn set_chat_alias(&self, chat_id: &str, name: &str, source: &str) -> Result<(), anyhow::Error> {
+        let mut map = self.get_chat_aliases();
+        map.insert(
+            chat_id.to_string(),
+            serde_json::json!({ "name": name, "source": source }),
+        );
+        self.set_raw(CHAT_ALIASES_KEY, &serde_json::Value::Object(map).to_string())
+    }
+
+    /// 删单条别名（表删空则删键）；返回是否删掉了条目。
+    pub fn remove_chat_alias(&self, chat_id: &str) -> Result<bool, anyhow::Error> {
+        let mut map = self.get_chat_aliases();
+        let hit = map.remove(chat_id).is_some();
+        if map.is_empty() {
+            self.delete_raw(CHAT_ALIASES_KEY)?;
+        } else {
+            self.set_raw(CHAT_ALIASES_KEY, &serde_json::Value::Object(map).to_string())?;
+        }
+        Ok(hit)
+    }
+
+    /// 自动规则（T2）：群事件带 nickname 且现值非 manual → 写 source=auto。
+    /// 返回是否写入（manual 存在 → 不覆盖）。
+    pub fn record_group_alias(&self, chat_id: &str, nickname: &str) -> Result<bool, anyhow::Error> {
+        let name = nickname.trim();
+        if name.is_empty() {
+            return Ok(false);
+        }
+        if let Some(v) = self.get_chat_aliases().get(chat_id)
+            && v.get("source").and_then(|s| s.as_str()) == Some("manual")
+        {
+            return Ok(false); // manual 优先，不被 auto 覆盖
+        }
+        self.set_chat_alias(chat_id, name, "auto")?;
+        Ok(true)
+    }
 }
+
+/// C1 别名表 kv 键（raw 家族，无 cfg. 前缀）。
+pub const CHAT_ALIASES_KEY: &str = "chat_aliases";
 
 /// kv 读取。
 pub fn kv_get(conn: &Connection, key: &str) -> Result<Option<String>, anyhow::Error> {

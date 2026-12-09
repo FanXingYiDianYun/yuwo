@@ -4,10 +4,10 @@
 // /persona/persona?tab=mood（心情已归人格页）。tab 接 route.query.tab，直访+刷新保持。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Brain, Database, MoonStar, User, X } from 'lucide-vue-next'
+import { Brain, Database, MoonStar, Pencil, User, X } from 'lucide-vue-next'
 import {
   addMemory, deleteMemory, deletePerson, getConfig, getMemories, getPersons, getExtractScope,
-  putConfig, putExtractScope, getDreamLog, getDreamStatus, runMemoryDream,
+  putConfig, putExtractScope, getDreamLog, getDreamStatus, runMemoryDream, putChatAlias,
   type ExtractScope, type MemoryItem, type PersonItem, type DreamLogRow, type DreamStatus,
 } from '../api'
 import { toast } from '../components/toast'
@@ -15,6 +15,42 @@ import EmptyState from '../components/EmptyState.vue'
 import UiSelect from '../components/UiSelect.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import { usePolling } from '../composables/usePolling'
+import { useChatName } from '../composables/useChatName'
+
+// UI-3e C1 4.4：记忆来源 chip 显示会话别名（未命中并集时回退默认口径，同后端）
+const { chatName, refresh: refreshChats } = useChatName()
+// UI-3e C1 4.5：会话 chip 旁铅笔 → 行内输入（1~24 字符）保存为 manual（可覆盖 auto）
+const editingChat = ref('')      // 正在改名的 chat_id（''=无）
+const editingName = ref('')
+const renaming = ref(false)
+function startRename(cid: string) {
+  if (!cid || editingChat.value) return
+  editingChat.value = cid
+  editingName.value = chatName(cid)
+}
+async function confirmRename() {
+  const cid = editingChat.value
+  const name = editingName.value.trim()
+  if (!cid) return
+  if (!name || [...name].length > 24) {
+    toast('会话名需 1~24 字符', false)
+    return
+  }
+  renaming.value = true
+  try {
+    await putChatAlias(cid, name)
+    await refreshChats()
+    toast('已保存会话名')
+  } catch { /* toast 已提示 */ } finally {
+    renaming.value = false
+    editingChat.value = ''
+    editingName.value = ''
+  }
+}
+function cancelRename() {
+  editingChat.value = ''
+  editingName.value = ''
+}
 
 // ---------- tab = route.query.tab（缺省 mem） ----------
 type Tab = 'mem' | 'person' | 'dream' | 'extract'
@@ -222,6 +258,7 @@ const dreamPoller = usePolling(async () => {
 }, 15000)
 
 onMounted(() => {
+  refreshChats()
   load(true)
   loadExtractFlag()
   loadPersons(true)
@@ -273,7 +310,16 @@ onBeforeUnmount(() => dreamPoller.stop())
           <article v-for="m in items" :key="m.id" class="mem-card spot">
             <p class="mem-text">{{ m.content }}</p>
             <div class="mem-meta">
-              <span class="tc">{{ m.chat_id }}</span>
+              <template v-if="m.chat_id">
+                <!-- UI-3e C1 4.5：会话 chip + 铅笔 → 行内改名 -->
+                <span v-if="editingChat !== m.chat_id" class="chat-chip" :title="m.chat_id">{{ chatName(m.chat_id) }}<button class="icon-btn" title="重命名会话" @click="startRename(m.chat_id)"><Pencil :size="11" /></button></span>
+                <form v-else class="chat-rename" @submit.prevent="confirmRename">
+                  <input v-model="editingName" class="rename-input" :maxlength="24" placeholder="会话名（1~24 字）" @keydown.esc.prevent="cancelRename" />
+                  <button type="submit" class="icon-btn" title="保存" :disabled="renaming"><svg viewBox="0 0 24 24" width="13" height="13"><path d="M5 12l5 5L20 7" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+                  <button type="button" class="icon-btn" title="取消" @click="cancelRename"><X :size="13" /></button>
+                </form>
+              </template>
+              <span v-else class="tc">（全局）</span>
               <span class="mem-time">{{ fmtTime(m.last_hit_at) }}</span>
               <button class="icon-btn danger" title="删除" @click="remove(m)"><X :size="13" /></button>
             </div>
@@ -451,6 +497,22 @@ onBeforeUnmount(() => dreamPoller.stop())
 }
 .icon-btn:hover { background: var(--acc-soft); color: var(--acc); }
 .icon-btn.danger:hover { background: rgba(248, 113, 113, 0.1); color: var(--danger); }
+/* C1 4.5：会话 chip + 铅笔行内改名 */
+.chat-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  font: var(--font-11) var(--font-mono); color: var(--text-2);
+  padding: 2px 8px; border-radius: var(--r-pill, 10px);
+  border: 1px solid var(--line); background: var(--bg-glass);
+}
+.chat-chip .icon-btn { width: 18px; height: 18px; border: none; background: transparent; }
+.chat-rename { display: inline-flex; align-items: center; gap: 4px; }
+.rename-input {
+  width: 140px; height: 24px; padding: 0 8px;
+  border-radius: var(--r-sm); border: 1px solid var(--acc);
+  background: rgba(0, 0, 0, 0.3); color: var(--text-1);
+  font: var(--font-11) var(--font-mono);
+}
+.rename-input:focus { outline: none; box-shadow: 0 0 0 3px var(--acc-soft); }
 .more-row { margin-top: 12px; text-align: center; }
 .hint { font-size: var(--font-13); color: var(--text-2); line-height: 1.6; }
 .row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 14px 0; }

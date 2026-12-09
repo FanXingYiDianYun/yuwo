@@ -529,6 +529,35 @@ export function testImage(prompt: string): Promise<{ ok: boolean; bytes?: number
   })
 }
 
+// ---------- UI-3e C1：会话别名 ----------
+export interface ChatItem {
+  chat_id: string
+  kind: 'c2c' | 'group'
+  alias: string
+  source: 'manual' | 'auto' | 'default'
+  last_ts: string
+}
+
+export function getChats(): Promise<{ items: ChatItem[] }> {
+  return request<{ items: ChatItem[] }>('/chats')
+}
+
+export function putChatAlias(chatId: string, name: string): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>('/chats/alias', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: chatId, name }),
+  })
+}
+
+export function deleteChatAlias(chatId: string): Promise<{ ok: boolean; removed: boolean }> {
+  return request<{ ok: boolean; removed: boolean }>('/chats/alias', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: chatId }),
+  })
+}
+
 export interface Provider {
   id: string
   name: string

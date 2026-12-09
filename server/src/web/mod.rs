@@ -261,6 +261,9 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/stickers/{hash}/describe", axum::routing::post(sticker_describe))
         .route("/api/memories", get(list_memories).post(add_memory))
         .route("/api/memory/{id}", axum::routing::delete(delete_memory))
+        // UI-3e C1：会话别名（GET 并集；PUT/DELETE 别名，KV raw 家族）
+        .route("/api/chats", get(list_chats))
+        .route("/api/chats/alias", axum::routing::put(put_chat_alias).delete(delete_chat_alias))
         .route("/api/mood", get(get_mood).put(put_mood))
         .route("/api/mood/reset", post(reset_mood))
         .route("/api/mood/history", get(mood_history))
@@ -2781,6 +2784,141 @@ async fn delete_memory(
     axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": state.store.memory_delete(id) }))
+}
+
+// ================= UI-3e C1：会话别名（B4 T1/T2） =================
+
+/// chat_id 前缀 → kind（"group:xxx"→group，"c2c:xxx"→c2c，其余→c2c 兜底）。
+fn chat_kind(chat_id: &str) -> &'static str {
+    if chat_id.starts_with("group:") { "group" } else { "c2c" }
+}
+
+/// 取 chat_id 冒号后的 openid 段。
+fn chat_openid(chat_id: &str) -> &str {
+    chat_id.split_once(':').map(|(_, o)| o).unwrap_or(chat_id)
+}
+
+/// C1 默认别名（无 manual/auto 记录时的回退显示；不入表，source=default）：
+///  - c2c 且 openid==owner → 「主人」
+///  - 其余 c2c → 「私聊 · 尾号{openid 末4}」
+///  - group → 「群 · 尾号{openid 末4}」（任务书未例举群默认，按同「尾号」口径，报告登记为我的裁定）
+fn default_alias(chat_id: &str, owner_openid: &str) -> String {
+    let openid = chat_openid(chat_id);
+    let tail: String = openid.chars().rev().take(4).collect::<String>().chars().rev().collect();
+    match chat_kind(chat_id) {
+        "group" => format!("群 · 尾号{tail}"),
+        _ if !owner_openid.is_empty() && openid == owner_openid => "主人".to_string(),
+        _ => format!("私聊 · 尾号{tail}"),
+    }
+}
+
+/// GET /api/chats → {items:[{chat_id, kind, alias, source, last_ts}]}。
+/// 并集（零新表，复用既有结构）：内存 sessions + chatlog 索引 + memories chat_ids + 别名表。
+/// alias 优先级：manual > auto > default。last_ts 取 chatlog 该会话最近一条 t（rfc3339 串，无则 ""）。
+async fn list_chats(
+    State(state): State<std::sync::Arc<AppState>>,
+) -> Json<serde_json::Value> {
+    let owner_openid = state.cfg.read().await.owner_openid.clone();
+    let data_dir = state.cfg.read().await.data_dir.clone();
+    let aliases = state.store.get_chat_aliases();
+    let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // 1) sessions 内存键
+    for k in state.sessions.keys().await {
+        ids.insert(k);
+    }
+    // 2) memories chat_ids
+    for c in state.store.memory_distinct_chats() {
+        if !c.is_empty() { ids.insert(c); }
+    }
+    // 3) 别名表键
+    for (k, _) in aliases.iter() {
+        ids.insert(k.clone());
+    }
+    // 4) chatlog 索引：扫描各日 jsonl，收集 chat_id → 最近 t（同格式 rfc3339 字典序即时间序）
+    let mut last_ts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let dir = chatlog_dir(&data_dir);
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut files: Vec<PathBuf> = Vec::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("jsonl") {
+                files.push(p);
+            }
+        }
+        files.sort();
+        for f in files {
+            let Ok(content) = std::fs::read_to_string(&f) else { continue };
+            for line in content.lines() {
+                if line.trim().is_empty() { continue }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+                let Some(cid) = v.get("chat_id").and_then(|x| x.as_str()) else { continue };
+                let t = v.get("t").and_then(|x| x.as_str()).unwrap_or("");
+                ids.insert(cid.to_string());
+                // 同格式 rfc3339 字典序即时间序，取最大
+                match last_ts.get_mut(cid) {
+                    Some(cur) => { if t > cur.as_str() { *cur = t.to_string(); } }
+                    None => { last_ts.insert(cid.to_string(), t.to_string()); }
+                }
+            }
+        }
+    }
+    let items: Vec<serde_json::Value> = ids.iter().map(|cid| {
+        let (alias, source) = match aliases.get(cid) {
+            Some(v) => (
+                v.get("name").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                v.get("source").and_then(|s| s.as_str()).unwrap_or("manual").to_string(),
+            ),
+            None => (default_alias(cid, &owner_openid), "default".to_string()),
+        };
+        serde_json::json!({
+            "chat_id": cid,
+            "kind": chat_kind(cid),
+            "alias": alias,
+            "source": source,
+            "last_ts": last_ts.get(cid).cloned().unwrap_or_default(),
+        })
+    }).collect();
+    Json(serde_json::json!({ "items": items }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatAliasBody {
+    chat_id: String,
+    #[serde(default)]
+    name: String,
+}
+
+/// PUT /api/chats/alias {"chat_id","name"(1..=24)} → 写 source=manual。
+async fn put_chat_alias(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<ChatAliasBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    if body.chat_id.trim().is_empty() {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "chat_id 不能为空".into()));
+    }
+    let name = body.name.trim();
+    let n = name.chars().count();
+    if !(1..=24).contains(&n) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "name 需 1~24 字符".into()));
+    }
+    state.store
+        .set_chat_alias(body.chat_id.trim(), name, "manual")
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// DELETE /api/chats/alias {"chat_id"} → 删除手动/自动条目，回退默认（default 或 auto）。
+async fn delete_chat_alias(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<ChatAliasBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    if body.chat_id.trim().is_empty() {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "chat_id 不能为空".into()));
+    }
+    let removed = state.store
+        .remove_chat_alias(body.chat_id.trim())
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "removed": removed })))
 }
 
 /// GET /api/mood（M1：返回结算值；M2：滞回标签）。
@@ -5820,6 +5958,129 @@ mod tests {
         let sys_req: String = seen.lock().unwrap().first().map(|b| b["messages"][0]["content"].as_str().unwrap().to_string()).unwrap_or_default();
         assert!(sys_req.contains("你是人设编剧"), "system 逐字骨架入请求: {sys_req}");
     }
+
+    // ---------- UI-3e C1：会话别名 API + 自动规则 ----------
+
+    /// PUT manual → GET 显示 manual；DELETE → 回退 default；chatlog 并集 + last_ts。
+    #[tokio::test]
+    async fn chat_alias_manual_put_delete_fallback() {
+        let state = test_state().await;
+        state.cfg.write().await.owner_openid = "OWNER1".into();
+        // chatlog 造一条 c2c:U1 流水（并集来源 + last_ts）
+        let log_dir = chatlog_dir(&state.cfg.read().await.data_dir.clone());
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(
+            log_dir.join("2026-01-01.jsonl"),
+            "{\"t\":\"2026-01-01T10:00:00+08:00\",\"chat_id\":\"c2c:U1\",\"openid\":\"U1\",\"role\":\"user\",\"text\":\"hi\"}\n",
+        )
+        .unwrap();
+        let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        // 未命名：chatlog 并集命中，default 回退（尾号）
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/chats")).await.unwrap().json().await.unwrap();
+        let item = body["items"].as_array().unwrap().iter().find(|i| i["chat_id"] == "c2c:U1").cloned().unwrap();
+        assert_eq!(item["kind"], "c2c");
+        assert_eq!(item["source"], "default");
+        assert_eq!(item["alias"], "私聊 · 尾号U1");
+        assert_eq!(item["last_ts"], "2026-01-01T10:00:00+08:00");
+
+        // PUT manual（1~24 字符）
+        let r = reqwest::Client::new()
+            .put(format!("{base}/api/chats/alias"))
+            .json(&serde_json::json!({ "chat_id": "c2c:U1", "name": "小明" }))
+            .send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/chats")).await.unwrap().json().await.unwrap();
+        let item = body["items"].as_array().unwrap().iter().find(|i| i["chat_id"] == "c2c:U1").cloned().unwrap();
+        assert_eq!(item["alias"], "小明");
+        assert_eq!(item["source"], "manual");
+
+        // name 越界 → 400（0 与 25 字符）
+        let resp = reqwest::Client::new()
+            .put(format!("{base}/api/chats/alias"))
+            .json(&serde_json::json!({ "chat_id": "c2c:U1", "name": "" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        let resp = reqwest::Client::new()
+            .put(format!("{base}/api/chats/alias"))
+            .json(&serde_json::json!({ "chat_id": "c2c:U1", "name": "字".repeat(25) }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // 24 字符边界 → 200
+        let resp = reqwest::Client::new()
+            .put(format!("{base}/api/chats/alias"))
+            .json(&serde_json::json!({ "chat_id": "c2c:U1", "name": "字".repeat(24) }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // DELETE → 回退 default
+        let r = reqwest::Client::new()
+            .request(reqwest::Method::DELETE, format!("{base}/api/chats/alias"))
+            .json(&serde_json::json!({ "chat_id": "c2c:U1" }))
+            .send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let del: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(del["removed"], true);
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/chats")).await.unwrap().json().await.unwrap();
+        let item = body["items"].as_array().unwrap().iter().find(|i| i["chat_id"] == "c2c:U1").cloned().unwrap();
+        assert_eq!(item["source"], "default");
+        assert_eq!(item["alias"], "私聊 · 尾号U1");
+        // 表删空后键应已移除（kv raw）
+        assert!(state.store.get_raw(crate::store::CHAT_ALIASES_KEY).is_none());
+    }
+
+    /// 自动规则三态：auto 写入 → manual 不被覆盖 → DELETE manual 后 auto 也不存在（回退 default）。
+    #[tokio::test]
+    async fn chat_alias_auto_rules_three_states() {
+        let state = test_state().await;
+        let store = std::sync::Arc::clone(&state.store);
+        // ① 无记录 + nickname → 写 auto
+        assert_eq!(store.record_group_alias("group:G1", "群昵称").unwrap(), true);
+        let map = store.get_chat_aliases();
+        assert_eq!(map["group:G1"]["name"], "群昵称");
+        assert_eq!(map["group:G1"]["source"], "auto");
+        // ② 已有 auto → nickname 更新仍写入（非 manual）
+        assert_eq!(store.record_group_alias("group:G1", "新昵称").unwrap(), true);
+        assert_eq!(store.get_chat_aliases()["group:G1"]["name"], "新昵称");
+        // ③ manual → auto 不覆盖
+        store.set_chat_alias("group:G1", "手动名", "manual").unwrap();
+        assert_eq!(store.record_group_alias("group:G1", "群昵称2").unwrap(), false);
+        assert_eq!(store.get_chat_aliases()["group:G1"]["name"], "手动名");
+        assert_eq!(store.get_chat_aliases()["group:G1"]["source"], "manual");
+        // 空 nickname 不写
+        assert_eq!(store.record_group_alias("group:G2", "  ").unwrap(), false);
+        assert!(store.get_chat_aliases().get("group:G2").is_none());
+        // DELETE manual → 回退（auto 早已被 manual 取代，不存在）
+        assert_eq!(store.remove_chat_alias("group:G1").unwrap(), true);
+        assert!(store.get_chat_aliases().is_empty());
+        // owner 默认名 + 群默认名（default_alias 纯函数）
+        assert_eq!(default_alias("c2c:OWNER1", "OWNER1"), "主人");
+        assert_eq!(default_alias("c2c:USER_9998", "OWNER1"), "私聊 · 尾号9998");
+        assert_eq!(default_alias("group:G_1234", "OWNER1"), "群 · 尾号1234");
+        assert_eq!(chat_kind("group:G1"), "group");
+        assert_eq!(chat_kind("c2c:U1"), "c2c");
+    }
+
+    /// sessions 并集：get_or_create 的会话未出现在 chatlog/别名表也应返回（default）。
+    #[tokio::test]
+    async fn chat_alias_union_includes_sessions() {
+        let state = test_state().await;
+        state.sessions.get_or_create(&crate::chat::session::ChatId::Group("GS1".into())).await;
+        let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let body: serde_json::Value = reqwest::get(format!("http://{addr}/api/chats")).await.unwrap().json().await.unwrap();
+        let item = body["items"].as_array().unwrap().iter().find(|i| i["chat_id"] == "group:GS1").cloned().unwrap();
+        assert_eq!(item["kind"], "group");
+        assert_eq!(item["source"], "default");
+        assert_eq!(item["alias"], "群 · 尾号GS1");
+        assert_eq!(item["last_ts"], "");
+    }
 }
 
 // ---------- RES 轮：embed-web 模式测试（仅 --features embed-web 编译；需 web/dist 已 pnpm build） ----------
@@ -5893,4 +6154,5 @@ mod embed_tests {
         assert_eq!(embed_content_type("a.webmanifest"), "application/manifest+json");
         assert_eq!(embed_content_type("a"), "application/octet-stream", "无扩展名默认 octet-stream");
     }
+
 }

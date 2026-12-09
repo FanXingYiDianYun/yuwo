@@ -11,6 +11,14 @@ import AppDrawer from '../components/AppDrawer.vue'
 import UiSelect from '../components/UiSelect.vue'
 import { createCappedLoop } from '../utils/cappedRaf'
 import { step as simStep, dragFollow, type SimLink, type SimNode } from '../utils/springSim'
+import { useChatName } from '../composables/useChatName'
+
+// UI-3e C1 4.4：会话过滤下拉——manual/auto 别名命中显示「别名 · 原始 ID」，其余仅原始 ID
+const { chats: chatNames, refresh: refreshChats } = useChatName()
+function chatLabel(cid: string): string {
+  const hit = chatNames.value.find((c) => c.chat_id === cid)
+  return hit && hit.source !== 'default' ? `${hit.alias} · ${cid}` : cid
+}
 
 const router = useRouter()
 
@@ -939,6 +947,7 @@ onMounted(async () => {
   canvas.addEventListener('wheel', onWheel, { passive: false })
   document.addEventListener('visibilitychange', onVisibility)
   window.addEventListener('keydown', onKey)
+  refreshChats()
   await loadChats()
   await load()
   if (!reduced) capped.start()
@@ -974,7 +983,7 @@ onUnmounted(() => {
       <UiSelect
         v-model="chatFilter"
         class="sel"
-        :items="[{ label: '全部会话', value: '' }, ...chats.map((c) => ({ label: c, value: c }))]"
+        :items="[{ label: '全部会话', value: '' }, ...chats.map((c) => ({ label: `${chatLabel(c)}（${chatCounts[c] ?? 0} 条）`, value: c }))]"
         @change="onFilter"
       />
       <button class="btn btn-secondary" :disabled="loading" @click="onFilter">刷新</button>
