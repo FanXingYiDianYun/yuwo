@@ -328,11 +328,13 @@ function buildChildren(ti: number) {
       phase: hash01(ti * 10 + k, 61) * Math.PI * 2, // S1.3 丝线摆动相位
     }
   })
-  // 子节点入 sim：home = 目标环位，起点 = 父 home（物理上从父位置飞出）
+  // 子节点入 sim：UI-3f S2 —— pos 初值 = home（目标环位），不再从父位置"物理飞出"
+  // （旧实现 pos=父位 + HOME_K=0.012 弱力，收敛前子节点视觉粘在父上 = owner 报的"吸附"；
+  //   后台 rAF 节流时彻底卡死在父位）。"飞出"观感改由渲染层 alpha 淡入承担（见 draw 子节点段
+  //   localP easeOutCubic 交错淡入），物理初值直接贴 home，保证 |pos−home| 稳定 <1px。
   simChildBase = sim.length
-  const parent = sim[ti + 1]
   for (const cn of childNodes) {
-    sim.push({ x: parent ? parent.x : cn.hx, y: parent ? parent.y : cn.hy, vx: 0, vy: 0, homeX: cn.hx, homeY: cn.hy })
+    sim.push({ x: cn.hx, y: cn.hy, vx: 0, vy: 0, homeX: cn.hx, homeY: cn.hy })
   }
   // 父→子链路（参与物理）+ 子节点相位
   for (let k = 0; k < childNodes.length; k++) simLinks.push({ a: ti + 1, b: simChildBase + k })
@@ -418,6 +420,16 @@ function recomputeLayout() {
     nodes.push({ x: cx + r2 * Math.cos(ang), y: cy + r2 * Math.sin(ang), hx: cx + r2 * Math.cos(ang), hy: cy + r2 * Math.sin(ang), r, angle: ang, phase: hash01(k + 100, 5) * Math.PI * 2, topic: t })
   })
   buildSim(cx, cy)
+  // UI-3f S2：布局变化（resize/数据刷新）统一重算全部 home —— buildSim 已清掉子节点 sim 与 simChildBase，
+  // 但 focus 态下 childNodes 残留；若不重建，draw 同步段 sim[simChildBase+k] 会错位映射到主题节点
+  // （simChildBase=0 → sim[k]），子节点位置被错误节点覆盖 → 视觉吸附。focus 态下按新父 home 重建子节点。
+  if (viewMode.value === 'focus' && focusIdx.value >= 0 && focusIdx.value < nodes.length) {
+    buildChildren(focusIdx.value)
+  } else if (childNodes.length || simChildBase > 0) {
+    // 焦点主题在刷新后消失：清残留子节点（否则 draw 同步段 sim[simChildBase+k] 错位）
+    childNodes = []
+    trimChildSim()
+  }
 
   nodeMeta = nodes.map((n, i) => {
     const cnt = Math.round(24 + n.r)
@@ -951,6 +963,23 @@ onMounted(async () => {
   await loadChats()
   await load()
   if (!reduced) capped.start()
+  // UI-3f S2（任务书 1.1）调试钩子：开发态 window.__smNodes() 读物理状态（pos/home/vel/链路），
+  // 供距离矩阵取证（聚焦后每子节点 |pos−home|、到父距离）；构建（生产）不含。
+  if (import.meta.env.DEV) {
+    const w = window as unknown as Record<string, unknown>
+    w.__smNodes = () => ({
+      viewMode: viewMode.value,
+      focusIdx: focusIdx.value,
+      simChildBase,
+      reduced,
+      nodes: nodes.map((n, i) => ({ i, x: +n.x.toFixed(1), y: +n.y.toFixed(1), homeX: +n.hx.toFixed(1), homeY: +n.hy.toFixed(1) })),
+      children: childNodes.map((c, k) => ({ k, x: +c.x.toFixed(1), y: +c.y.toFixed(1), homeX: +c.hx.toFixed(1), homeY: +c.hy.toFixed(1) })),
+      sim: sim.map((p, i) => ({ i, x: +p.x.toFixed(1), y: +p.y.toFixed(1), homeX: +p.homeX.toFixed(1), homeY: +p.homeY.toFixed(1), vx: +p.vx.toFixed(4), vy: +p.vy.toFixed(4) })),
+      links: [...simLinks],
+    })
+    w.__smFocus = (i: number) => focusTopic(i)
+    w.__smBack = () => backToOverview()
+  }
 })
 onUnmounted(() => {
   capped.stop()

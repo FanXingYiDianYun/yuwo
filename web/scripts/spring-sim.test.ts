@@ -81,5 +81,36 @@ function makeScene(): { nodes: SimNode[]; links: SimLink[] } {
   check('附加：磁吸 600 步有限且被吸引', Number.isFinite(nodes[1].x) && nodes[1].x > 100, `x=${nodes[1].x.toFixed(3)}`)
 }
 
+// S2（UI-3f）专项：子节点环拓扑——父(主题)在 home + N 颗子节点挂环，链路 父→子。
+//  拖一颗子节点 60 步：父节点位移 >0 且 < 子节点位移（丝线传导不越拖）；
+//  兄弟子节点位移 >0（阻尼跟随）；释放 300 步内全回 home <1px。
+//  对应"修后聚焦稳定"的兄弟/父联动验收（浏览器 __smNodes 距离矩阵的物理解释）。
+{
+  // 父节点（sim 下标 0，代表主题）home (0,0)；两颗子节点挂半径 80 环（12 点、3 点方向）
+  const nodes: SimNode[] = [
+    { x: 0, y: 0, vx: 0, vy: 0, homeX: 0, homeY: 0 },                       // 0 父
+    { x: 0, y: -80, vx: 0, vy: 0, homeX: 0, homeY: -80 },                  // 1 子（12 点）
+    { x: 80, y: 0, vx: 0, vy: 0, homeX: 80, homeY: 0 },                   // 2 子（3 点）
+  ]
+  const links: SimLink[] = [ { a: 0, b: 1 }, { a: 0, b: 2 } ]
+  const parentStart = { x: nodes[0].x, y: nodes[0].y }
+  const sibStart = { x: nodes[2].x, y: nodes[2].y }
+  const draggedStart = { x: nodes[1].x, y: nodes[1].y }
+  const target = { x: 0, y: -140 } // 子 1 从 -80 拖到 -140（外移 60）
+  for (let i = 0; i < 60; i++) {
+    dragFollow(nodes[1], target.x, target.y, 1 / 60)
+    step(nodes, links, 1 / 60, 1, null)
+  }
+  const draggedMove = Math.hypot(nodes[1].x - draggedStart.x, nodes[1].y - draggedStart.y)
+  const parentMove = Math.hypot(nodes[0].x - parentStart.x, nodes[0].y - parentStart.y)
+  const sibMove = Math.hypot(nodes[2].x - sibStart.x, nodes[2].y - sibStart.y)
+  check('S2 拖子节点：父节点位移 >0', parentMove > 0, `parentMove=${parentMove.toFixed(3)}`)
+  check('S2 拖子节点：父位移 < 子位移（不越拖）', parentMove < draggedMove, `parent=${parentMove.toFixed(3)} dragged=${draggedMove.toFixed(3)}`)
+  check('S2 拖子节点：兄弟节点位移 >0（阻尼跟随）', sibMove > 0, `sibMove=${sibMove.toFixed(3)}`)
+  for (let i = 0; i < 300; i++) step(nodes, links, 1 / 60, null, null)
+  const d0 = distToHome(nodes[0]); const d1 = distToHome(nodes[1]); const d2 = distToHome(nodes[2])
+  check('S2 释放 300 步内全回 home <1px', d0 < 1 && d1 < 1 && d2 < 1, `parent=${d0.toFixed(3)} dragged=${d1.toFixed(3)} sib=${d2.toFixed(3)}`)
+}
+
 console.log(failed === 0 ? '\nALL PASS' : `\n${failed} FAILED`)
 process.exit(failed === 0 ? 0 : 1)
