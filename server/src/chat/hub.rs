@@ -572,9 +572,10 @@ impl Hub {
         let cfg = self.state.cfg.read().await.clone();
         let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
         let prompt_cleaned = self.state.policies.read_cleaning().apply(arg, &secrets);
-        // 端点裁决统一走 resolve_image_endpoint（绑定 > 手动覆盖 > 跟随 llm；单一来源）
+        // 端点裁决统一走 resolve_image_endpoint（绑定优先序；单一来源）
         let binding = self.state.store.get("providers.binding.image");
-        let ep = crate::chat::imagegen::resolve_image_endpoint(&cfg, &self.state.store.providers_get(), binding.as_deref());
+        let binding_image_model = self.state.store.get("providers.binding.image_model").unwrap_or_default();
+        let ep = crate::chat::imagegen::resolve_image_endpoint(&cfg, &self.state.store.providers_get(), binding.as_deref(), &binding_image_model);
         let bytes = match self
             .state
             .imagegen
@@ -969,10 +970,12 @@ impl Hub {
                 let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
                 let prompt = self.state.policies.read_cleaning().apply(desc, &secrets);
                 let binding = self.state.store.get("providers.binding.image");
+                let binding_image_model = self.state.store.get("providers.binding.image_model").unwrap_or_default();
                 let ep = crate::chat::imagegen::resolve_image_endpoint(
                     &cfg,
                     &self.state.store.providers_get(),
                     binding.as_deref(),
+                    &binding_image_model,
                 );
                 match self
                     .state

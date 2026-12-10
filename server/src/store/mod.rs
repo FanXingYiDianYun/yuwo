@@ -968,6 +968,18 @@ impl ConfigRepo {
             .unwrap_or(false)
     }
 
+    /// UI-3f §4.1：改回记忆 content（仅 content 一列；weight/chat_id/created_at/last_hit_at/hit_count 不动；
+    /// content 传清洗后的终值，去重与清洗在 web 层负责）。返回是否更新了行。
+    pub fn memory_update_content(&self, id: i64, content: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute(
+            "UPDATE memories SET content = ?1 WHERE id = ?2",
+            [content.to_string(), id.to_string()],
+        )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
     /// 总数。
     pub fn memory_count(&self) -> i64 {
         let Ok(conn) = self.conn.lock() else { return 0 };
@@ -1808,10 +1820,60 @@ impl ConfigRepo {
         self.set_chat_alias(chat_id, name, "auto")?;
         Ok(true)
     }
+
+    // ---------- UI-3f §4.2：做梦保护名单（kv raw 家族 "dream_protect"，json 数组存 memories.id） ----------
+
+    /// 读保护名单（缺失/坏 JSON → 空名单）。
+    pub fn get_dream_protected(&self) -> Vec<i64> {
+        match self.get_raw(DREAM_PROTECT_KEY) {
+            Some(s) => serde_json::from_str::<serde_json::Value>(&s)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|v| v.as_i64())
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// 加入保护名单（去重；空名单则删键）。返回是否新增了该项。
+    pub fn add_dream_protect(&self, id: i64) -> Result<bool, anyhow::Error> {
+        let mut ids = self.get_dream_protected();
+        let hit = ids.contains(&id);
+        if !hit {
+            ids.push(id);
+        }
+        if ids.is_empty() {
+            self.delete_raw(DREAM_PROTECT_KEY)?;
+        } else {
+            self.set_raw(DREAM_PROTECT_KEY, &serde_json::to_string(&ids).unwrap_or_default())?;
+        }
+        Ok(!hit)
+    }
+
+    /// 移出保护名单（名单删空则删键）。返回是否删掉了该项。
+    pub fn remove_dream_protect(&self, id: i64) -> Result<bool, anyhow::Error> {
+        let mut ids = self.get_dream_protected();
+        let before = ids.len();
+        ids.retain(|x| *x != id);
+        if ids.len() == before {
+            return Ok(false);
+        }
+        if ids.is_empty() {
+            self.delete_raw(DREAM_PROTECT_KEY)?;
+        } else {
+            self.set_raw(DREAM_PROTECT_KEY, &serde_json::to_string(&ids).unwrap_or_default())?;
+        }
+        Ok(true)
+    }
 }
 
 /// C1 别名表 kv 键（raw 家族，无 cfg. 前缀）。
 pub const CHAT_ALIASES_KEY: &str = "chat_aliases";
+
+/// UI-3f §4.2 做梦保护名单 kv 键（raw 家族，json 数组存 memories.id）。
+pub const DREAM_PROTECT_KEY: &str = "dream_protect";
 
 /// kv 读取。
 pub fn kv_get(conn: &Connection, key: &str) -> Result<Option<String>, anyhow::Error> {
@@ -1933,6 +1995,41 @@ mod tests {
         repo.memory_bump_hits(&[items[0].id], 999);
         let (_, items) = repo.memory_search(None, None, 10, 0);
         assert!(items.iter().any(|m| m.last_hit_at == 999));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// UI-3f §4.4：记忆编辑 + 做梦保护名单（store 层）。
+    #[test]
+    fn memory_update_content_and_dream_protect() {
+        let dir = std::env::temp_dir().join(format!("yuwo-memedit-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let a = repo.memory_insert("苹果", "c2c:A", 1.0, 1, 3000);
+        assert!(a);
+        let (_total, items) = repo.memory_search(Some("c2c:A"), None, 10, 0);
+        let id = items[0].id;
+
+        // memory_update_content：改 content，其余列不变
+        assert!(repo.memory_update_content(id, "改后的苹果"));
+        let (_t, row) = repo.memory_search(Some("c2c:A"), None, 10, 0);
+        assert_eq!(row[0].content, "改后的苹果");
+        assert_eq!(row[0].weight, 1.0, "weight 不动");
+        assert_eq!(row[0].chat_id, "c2c:A", "chat_id 不动");
+        // 不存在的 id → false
+        assert!(!repo.memory_update_content(99_999, "x"));
+
+        // dream_protect 家族：缺失 → 空名单
+        assert!(repo.get_dream_protected().is_empty());
+        // 加入
+        assert!(repo.add_dream_protect(id).unwrap(), "首次加入 true");
+        assert_eq!(repo.get_dream_protected(), vec![id]);
+        // 重复加入 → 幂等 false
+        assert!(!repo.add_dream_protect(id).unwrap(), "重复加入 false");
+        assert_eq!(repo.get_dream_protected(), vec![id], "名单不变");
+        // 移除
+        assert!(repo.remove_dream_protect(id).unwrap(), "移除 true");
+        assert!(repo.get_dream_protected().is_empty(), "名单删空则删键");
+        assert!(!repo.remove_dream_protect(id).unwrap(), "二次移除 false");
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -128,6 +128,9 @@ pub async fn check_and_dream(state: &Arc<AppState>, permits: &Arc<Semaphore>, fo
     let secrets: Vec<&str> = vec![cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
 
     // d) 逐组（总调用 ≤ DREAM_MAX_CALLS；组条目 <5 跳过；>50 取最新 50；当日突刺保护）
+    // UI-3f §4.2（方案乙）：保护名单（kv raw "dream_protect"）在轮内取一次——受保护记忆永不进
+    // LLM 候选（过滤在 min-group 判定之前 → 数量校验基数也自动按过滤后重算）。
+    let protected: std::collections::HashSet<i64> = state.store.get_dream_protected().into_iter().collect();
     let mut processed = 0usize;
     let mut calls = 0usize;
     let done_today = state.store.dream_count_today(now);
@@ -141,7 +144,8 @@ pub async fn check_and_dream(state: &Arc<AppState>, permits: &Arc<Semaphore>, fo
             tracing::warn!("做梦当日已成功 {done_today} 组，达突刺保护上限，余组留下次");
             break;
         }
-        let rows = state.store.memory_all_ids_by_chat(chat_id, DREAM_GROUP_CAP);
+        let mut rows = state.store.memory_all_ids_by_chat(chat_id, DREAM_GROUP_CAP);
+        rows.retain(|(id, _, _)| !protected.contains(id));
         if rows.len() < DREAM_MIN_GROUP {
             continue;
         }
@@ -644,6 +648,66 @@ mod tests {
         assert_eq!(state.store.memory_count(), before, "删减超限 → 记忆原状");
         let log = state.store.dream_list_recent(10);
         assert!(log.iter().any(|r| r.status == "rejected" && r.detail.contains("删减超限")), "rejected 含'删减超限': {:?}", log);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// UI-3f §4.4（方案乙）：受保护记忆被排除出候选——
+    /// 6 条 seed 中保护「重复」条 → LLM 只看到 5 条（保护条不在 user payload）；
+    /// 数量校验基数按过滤后 5 条重算；保护条行原状保留。
+    #[tokio::test]
+    async fn dream_excludes_protected_ids() {
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-dream-protect-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let llm_base = spawn_dream_mock("normal").await;
+        let state = make_dream_state(&dir, &llm_base).await;
+        seed_group(&state.store);
+        let protected_id = state
+            .store
+            .memory_search(Some("c2c:D"), Some("重复"), 1, 0)
+            .1[0]
+            .id;
+        state.store.add_dream_protect(protected_id).unwrap();
+
+        let permits = Arc::clone(&state.llm_permits);
+        let groups = check_and_dream(&state, &permits, true).await;
+        assert_eq!(groups, 1, "过滤后仍有 5 条 ≥ min_group，组照跑");
+        // 基数按过滤后 5 条重算：normal 模式 5→合并2+保留3=4（≥ceil(5×0.4)=2）
+        assert_eq!(state.store.memory_count(), 5, "保护条不删不并（6-2+1）");
+        assert!(
+            state
+                .store
+                .memory_search(Some("c2c:D"), Some("重复"), 1, 0)
+                .1
+                .iter()
+                .any(|m| m.id == protected_id),
+            "保护条原状保留");
+        // 保护名单仍在（梦不自动解除）
+        assert!(state.store.get_dream_protected().contains(&protected_id));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// UI-3f §4.4（方案乙）：过滤后基数 < DREAM_MIN_GROUP → 组跳过（不占 LLM 调用）。
+    /// 6 条 seed 保护 4 条 → 过滤后 2 条 < 5 → 0 组 + 记忆原状。
+    #[tokio::test]
+    async fn dream_protected_shrinks_group_below_min() {
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-dream-protectmin-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let llm_base = spawn_dream_mock("normal").await;
+        let state = make_dream_state(&dir, &llm_base).await;
+        seed_group(&state.store);
+        let (_total, items) = state.store.memory_search(Some("c2c:D"), None, 10, 0);
+        for m in items.iter().filter(|m| m.content != "主人最近在学 Rust") {
+            state.store.add_dream_protect(m.id).unwrap();
+        }
+
+        let permits = Arc::clone(&state.llm_permits);
+        let groups = check_and_dream(&state, &permits, true).await;
+        assert_eq!(groups, 0, "过滤后 < min_group 跳过");
+        assert_eq!(state.store.memory_count(), 6, "记忆原状");
         std::fs::remove_dir_all(&dir).ok();
     }
 

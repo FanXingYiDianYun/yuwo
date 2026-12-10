@@ -17,34 +17,38 @@ pub struct ImageEndpoint {
 
 /// 生图端点裁决（纯函数，单一来源；严禁在调用方再内联解析）。
 /// 优先级：
-/// 1) binding 非空且在 providers 中命中 → base/key 取供应商行；model = cfg.image_gen_model 非空用之，
-///    否则该供应商 models 数组第一个非空项，否则空串；
+/// 1) binding 非空且在 providers 中命中 → base/key 取供应商行；
+///    模型按绑定优先序（UI-3f §2.1，镜像 LLM apply_llm_binding）：
+///    binding_image_model 非空用它，否则该供应商 models 数组第一个非空项，否则空串；
+///    （cfg.image_gen_model 在此分支**不生效**，与 LLM 绑定命中时 cfg.llm_model 被覆盖同序）
 /// 2) binding 缺失/未命中且 cfg.image_gen_base_url 非空 → (该 base, cfg.llm_api_key, cfg.image_gen_model)
 ///    （N 轮语义：key 复用 llm_api_key 的手动覆盖）；
 /// 3) 全空 → (cfg.llm_base_url, cfg.llm_api_key, cfg.image_gen_model)。
+///
+/// binding_image_model = kv "providers.binding.image_model"（调用方读好传入，保持本函数纯）。
 pub fn resolve_image_endpoint(
     cfg: &Config,
     providers: &[serde_json::Value],
     binding: Option<&str>,
+    binding_image_model: &str,
 ) -> ImageEndpoint {
     if let Some(id) = binding.map(|s| s.trim()).filter(|s| !s.is_empty())
         && let Some(p) = providers.iter().find(|p| p["id"].as_str() == Some(id))
     {
         let base_url = p["base_url"].as_str().unwrap_or("").to_string();
         let api_key = p["api_key"].as_str().unwrap_or("").to_string();
-        let model = if cfg.image_gen_model.trim().is_empty() {
+        let model = if !binding_image_model.trim().is_empty() {
+            binding_image_model.trim().to_string()
+        } else {
             p["models"]
                 .as_array()
-                .map(|a| {
+                .and_then(|a| {
                     a.iter()
                         .filter_map(|m| m.as_str())
                         .find(|m| !m.trim().is_empty())
-                        .unwrap_or("")
-                        .to_string()
+                        .map(|s| s.to_string())
                 })
                 .unwrap_or_default()
-        } else {
-            cfg.image_gen_model.clone()
         };
         return ImageEndpoint { base_url, api_key, model };
     }
@@ -457,32 +461,56 @@ mod tests {
         })
     }
 
+    // ---- resolve_image_endpoint 矩阵（O-F1 → UI-3f §2.1 绑定优先序：binding.image_model > 供应商 models > cfg）----
+
     #[test]
-    fn resolve_binding_hit_uses_provider_key() {
-        // 绑定命中：base/key 取供应商行；cfg.image_gen_model 非空 → 用 cfg 的
+    fn resolve_binding_hit_model_from_binding_kv() {
+        // 绑定命中 + binding.image_model 非空 → 模型 = 绑定模型（cfg.image_gen_model 不生效，镜像 LLM）
         let cfg = cfg_of("http://llm", "KEY_LLM", "img-model-cfg", "");
         let providers = vec![provider_row("img1", "http://img1", "KEY_IMG", &["m-a", "m-b"])];
-        let ep = resolve_image_endpoint(&cfg, &providers, Some("img1"));
+        let ep = resolve_image_endpoint(&cfg, &providers, Some("img1"), "img-model-bound");
         assert_eq!(ep.base_url, "http://img1");
         assert_eq!(ep.api_key, "KEY_IMG");
-        assert_eq!(ep.model, "img-model-cfg");
+        assert_eq!(ep.model, "img-model-bound", "绑定模型优先于 cfg 与供应商 models");
     }
 
     #[test]
     fn resolve_binding_hit_model_from_provider_models() {
-        // cfg.image_gen_model 为空 → 取供应商 models 第一个非空项
-        let cfg = cfg_of("http://llm", "KEY_LLM", "", "");
+        // 绑定命中 + binding.image_model 空 → 取供应商 models 第一个非空项
+        let cfg = cfg_of("http://llm", "KEY_LLM", "cfg-model", "");
         let providers = vec![provider_row("img1", "http://img1", "KEY_IMG", &["", "m-first"])];
-        let ep = resolve_image_endpoint(&cfg, &providers, Some("img1"));
-        assert_eq!(ep.model, "m-first");
+        let ep = resolve_image_endpoint(&cfg, &providers, Some("img1"), "");
+        assert_eq!(ep.model, "m-first", "绑定模型空时取供应商 models 首项，非 cfg");
+    }
+
+    #[test]
+    fn resolve_binding_hit_whitespace_image_model_falls_to_provider() {
+        // 绑定命中 + image_model 纯空白 → 视同未设（与 binding trim 口径一致）
+        let cfg = cfg_of("http://llm", "KEY_LLM", "cfg-model", "");
+        let providers = vec![provider_row("img1", "http://img1", "KEY_IMG", &["m-a"])];
+        let ep = resolve_image_endpoint(&cfg, &providers, Some("img1"), "   ");
+        assert_eq!(ep.model, "m-a");
+    }
+
+    #[test]
+    fn resolve_no_binding_uses_cfg_model() {
+        // 无绑定 → cfg.image_gen_model 生效（直连/回退分支；绑定模型不参与）
+        let cfg = cfg_of("http://llm", "KEY_LLM", "cfg-model", "");
+        let ep = resolve_image_endpoint(&cfg, &[], None, "img-model-bound");
+        assert_eq!(ep.model, "cfg-model");
+        // 无绑定 + 显式 base：base 取显式、model 仍取 cfg
+        let cfg2 = cfg_of("http://llm", "KEY_LLM", "cfg-model", "http://explicit");
+        let ep2 = resolve_image_endpoint(&cfg2, &[], None, "img-model-bound");
+        assert_eq!(ep2.base_url, "http://explicit");
+        assert_eq!(ep2.model, "cfg-model");
     }
 
     #[test]
     fn resolve_binding_missing_id_falls_back_to_explicit() {
-        // 绑定指向不存在的 id → 回落分支 2（显式 base + llm key）
+        // 绑定指向不存在的 id → 回落分支 2（显式 base + llm key + cfg model；绑定模型不参与）
         let cfg = cfg_of("http://llm", "KEY_LLM", "m", "http://explicit");
         let providers = vec![provider_row("other", "http://other", "K", &[])];
-        let ep = resolve_image_endpoint(&cfg, &providers, Some("no-such"));
+        let ep = resolve_image_endpoint(&cfg, &providers, Some("no-such"), "img-model-bound");
         assert_eq!(ep.base_url, "http://explicit");
         assert_eq!(ep.api_key, "KEY_LLM");
         assert_eq!(ep.model, "m");
@@ -492,7 +520,7 @@ mod tests {
     fn resolve_explicit_base_uses_llm_key() {
         // 无绑定 + 显式 image_gen_base_url → llm key（N 轮语义保持）
         let cfg = cfg_of("http://llm", "KEY_LLM", "m", "http://explicit");
-        let ep = resolve_image_endpoint(&cfg, &[], None);
+        let ep = resolve_image_endpoint(&cfg, &[], None, "");
         assert_eq!(ep.base_url, "http://explicit");
         assert_eq!(ep.api_key, "KEY_LLM");
     }
@@ -501,7 +529,7 @@ mod tests {
     fn resolve_all_empty_follows_llm() {
         // 全空 → 跟随 llm
         let cfg = cfg_of("http://llm", "KEY_LLM", "m", "");
-        let ep = resolve_image_endpoint(&cfg, &[], None);
+        let ep = resolve_image_endpoint(&cfg, &[], None, "");
         assert_eq!(ep.base_url, "http://llm");
         assert_eq!(ep.api_key, "KEY_LLM");
         assert_eq!(ep.model, "m");

@@ -261,6 +261,10 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/stickers/{hash}/describe", axum::routing::post(sticker_describe))
         .route("/api/memories", get(list_memories).post(add_memory))
         .route("/api/memory/{id}", axum::routing::delete(delete_memory))
+        // UI-3f §4：记忆编辑（PUT 写回 content + 自动加 dream 保护；GET/DELETE 保护名单）
+        .route("/api/memory/item", axum::routing::put(update_memory_item))
+        .route("/api/memory/protect", get(get_memory_protect))
+        .route("/api/memory/protect/{id}", axum::routing::delete(delete_memory_protect))
         // UI-3e C1：会话别名（GET 并集；PUT/DELETE 别名，KV raw 家族）
         .route("/api/chats", get(list_chats))
         .route("/api/chats/alias", axum::routing::put(put_chat_alias).delete(delete_chat_alias))
@@ -1691,9 +1695,10 @@ async fn image_test(
     let cfg = state.cfg.read().await.clone();
     let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
     let prompt_cleaned = state.policies.read_cleaning().apply(prompt, &secrets);
-    // 端点裁决统一走 resolve_image_endpoint（绑定 > 手动覆盖 > 跟随 llm；单一来源）
+    // 端点裁决统一走 resolve_image_endpoint（绑定优先序；单一来源）
     let binding = state.store.get("providers.binding.image");
-    let ep = crate::chat::imagegen::resolve_image_endpoint(&cfg, &state.store.providers_get(), binding.as_deref());
+    let binding_image_model = state.store.get("providers.binding.image_model").unwrap_or_default();
+    let ep = crate::chat::imagegen::resolve_image_endpoint(&cfg, &state.store.providers_get(), binding.as_deref(), &binding_image_model);
     match state.imagegen.generate(&ep.base_url, &ep.api_key, &ep.model, &prompt_cleaned, &cfg.image_gen_size).await {
         Ok(bytes) => Json(serde_json::json!({ "ok": true, "bytes": bytes.len() })),
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
@@ -2786,6 +2791,57 @@ async fn delete_memory(
     Json(serde_json::json!({ "ok": state.store.memory_delete(id) }))
 }
 
+/// UI-3f §4.1：PUT /api/memory/item {"id", "content"(1..=500)}。
+/// 清洗（secret 脱敏）后写回 content（仅该列）；weight/chat_id/created_at/last_hit_at/hit_count 不变。
+/// 写入同时把该 id 加进 dream 保护名单（§4.2 方案乙：手改记忆永不进 LLM 整理候选）。
+/// 日志 INFO 仅记 id + 字节数（脱敏红线：内容不进日志）；响应 {ok, id}。
+#[derive(Debug, Deserialize)]
+struct MemoryItemBody {
+    id: i64,
+    content: String,
+}
+
+async fn update_memory_item(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<MemoryItemBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let content = body.content.trim();
+    let n = content.chars().count();
+    if n == 0 {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "content 不可为空".into()));
+    }
+    if n > 500 {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "content 需 1~500 字符".into()));
+    }
+    let cfg = state.cfg.read().await.clone();
+    let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
+    let cleaned = state.policies.read_cleaning().apply(content, &secrets);
+    if !state.store.memory_update_content(body.id, &cleaned) {
+        return Err((axum::http::StatusCode::NOT_FOUND, format!("记忆 {} 不存在", body.id)));
+    }
+    // §4.2：受保护（PUT 写入时自动加名单）
+    state.store.add_dream_protect(body.id).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tracing::info!(memory_id = body.id, bytes = cleaned.len(), "记忆编辑写回（content 脱敏不入日志）");
+    Ok(Json(serde_json::json!({ "ok": true, "id": body.id })))
+}
+
+/// UI-3f §4.2：GET /api/memory/protect → {ids:[...]}（做梦保护名单，raw kv "dream_protect" json 数组）。
+async fn get_memory_protect(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ids": state.store.get_dream_protected() }))
+}
+
+/// UI-3f §4.2：DELETE /api/memory/protect/{id} → {ok, removed}（解除保护；MemoryView「解除保护」入口）。
+async fn delete_memory_protect(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let removed = state
+        .store
+        .remove_dream_protect(id)
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "removed": removed })))
+}
+
 // ================= UI-3e C1：会话别名（B4 T1/T2） =================
 
 /// chat_id 前缀 → kind（"group:xxx"→group，"c2c:xxx"→c2c，其余→c2c 兜底）。
@@ -3027,6 +3083,12 @@ pub struct ChatlogQuery {
     pub date: String,
     #[serde(default)]
     pub limit: Option<usize>,
+    // UI-3f §3.1：会话过滤 + 尾部游标。chat_id 精确过滤；offset = 在过滤结果尾部之前再往前 N 条
+    // （offset=0 ≡ 原行为；offset ≥ 过滤后总行数 → rows 空且 total 不变）。两参数皆空时行为逐字节不变。
+    #[serde(default)]
+    pub chat_id: Option<String>,
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 fn chatlog_dir(data_dir: &str) -> PathBuf {
@@ -3060,18 +3122,28 @@ async fn chatlog_query(
         return Err((axum::http::StatusCode::NOT_FOUND, format!("{} 无日志", q.date)));
     }
     let content = std::fs::read_to_string(&path).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let chat_filter = q.chat_id.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
     let mut rows: Vec<serde_json::Value> = Vec::new();
     for line in content.lines() {
         if line.trim().is_empty() {
             continue;
         }
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-            rows.push(v); // 坏行跳过
+            // UI-3f §3.1：chat_id 精确过滤（坏行仍跳过；chat_id 键缺失的行不命中过滤）
+            if chat_filter.is_some() && v.get("chat_id").and_then(|x| x.as_str()) != chat_filter {
+                continue;
+            }
+            rows.push(v);
         }
     }
+    // 过滤后总行数（total 恒为过滤后基数，与 offset/limit 无关）
     let total = rows.len();
-    let start = rows.len().saturating_sub(limit);
-    let rows = &rows[start..];
+    // 尾部游标：offset = 在尾部之前再往前 N 条（offset=0 ≡ 原行为取尾部 limit；
+    // offset ≥ total → 区间为空，rows=[] 且 total 不变）。时间线「加载更早」= 累加 offset += limit。
+    let offset = q.offset.unwrap_or(0);
+    let end = total.saturating_sub(offset);
+    let start = end.saturating_sub(limit);
+    let rows = &rows[start..end];
     Ok(Json(serde_json::json!({ "date": q.date, "total": total, "rows": rows })))
 }
 
@@ -3284,6 +3356,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("2026-11-19.jsonl"), "{\"t\":\"t1\",\"text\":\"a\"}\n{\"t\":\"t2\",\"text\":\"b\"}\n坏行\n").unwrap();
         std::fs::write(dir.join("2026-11-18.jsonl"), "{\"t\":\"t3\",\"text\":\"c\"}\n").unwrap();
+        // UI-3f §3.1：多会话流水（chat_id 过滤 + offset 尾部游标）
+        std::fs::write(
+            dir.join("2026-11-20.jsonl"),
+            "{\"t\":\"t1\",\"chat_id\":\"c2c:A\",\"role\":\"user\",\"text\":\"a1\"}\n\
+             {\"t\":\"t2\",\"chat_id\":\"c2c:B\",\"role\":\"user\",\"text\":\"b1\"}\n\
+             {\"t\":\"t3\",\"chat_id\":\"c2c:A\",\"role\":\"assistant\",\"text\":\"a2\"}\n\
+             {\"t\":\"t4\",\"chat_id\":\"c2c:B\",\"role\":\"user\",\"text\":\"b2\"}\n\
+             {\"t\":\"t5\",\"chat_id\":\"c2c:A\",\"role\":\"user\",\"text\":\"a3\"}\n",
+        )
+        .unwrap();
         let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3291,7 +3373,7 @@ mod tests {
         let base = format!("http://{addr}");
 
         let body: serde_json::Value = reqwest::get(format!("{base}/api/chatlog/dates")).await.unwrap().json().await.unwrap();
-        assert_eq!(body["dates"], serde_json::json!(["2026-11-19", "2026-11-18"]));
+        assert_eq!(body["dates"], serde_json::json!(["2026-11-20", "2026-11-19", "2026-11-18"]));
 
         // 正常读取：坏行跳过、最后 N 条（total 只计合法行）
         let body: serde_json::Value = reqwest::get(format!("{base}/api/chatlog?date=2026-11-19&limit=1")).await.unwrap().json().await.unwrap();
@@ -3305,6 +3387,46 @@ mod tests {
         // 未知日期 → 404
         let resp = reqwest::get(format!("{base}/api/chatlog?date=2020-01-01")).await.unwrap();
         assert_eq!(resp.status(), 404);
+
+        // UI-3f §3.1：2026-11-20 共 5 行（c2c:A×3 t1/t3/t5，c2c:B×2 t2/t4）
+        // ① chat_id 精确过滤：total = 过滤后基数，rows 全命中该会话
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/chatlog?date=2026-11-20&chat_id=c2c:A")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["total"], 3, "total 应为过滤后基数");
+        let rows = body["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r["chat_id"] == "c2c:A"), "rows 应全为 c2c:A");
+        assert_eq!(rows[0]["text"], "a1", "尾部语义：无 offset 仍取尾部 N=limit(默认500)→全量升序");
+
+        // ② offset=0 ≡ 原行为（limit=2 取尾部 2 行）
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/chatlog?date=2026-11-20&chat_id=c2c:A&limit=2&offset=0")).await.unwrap().json().await.unwrap();
+        let rows = body["rows"].as_array().unwrap();
+        assert_eq!(body["total"], 3);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["text"], "a2");
+        assert_eq!(rows[1]["text"], "a3", "尾部 2 条 = a2,a3（原 limit=2 行为逐字节不变）");
+
+        // ③ offset 尾部游标：offset=1 = 尾部往前 1 行（a3 归入「更早」），再取 limit=2 → a1,a2
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/chatlog?date=2026-11-20&chat_id=c2c:A&limit=2&offset=1")).await.unwrap().json().await.unwrap();
+        let rows = body["rows"].as_array().unwrap();
+        assert_eq!(body["total"], 3, "total 不随 offset 变");
+        assert_eq!(rows.len(), 2, "end=3-1=2, start=2-2=0 → 2 行");
+        assert_eq!(rows[0]["text"], "a1");
+        assert_eq!(rows[1]["text"], "a2", "a3 已在第一页尾部，不再重复");
+        // offset=2 = 尾部往前 2（a2,a3 归更早），limit=2 → 仅 a1
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/chatlog?date=2026-11-20&chat_id=c2c:A&limit=2&offset=2")).await.unwrap().json().await.unwrap();
+        let rows = body["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "end=3-2=1, start=1-2=0 → 1 行");
+        assert_eq!(rows[0]["text"], "a1");
+
+        // ④ offset 超界（≥ 过滤后总数）→ rows 空且 total 不变
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/chatlog?date=2026-11-20&chat_id=c2c:B&limit=1&offset=99")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["total"], 2);
+        assert!(body["rows"].as_array().unwrap().is_empty(), "offset 超界应空");
+
+        // ⑤ 无过滤参数：全量 5 行（原行为不变）
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/chatlog?date=2026-11-20&limit=50")).await.unwrap().json().await.unwrap();
+        assert_eq!(body["total"], 5);
+        assert_eq!(body["rows"].as_array().unwrap().len(), 5);
     }
 
     #[tokio::test]
@@ -5885,6 +6007,74 @@ mod tests {
             .json(&serde_json::json!({ "scope": "" }))
             .send().await.unwrap();
         assert_eq!(state.store.get_raw("memory_extract_scope").as_deref(), Some(""), "清除 = 空串");
+    }
+
+    /// UI-3f §4.4：记忆编辑 API（PUT 清洗/超长/空内容/不存在 id + 自动加 dream 保护 + 名单 GET/DELETE 解除）。
+    #[tokio::test]
+    async fn memory_item_update_and_protect_api() {
+        let state = test_state().await;
+        let now = crate::chat::memory::now_secs();
+        let ok = state
+            .store
+            .memory_insert("原内容", "c2c:U1", 1.0, now, crate::store::MEMORY_CAP);
+        assert!(ok);
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+
+        // 取行 id
+        let (_total, items) = state.store.memory_search(Some("c2c:U1"), None, 10, 0);
+        let id = items[0].id;
+
+        // PUT 空内容 → 400
+        let resp = client
+            .put(format!("{base}/api/memory/item"))
+            .json(&serde_json::json!({ "id": id, "content": "   " }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "空内容 400");
+
+        // PUT 超长（501 字）→ 400
+        let resp = client
+            .put(format!("{base}/api/memory/item"))
+            .json(&serde_json::json!({ "id": id, "content": "字".repeat(501) }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "超长 400");
+
+        // PUT 不存在的 id → 404
+        let resp = client
+            .put(format!("{base}/api/memory/item"))
+            .json(&serde_json::json!({ "id": 999_999, "content": "内容" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 404, "不存在 id 404");
+
+        // PUT 成功：清洗（secret 脱敏）+ 写回 + 自动加保护名单
+        let r: serde_json::Value = client
+            .put(format!("{base}/api/memory/item"))
+            .json(&serde_json::json!({ "id": id, "content": "改后内容" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["id"], id);
+        let (_t, items2) = state.store.memory_search(Some("c2c:U1"), None, 10, 0);
+        let row = items2.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(row.content, "改后内容", "content 写回");
+        assert_eq!(row.weight, 1.0, "weight 不变");
+        assert!(state.store.get_dream_protected().contains(&id), "PUT 自动加 dream 保护名单");
+
+        // GET 保护名单含该 id
+        let r: serde_json::Value =
+            reqwest::get(format!("{base}/api/memory/protect")).await.unwrap().json().await.unwrap();
+        let ids: Vec<i64> = r["ids"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+        assert!(ids.contains(&id), "GET 名单含该 id");
+
+        // DELETE 解除保护（removed=true；二次 removed=false）
+        let r: serde_json::Value = client
+            .delete(format!("{base}/api/memory/protect/{id}"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["removed"], true, "解除保护 removed=true");
+        assert!(!state.store.get_dream_protected().contains(&id), "名单已移出");
+        let r: serde_json::Value = client
+            .delete(format!("{base}/api/memory/protect/{id}"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["removed"], false, "二次解除 removed=false");
     }
 
     /// UI-2 轮：故事卡端点（§5.1 五场景：mock 200 / 垃圾 400 / secret 脱敏 / 越界 clamp / caller 断言）。
