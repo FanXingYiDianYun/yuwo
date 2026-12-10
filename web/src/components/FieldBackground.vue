@@ -104,7 +104,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="wrap">
+  <div ref="wrap" class="fb-root">
     <div class="orb" aria-hidden="true"></div>
     <div ref="glow" class="glowcursor" aria-hidden="true"></div>
     <div class="vig" aria-hidden="true"></div>
@@ -113,6 +113,17 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+/* UI-3f §1 P0 修复：wrapper 自身必须脱离流。
+   .shell 是 display:grid（单列，grid-template-rows:48px 1fr）；wrapper 若为 static 流内盒子，
+   会占据一条 grid 轨道并把 .body（含 sticky 侧栏）顶下去——星图页访问后该轨道被撑到 78.41px，
+   侧栏 top 48→126.41 且不随路由复位。子层（orb/glow/vig/noise/canvas）本就是 position:fixed，
+   把 wrapper 设为 fixed 后脱离 grid 流，视觉零变化。pointer-events:none 防整屏拦截点击。 */
+.fb-root {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
 .orb {
   position: fixed;
   width: 640px;
