@@ -6,6 +6,7 @@ import FormField from '../components/FormField.vue'
 import EmptyState from '../components/EmptyState.vue'
 import { useChatName } from '../composables/useChatName'
 import UiSelect from '../components/UiSelect.vue'
+import AppDrawer from '../components/AppDrawer.vue'
 
 const chatId = ref('')
 const content = ref('')
@@ -20,6 +21,11 @@ const logItems = ref<ProactiveEntry[]>([])
 const logTotal = ref(0)
 const logOffset = ref(0)
 const logLoading = ref(false)
+// UI-3f §5.4 E.3：默认 15 条 + 加载更多；内容点击 → 抽屉全文
+const LOG_PAGE = 15
+const drawerRow = ref<ProactiveEntry | null>(null)
+const openRow = (it: ProactiveEntry) => { drawerRow.value = it }
+const brief = (s: string) => (s.length > 24 ? s.slice(0, 24) + '…' : s)
 
 // UI-3e C1 4.4：目标会话选择（/api/chats 并集别名 + 自定义 ID）
 const { chats, refresh: refreshChats } = useChatName()
@@ -73,7 +79,7 @@ async function loadLog(reset = false) {
   logLoading.value = true
   try {
     const off = reset ? 0 : logOffset.value
-    const r = await getProactiveLog(50, off)
+    const r = await getProactiveLog(LOG_PAGE, off)
     logTotal.value = r.total
     logItems.value = reset ? r.items : [...logItems.value, ...r.items]
     logOffset.value = off + r.items.length
@@ -162,10 +168,10 @@ onMounted(async () => {
           <tr><th class="th">时间</th><th class="th">会话</th><th class="th">内容</th><th class="th">状态</th></tr>
         </thead>
         <tbody>
-          <tr v-for="it in logItems" :key="it.id">
+          <tr v-for="it in logItems" :key="it.id" class="log-row" @click="openRow(it)">
             <td class="td nowrap">{{ fmtTime(it.sent_at) }}</td>
             <td class="td mono" :title="it.chat_id">{{ sessionLabel(it.chat_id) }}</td>
-            <td class="td">{{ it.content }}</td>
+            <td class="td brief">{{ brief(it.content) }}</td>
             <td class="td">
               <span class="chip" :class="STATUS_MAP[it.status]?.cls ?? 'chip-muted'">
                 {{ STATUS_MAP[it.status]?.label ?? it.status }}
@@ -185,6 +191,23 @@ onMounted(async () => {
       <div v-if="logItems.length < logTotal" class="more-row">
         <button class="btn btn-secondary" :disabled="logLoading" @click="loadLog()">加载更多</button>
       </div>
+
+      <AppDrawer :open="!!drawerRow" @close="drawerRow = null">
+        <template v-if="drawerRow">
+          <div class="drawer-title">主动消息 · #{{ drawerRow.id }}</div>
+          <dl class="drawer-kv">
+            <dt>时间</dt><dd>{{ fmtTime(drawerRow.sent_at) }}</dd>
+            <dt>会话</dt><dd class="mono">{{ sessionLabel(drawerRow.chat_id) }}</dd>
+            <dt>状态</dt>
+            <dd>
+              <span class="chip" :class="STATUS_MAP[drawerRow.status]?.cls ?? 'chip-muted'">
+                {{ STATUS_MAP[drawerRow.status]?.label ?? drawerRow.status }}
+              </span>
+            </dd>
+          </dl>
+          <pre class="drawer-full mono">{{ drawerRow.content }}</pre>
+        </template>
+      </AppDrawer>
     </div>
 
     <div class="card reveal d3">
@@ -216,6 +239,22 @@ onMounted(async () => {
 .result-line { margin-top: 10px; font-size: var(--font-13); color: var(--ok); }
 .result-line.bad { color: var(--danger); }
 .table { width: 100%; border-collapse: collapse; }
+.log-row { cursor: pointer; }
+.log-row:hover .td { background: var(--surface-2, rgba(128, 128, 128, 0.06)); }
+.brief { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drawer-title { font-size: var(--font-14); font-weight: 600; margin-bottom: 10px; }
+.drawer-kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0 0 10px; }
+.drawer-kv dt { color: var(--text-2); font-size: var(--font-12); }
+.drawer-kv dd { margin: 0; font-size: var(--font-13); }
+.drawer-full {
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-size: var(--font-13);
+  background: var(--surface-2, rgba(128, 128, 128, 0.08));
+  padding: 10px 12px;
+  border-radius: 8px;
+  margin: 0;
+}
 .mono { font-family: var(--font-mono); font-size: var(--font-12); }
 .nowrap { white-space: nowrap; }
 .hint { font-size: var(--font-13); color: var(--text-2); }

@@ -47,6 +47,15 @@ const enqueueBusy = ref(false)
 // 打标队列（U 轮）：状态聚合 + 最近行
 const queue = ref<{ pending: number; running: number; failed: number; done: number; items: LabelTaskRow[] } | null>(null)
 const retryBusy = ref(false)
+// UI-3f §5.4 B1：队列表 15 行分页 + 加载更多（后端给最近 50，本地 15 切页）
+const queuePage = ref(1)
+const QUEUE_PAGE = 15
+const queueVisible = computed(() => {
+  if (!queue.value) return []
+  const from = (queuePage.value - 1) * QUEUE_PAGE
+  return queue.value.items.slice(from, from + QUEUE_PAGE)
+})
+const queueHasMore = computed(() => !!queue.value && queue.value.items.length > queuePage.value * QUEUE_PAGE)
 // 行内编辑描述
 const editingHash = ref('')
 const editText = ref('')
@@ -468,11 +477,11 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 打标队列明细（最近 50 行） -->
+    <!-- 打标队列明细（15 行分页 + 加载更多） -->
     <div v-if="queue && queue.items.length" class="card reveal d1">
       <div class="card-title">打标队列（最近 {{ queue.items.length }} 条）</div>
       <div class="queue-list">
-        <div v-for="row in queue.items" :key="row.id" class="queue-row">
+        <div v-for="row in queueVisible" :key="row.id" class="queue-row">
           <span class="queue-hash" :title="row.hash">{{ row.hash.slice(0, 10) }}…</span>
           <span class="queue-status" :class="row.status">{{ row.status }}</span>
           <span class="queue-attempts">尝试 {{ row.attempts }}</span>
@@ -486,6 +495,11 @@ onUnmounted(() => {
             移除
           </button>
         </div>
+      </div>
+      <div v-if="queueHasMore" class="more-row">
+        <button class="btn btn-secondary small" @click="queuePage++">
+          加载更多（{{ queuePage * QUEUE_PAGE }} / {{ queue.items.length }}）
+        </button>
       </div>
     </div>
 

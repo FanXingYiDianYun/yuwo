@@ -9,6 +9,9 @@ const ownerOpenid = ref('')
 const allowGroups = ref('')
 const allowPrivate = ref('')
 const entries = ref<AccessLogEntry[]>([])
+// UI-3f §5.4 B1：日志类默认 20 行 + 加载更多（后端一次性给最近 50，本地分页展示）
+const logLimit = ref(20)
+const visibleEntries = computed(() => entries.value.slice(0, logLimit.value))
 
 const dirty = computed(() => {
   if (!cfg.value) return false
@@ -84,7 +87,7 @@ onMounted(() => {
           <tr><th class="th">时间</th><th class="th">决定</th><th class="th">chat_id</th><th class="th">sender</th><th class="th">原因</th></tr>
         </thead>
         <tbody>
-          <tr v-for="(e, i) in entries" :key="i">
+          <tr v-for="(e, i) in visibleEntries" :key="i">
             <td class="td">{{ e.t }}</td>
             <td class="td">{{ e.decision }}</td>
             <td class="td">{{ e.chat_id }}</td>
@@ -93,6 +96,11 @@ onMounted(() => {
           </tr>
         </tbody>
       </table>
+      <button
+        v-if="entries.length > logLimit"
+        class="btn btn-secondary more-log"
+        @click="logLimit += 20"
+      >加载更多（{{ logLimit }} / {{ entries.length }}）</button>
     </div>
   </div>
 </template>
@@ -106,4 +114,5 @@ onMounted(() => {
   margin-bottom: 12px;
 }
 .table { width: 100%; border-collapse: collapse; }
+.more-log { margin-top: 10px; }
 </style>

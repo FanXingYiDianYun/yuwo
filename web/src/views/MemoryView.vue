@@ -281,11 +281,14 @@ function lastDreamText(s: DreamStatus | null): string {
   return '超过一年'
 }
 
-// 默认只显示 done/rejected/error；skipped 折叠进聚合行
-const visibleLog = computed(() =>
-  logExpanded.value ? dreamLog.value : dreamLog.value.filter((r) => r.status !== 'skipped'),
-)
-const skippedCount = computed(() => dreamLog.value.filter((r) => r.status === 'skipped').length)
+// UI-3f §5.4 E.3：梦日志默认 15 行；skipped/超限行折叠「另有 N 次」
+const LOG_ROWS = 15
+const visibleLog = computed(() => {
+  if (logExpanded.value) return dreamLog.value
+  const rows = dreamLog.value.filter((r) => r.status !== 'skipped')
+  return rows.slice(0, LOG_ROWS)
+})
+const hiddenCount = computed(() => dreamLog.value.length - visibleLog.value.length)
 
 async function loadDream() {
   try {
@@ -464,9 +467,9 @@ onBeforeUnmount(() => dreamPoller.stop())
       <!-- 梦日志卡 -->
       <section class="card reveal d2">
         <div class="card-title-row">
-          <div class="card-title">梦日志（近 30 次）</div>
-          <button v-if="skippedCount > 0" class="btn btn-link" @click="logExpanded = !logExpanded">
-            {{ logExpanded ? '收起节流行' : `另有 ${skippedCount} 次节流跳过，展开全量` }}
+          <div class="card-title">梦日志（近 30 次，默认 {{ LOG_ROWS }} 行）</div>
+          <button v-if="hiddenCount > 0" class="btn btn-link" @click="logExpanded = !logExpanded">
+            {{ logExpanded ? '收起' : `另有 ${hiddenCount} 次（含节流跳过），展开全量` }}
           </button>
         </div>
         <table v-if="visibleLog.length" class="dream-table">
