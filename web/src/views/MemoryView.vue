@@ -8,6 +8,7 @@ import { Brain, Database, MoonStar, Pencil, User, X } from 'lucide-vue-next'
 import {
   addMemory, deleteMemory, deletePerson, getConfig, getMemories, getPersons, getExtractScope,
   putConfig, putExtractScope, getDreamLog, getDreamStatus, runMemoryDream, putChatAlias,
+  updateMemoryItem, getMemoryProtected, deleteMemoryProtect,
   type ExtractScope, type MemoryItem, type PersonItem, type DreamLogRow, type DreamStatus,
 } from '../api'
 import { toast } from '../components/toast'
@@ -125,6 +126,63 @@ async function remove(m: MemoryItem) {
     items.value = items.value.filter((x) => x.id !== m.id)
     total.value = Math.max(0, total.value - 1)
     toast('已删除')
+  } catch { /* toast 已提示 */ }
+}
+
+// ---------- UI-3f §4.3：行内编辑 + 做梦保护徽标 ----------
+// 铅笔 → 行内 textarea（字数 0/500，>500 禁保存）→ 保存 PUT /api/memory/item（清洗后写回，
+// 后端自动加入 dream 保护名单）→ toast。受保护徽标 + 「解除保护」（DELETE /api/memory/protect/{id}）。
+const editingId = ref(0)          // 正在编辑的记忆 id（0 = 无）
+const editText = ref('')
+const editSaving = ref(false)
+const protectedIds = ref<Set<number>>(new Set())
+
+async function loadProtected() {
+  try {
+    const r = await getMemoryProtected()
+    protectedIds.value = new Set(r.ids)
+  } catch { /* 徽标留空不阻塞 */ }
+}
+
+function startEdit(m: MemoryItem) {
+  if (editingId.value !== 0) return
+  editingId.value = m.id
+  editText.value = m.content
+}
+function cancelEdit() {
+  editingId.value = 0
+  editText.value = ''
+}
+const editLen = computed(() => Array.from(editText.value).length)
+const editValid = computed(() => editLen.value >= 1 && editLen.value <= 500)
+
+async function saveEdit() {
+  const id = editingId.value
+  const target = items.value.find((m) => m.id === id)
+  if (!target) return
+  const text = editText.value.trim()
+  if (!text || text.length > 500) return
+  editSaving.value = true
+  try {
+    const r = await updateMemoryItem(id, text)
+    if (r.ok) {
+      target.content = text
+      protectedIds.value.add(id) // 后端已自动加保护；本地即时徽标
+      toast('已保存（该条已加入做梦保护，不再被自动整理）')
+      cancelEdit()
+    }
+  } catch { /* toast 已提示 */ } finally {
+    editSaving.value = false
+  }
+}
+
+async function unprotect(id: number) {
+  try {
+    const r = await deleteMemoryProtect(id)
+    if (r.removed) {
+      protectedIds.value.delete(id)
+      toast('已解除保护（该条重新进入做梦候选）')
+    }
   } catch { /* toast 已提示 */ }
 }
 
@@ -264,6 +322,7 @@ onMounted(() => {
   loadPersons(true)
   loadExtractScope()
   loadDream()
+  loadProtected()
   dreamPoller.start()
 })
 onBeforeUnmount(() => dreamPoller.stop())
@@ -308,21 +367,45 @@ onBeforeUnmount(() => dreamPoller.stop())
         </div>
         <div v-if="items.length" class="mem-list">
           <article v-for="m in items" :key="m.id" class="mem-card spot">
-            <p class="mem-text">{{ m.content }}</p>
-            <div class="mem-meta">
-              <template v-if="m.chat_id">
-                <!-- UI-3e C1 4.5：会话 chip + 铅笔 → 行内改名 -->
-                <span v-if="editingChat !== m.chat_id" class="chat-chip" :title="m.chat_id">{{ chatName(m.chat_id) }}<button class="icon-btn" title="重命名会话" @click="startRename(m.chat_id)"><Pencil :size="11" /></button></span>
-                <form v-else class="chat-rename" @submit.prevent="confirmRename">
-                  <input v-model="editingName" class="rename-input" :maxlength="24" placeholder="会话名（1~24 字）" @keydown.esc.prevent="cancelRename" />
-                  <button type="submit" class="icon-btn" title="保存" :disabled="renaming"><svg viewBox="0 0 24 24" width="13" height="13"><path d="M5 12l5 5L20 7" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-                  <button type="button" class="icon-btn" title="取消" @click="cancelRename"><X :size="13" /></button>
-                </form>
-              </template>
-              <span v-else class="tc">（全局）</span>
-              <span class="mem-time">{{ fmtTime(m.last_hit_at) }}</span>
-              <button class="icon-btn danger" title="删除" @click="remove(m)"><X :size="13" /></button>
-            </div>
+            <!-- UI-3f §4.3：铅笔 → 行内 textarea（字数 0/500，>500 禁保存）；受保护徽标 + 解除保护 -->
+            <template v-if="editingId === m.id">
+              <textarea
+                v-model="editText"
+                class="mem-edit"
+                rows="2"
+                :maxlength="500"
+                @keydown.esc.prevent="cancelEdit"
+              />
+              <div class="mem-edit-bar">
+                <span class="mem-edit-count" :class="{ over: editLen > 500 }">{{ editLen }} / 500</span>
+                <button class="btn btn-link" :disabled="editSaving || !editValid" @click="saveEdit()">保存</button>
+                <button class="btn btn-link" @click="cancelEdit()">取消</button>
+              </div>
+            </template>
+            <template v-else>
+              <p class="mem-text">{{ m.content }}</p>
+              <div class="mem-meta">
+                <template v-if="m.chat_id">
+                  <!-- UI-3e C1 4.5：会话 chip + 铅笔 → 行内改名 -->
+                  <span v-if="editingChat !== m.chat_id" class="chat-chip" :title="m.chat_id">{{ chatName(m.chat_id) }}<button class="icon-btn" title="重命名会话" @click="startRename(m.chat_id)"><Pencil :size="11" /></button></span>
+                  <form v-else class="chat-rename" @submit.prevent="confirmRename">
+                    <input v-model="editingName" class="rename-input" :maxlength="24" placeholder="会话名（1~24 字）" @keydown.esc.prevent="cancelRename" />
+                    <button type="submit" class="icon-btn" title="保存" :disabled="renaming"><svg viewBox="0 0 24 24" width="13" height="13"><path d="M5 12l5 5L20 7" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+                    <button type="button" class="icon-btn" title="取消" @click="cancelRename"><X :size="13" /></button>
+                  </form>
+                </template>
+                <span v-else class="tc">（全局）</span>
+                <span v-if="protectedIds.has(m.id)" class="protect-badge" title="已加入做梦保护：不参与 LLM 自动整理">
+                  受保护
+                </span>
+                <button v-if="protectedIds.has(m.id)" class="icon-btn" title="解除保护（该条重新进入做梦候选）" @click="unprotect(m.id)">
+                  <svg viewBox="0 0 24 24" width="13" height="13"><path d="M5 11V7a7 7 0 0 1 14 0v4M5 11h14v8H5zM12 11v3" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <button class="icon-btn" title="编辑" @click="startEdit(m)"><Pencil :size="13" /></button>
+                <span class="mem-time">{{ fmtTime(m.last_hit_at) }}</span>
+                <button class="icon-btn danger" title="删除" @click="remove(m)"><X :size="13" /></button>
+              </div>
+            </template>
           </article>
         </div>
         <EmptyState v-else-if="!loading" :icon="Brain" title="还没有记忆" description="对话中值得记住的事实会自动出现在这里，也可以在上方手动添加" />
@@ -513,6 +596,35 @@ onBeforeUnmount(() => dreamPoller.stop())
   font: var(--font-11) var(--font-mono);
 }
 .rename-input:focus { outline: none; box-shadow: 0 0 0 3px var(--acc-soft); }
+/* UI-3f §4.3：行内编辑（textarea + 字数 0/500）+ 做梦保护徽标 */
+.mem-edit {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--acc);
+  background: rgba(0, 0, 0, 0.3);
+  color: var(--text-1);
+  font: var(--font-12) var(--font-mono);
+  line-height: 1.5;
+  resize: vertical;
+}
+.mem-edit:focus { outline: none; box-shadow: 0 0 0 3px var(--acc-soft); }
+.mem-edit-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+}
+.mem-edit-count { font: var(--font-11) var(--font-mono); color: var(--text-3); }
+.mem-edit-count.over { color: var(--danger); }
+.protect-badge {
+  font-size: var(--font-11);
+  padding: 1px 7px;
+  border-radius: var(--r-pill, 10px);
+  color: var(--warn);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  background: rgba(251, 191, 36, 0.08);
+}
 .more-row { margin-top: 12px; text-align: center; }
 .hint { font-size: var(--font-13); color: var(--text-2); line-height: 1.6; }
 .row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 14px 0; }

@@ -19,6 +19,7 @@ import GroupAdminView from './views/GroupAdminView.vue'
 import ImageView from './views/ImageView.vue'
 import ToolsView from './views/ToolsView.vue'
 import TextsView from './views/TextsView.vue'
+import ChatlogView from './views/ChatlogView.vue'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -45,6 +46,8 @@ export const router = createRouter({
     { path: '/platform/bili', component: BiliView },
     { path: '/platform/groupadmin', component: GroupAdminView },
     { path: '/platform/tools', component: ToolsView },
+    // UI-3f §3.2：对话记录页（观测组；会话列表 + 当日时间线 + 加载更早游标）
+    { path: '/platform/chatlog', component: ChatlogView },
     // 系统
     { path: '/system/connection', component: ConnectionView },
     { path: '/system/model', component: ModelView },

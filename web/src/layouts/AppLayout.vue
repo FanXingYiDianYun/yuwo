@@ -99,6 +99,7 @@ const nav: NavGroup[] = [
   { label: '观测', items: [
     { label: '仪表盘', to: '/platform/dashboard', icon: Activity },
     { label: '调试对话', to: '/platform/debug', icon: Bug },
+    { label: '对话记录', to: '/platform/chatlog', icon: ScrollText },
     { label: '日志', to: '/system/logs', icon: ScrollText },
     { label: '访问权限', to: '/system/access', icon: KeyRound },
     { label: '安全', to: '/system/safety', icon: ShieldCheck },

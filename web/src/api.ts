@@ -406,6 +406,26 @@ export function deleteMemory(id: number): Promise<{ ok: boolean }> {
   return request<{ ok: boolean }>(`/memory/${id}`, { method: 'DELETE' })
 }
 
+// ---------- UI-3f §4：记忆编辑 + 做梦保护 ----------
+
+// §4.1：行内编辑写回（清洗后入库；后端自动加入 dream 保护名单）
+export function updateMemoryItem(id: number, content: string): Promise<{ ok: boolean; id: number }> {
+  return request<{ ok: boolean; id: number }>('/memory/item', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, content }),
+  })
+}
+
+// §4.2：做梦保护名单（GET 全量 / DELETE 单项解除）
+export function getMemoryProtected(): Promise<{ ids: number[] }> {
+  return request<{ ids: number[] }>('/memory/protect')
+}
+
+export function deleteMemoryProtect(id: number): Promise<{ ok: boolean; removed: boolean }> {
+  return request<{ ok: boolean; removed: boolean }>(`/memory/protect/${id}`, { method: 'DELETE' })
+}
+
 export interface MoodState {
   valence: number
   energy: number
@@ -452,9 +472,13 @@ export interface ChatlogQueryResult {
   rows: Array<Record<string, unknown>>
 }
 
-export function getChatlog(date: string, limit?: number): Promise<ChatlogQueryResult> {
-  const q = limit ? `&limit=${limit}` : ''
-  return request<ChatlogQueryResult>(`/chatlog?date=${encodeURIComponent(date)}${q}`)
+// UI-3f §3.1：chat_id 精确过滤 + offset 尾部游标（offset=0 省略 ≡ 原行为；加载更早 = offset += limit）。
+export function getChatlog(date: string, limit?: number, chatId?: string, offset?: number): Promise<ChatlogQueryResult> {
+  const params = new URLSearchParams({ date: encodeURIComponent(date) })
+  if (limit !== undefined) params.set('limit', String(limit))
+  if (chatId !== undefined && chatId !== '') params.set('chat_id', chatId)
+  if (offset !== undefined && offset > 0) params.set('offset', String(offset))
+  return request<ChatlogQueryResult>(`/chatlog?${params}`)
 }
 
 export function testVoice(text: string, style?: string): Promise<{ ok: boolean; bytes?: number; error?: string }> {
