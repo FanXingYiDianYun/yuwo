@@ -47,6 +47,9 @@ const streamLoaded = ref(false)
 // 抽屉编辑态
 const editing = ref<Provider | null>(null)
 const editDirty = ref(false)
+// UI-3g Z2：记录开抽屉时的原始 id——ID 可被改名，合并必须按原始 id 定位原条目
+// （旧实现按编辑后的 e.id 回查：新增后改名 → 查不到 → 整条编辑内容被静默丢弃，kv 残留空壳）
+const editOrigId = ref('')
 
 function touch() { dirty.value = true }
 
@@ -81,7 +84,16 @@ async function toggleStream(v: boolean) {
 
 function openEdit(p: Provider) {
   editing.value = JSON.parse(JSON.stringify(p)) as Provider
+  editOrigId.value = p.id
   editDirty.value = false
+}
+// UI-3g Z2：新增草稿不进列表（旧实现在 addProvider 就写空壳进列表 → 抽屉未应用/改名后空壳残留 → 全量保存写脏 kv）
+function addProvider() {
+  const id = `provider-${providers.value.length + 1}-${Date.now() % 10000}`
+  const np = { id, name: '新供应商', base_url: '', api_key: '', context_window: 0, vision: false, supports_image_gen: false, supports_tts: false } as Provider
+  editing.value = np
+  editOrigId.value = ''
+  editDirty.value = true
 }
 function setEditFlag(key: 'vision' | 'supports_image_gen' | 'supports_tts', v: boolean) {
   if (!editing.value) return
@@ -91,25 +103,29 @@ function setEditFlag(key: 'vision' | 'supports_image_gen' | 'supports_tts', v: b
 function applyEdit() {
   const e = editing.value
   if (!e) return
-  const i = providers.value.findIndex((x) => x.id === e.id)
+  // 改名撞其他供应商 id 时拒绝（整表 POST 出现重复 id 会互相覆盖）
+  if (providers.value.some((x) => x.id === e.id && x.id !== editOrigId.value)) {
+    toast(`ID 已存在：${e.id}（不可与其他供应商相同）`, false)
+    return
+  }
+  const i = providers.value.findIndex((x) => x.id === editOrigId.value)
   if (i >= 0) providers.value[i] = JSON.parse(JSON.stringify(e))
+  else providers.value.push(JSON.parse(JSON.stringify(e)))
+  editDirty.value = false
   touch()
   closeEdit()
 }
-function closeEdit() { editing.value = null }
+function closeEdit() {
+  // UI-3g Z2：取消/遮罩/Esc 关闭仅丢弃草稿。新增草稿本就不在列表（addProvider 不写列表）；
+  // 编辑既有供应商时未应用的改动随关闭丢弃（与「取消」语义一致，不自动合并以免误写）。
+  editing.value = null
+  editDirty.value = false
+}
 
 function setModels(p: Provider, e: Event) {
   const raw = (e.target as HTMLInputElement).value
   p.models = raw.split(/[，,]/).map((x) => x.trim()).filter((x) => x !== '')
   editDirty.value = true
-}
-
-async function addProvider() {
-  const id = `provider-${providers.value.length + 1}-${Date.now() % 10000}`
-  const np = { id, name: '新供应商', base_url: '', api_key: '', context_window: 0, vision: false, supports_image_gen: false, supports_tts: false } as Provider
-  providers.value = [...providers.value, np]
-  touch()
-  openEdit(np)
 }
 
 async function removeProvider(idx: number) {
