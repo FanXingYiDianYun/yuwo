@@ -17,6 +17,8 @@ import UiSelect from '../components/UiSelect.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import { usePolling } from '../composables/usePolling'
 import { useChatName } from '../composables/useChatName'
+import RecordPanel from '../components/RecordPanel.vue'
+import type { RPColumn, RPFilter } from '../components/RecordPanel.vue'
 
 // UI-3e C1 4.4：记忆来源 chip 显示会话别名（未命中并集时回退默认口径，同后端）
 const { chatName, refresh: refreshChats } = useChatName()
@@ -271,7 +273,6 @@ function fmtTime(ts: number): string {
 const dreamStatus = ref<DreamStatus | null>(null)
 const dreamLog = ref<DreamLogRow[]>([])
 const dreaming = ref(false)
-const logExpanded = ref(false)
 
 const DREAM_STATUS: Record<string, { label: string; cls: string }> = {
   done: { label: '已完成', cls: 'chip-ok' },
@@ -290,14 +291,30 @@ function lastDreamText(s: DreamStatus | null): string {
   return '超过一年'
 }
 
-// UI-3f §5.4 E.3：梦日志默认 15 行；skipped/超限行折叠「另有 N 次」
-const LOG_ROWS = 15
-const visibleLog = computed(() => {
-  if (logExpanded.value) return dreamLog.value
-  const rows = dreamLog.value.filter((r) => r.status !== 'skipped')
-  return rows.slice(0, LOG_ROWS)
+// UI-3g W3：梦日志接入 RecordPanel（近 30 次 → 摘要 ≤3 行 + 展开 20 行/页 + 搜索 + 状态过滤 + 抽屉全文）
+const dreamLogRows = computed(() => dreamLog.value.map((r) => ({ ...r })))
+const dreamColumns: RPColumn[] = [
+  { key: 'created_at', label: '时间', fmt: (_r, v) => fmtTime(Number(v)) },
+  { key: 'chat_id', label: '会话', mono: true, fmt: (_r, v) => (v ? chatName(String(v)) : '（全局）') },
+  { key: 'status', label: '状态', fmt: (_r, v) => DREAM_STATUS[String(v)]?.label ?? String(v), dangerWhen: (r) => r.status === 'rejected' || r.status === 'error' },
+  { key: 'kept', label: '保留' },
+  { key: 'merged', label: '合并' },
+  { key: 'dropped', label: '删除' },
+  { key: 'detail', label: '摘要' },
+]
+const dreamFilters = computed<RPFilter[]>(() => {
+  const vals = [...new Set(dreamLog.value.map((r) => DREAM_STATUS[r.status]?.label ?? r.status))]
+  const statusOf = [...new Set(dreamLog.value.map((r) => r.status))]
+  if (!vals.length) return []
+  return [{
+    key: 'status', label: '状态',
+    options: statusOf.map((s) => ({ label: DREAM_STATUS[s]?.label ?? s, value: s })),
+  }]
 })
-const hiddenCount = computed(() => dreamLog.value.length - visibleLog.value.length)
+const dreamSummary = computed(() => [
+  `近 ${dreamLog.value.length} 次做梦（默认显示非节流跳过的最近记录）`,
+  `备份 ${dreamStatus.value?.backups.length ?? 0} 份 · 上次整理 ${lastDreamText(dreamStatus.value)}`,
+])
 
 async function loadDream() {
   try {
@@ -477,34 +494,19 @@ onBeforeUnmount(() => dreamPoller.stop())
         </div>
         <div class="hint">整理前自动备份最近 5 份，LLM 输出经三重校验（覆盖完整/删减限比/失败回滚），任何校验不过该组保持原状。</div>
       </section>
-      <!-- 梦日志卡 -->
+      <!-- 梦日志卡（W3 RecordPanel：摘要 → 展开 20 行/页 + 搜索 + 状态过滤 + 抽屉全文） -->
       <section class="card reveal d2">
-        <div class="card-title-row">
-          <div class="card-title">梦日志（近 30 次，默认 {{ LOG_ROWS }} 行）</div>
-          <button v-if="hiddenCount > 0" class="btn btn-link" @click="logExpanded = !logExpanded">
-            {{ logExpanded ? '收起' : `另有 ${hiddenCount} 次（含节流跳过），展开全量` }}
-          </button>
-        </div>
-        <table v-if="visibleLog.length" class="dream-table">
-          <thead>
-            <tr>
-              <th class="th">时间</th><th class="th">会话</th><th class="th">状态</th>
-              <th class="th">保留</th><th class="th">合并</th><th class="th">删除</th><th class="th">摘要</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(row, i) in visibleLog" :key="row.id" class="tbl-row" :style="{ '--i': i }">
-              <td class="td num">{{ fmtTime(row.created_at) }}</td>
-              <td class="td mono">{{ row.chat_id || '（全局）' }}</td>
-              <td class="td"><span class="chip" :class="DREAM_STATUS[row.status]?.cls ?? 'chip-muted'">{{ DREAM_STATUS[row.status]?.label ?? row.status }}</span></td>
-              <td class="td num">{{ row.kept }}</td>
-              <td class="td num">{{ row.merged }}</td>
-              <td class="td num">{{ row.dropped }}</td>
-              <td class="td detail" :title="row.detail">{{ row.detail || '—' }}</td>
-            </tr>
-          </tbody>
-        </table>
-        <div v-else class="hint">暂无梦日志记录。</div>
+        <RecordPanel
+          title="梦日志（近 30 次）"
+          :rows="dreamLogRows"
+          :columns="dreamColumns"
+          :filters="dreamFilters"
+          :total="dreamLog.length"
+          :summary-lines="dreamSummary"
+          long-key="detail"
+          drawer-title="梦日志"
+          empty-text="暂无梦日志记录。"
+        />
       </section>
     </div>
 

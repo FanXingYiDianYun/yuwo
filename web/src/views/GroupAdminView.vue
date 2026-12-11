@@ -2,7 +2,7 @@
 // UI-3f §5.4 E.3：群管页三签收纳（开关与处罚 / 安静时段 / 关键词规则）+ 违规记录末卡（默认 20 行 + 加载更多）。
 // 现 21 控件挤满屏 → 标签页单签 ≤6 控件；首屏 2 主卡（配置签 + 违规记录表）。违规记录会话列接 useChatName 别名。
 import { computed, onMounted, ref } from 'vue'
-import { MessageSquare, Shield } from 'lucide-vue-next'
+import { MessageSquare } from 'lucide-vue-next'
 import {
   addKeyword,
   deleteKeyword,
@@ -20,6 +20,8 @@ import FormField from '../components/FormField.vue'
 import EmptyState from '../components/EmptyState.vue'
 import UiSelect from '../components/UiSelect.vue'
 import UiTime from '../components/UiTime.vue'
+import RecordPanel from '../components/RecordPanel.vue'
+import type { RPColumn, RPFilter } from '../components/RecordPanel.vue'
 import { useChatName } from '../composables/useChatName'
 
 // 违规记录会话列接别名（UI-3e 显示点；记忆页/对话记录页同源）
@@ -67,12 +69,29 @@ const newPattern = ref('')
 const newReply = ref('')
 const newValid = computed(() => newPattern.value.trim().length > 0 && newReply.value.trim().length > 0)
 
-// ---------- 末卡：违规记录（默认 20 行 + 加载更多） ----------
+// ---------- 末卡：违规记录（W3 RecordPanel：默认摘要 → 展开 20 行/页 + 搜索 + 处理过滤 + 行详情抽屉） ----------
 const violations = ref<ViolationEntry[]>([])
 const violationsTotal = ref(0)
-const violationsOffset = ref(0)
 const violationsLoading = ref(true)
-const VIOLATION_PAGE = 20
+
+// UI-3g W3：违规记录接入 RecordPanel（一次取最近 200 条全量；后端 limit 上限 200）
+const violationRows = computed(() => violations.value.map((v) => ({ ...v })))
+const violationColumns: RPColumn[] = [
+  { key: 'acted_at', label: '时间', fmt: (_r, v) => fmtTime(Number(v)) },
+  { key: 'chat_id', label: '会话', mono: true, fmt: (_r, v) => chatName(String(v)) },
+  { key: 'sender', label: '成员', mono: true },
+  { key: 'matched', label: '命中词' },
+  { key: 'action', label: '处理', fmt: (_r, v) => actionLabel(String(v)), dangerWhen: (r) => r.action !== 'remind' },
+]
+const violationFilters = computed<RPFilter[]>(() => {
+  const vals = [...new Set(violations.value.map((v) => v.action))].filter(Boolean)
+  if (!vals.length) return []
+  return [{ key: 'action', label: '处理', options: vals.map((a) => ({ label: actionLabel(a), value: a })) }]
+})
+const violationSummary = computed(() => [
+  `共 ${violationsTotal.value} 条违规记录（默认显示最近 200 条）`,
+  '违禁词命中后会出现在这里；禁言/提醒处理随处罚方式生效。',
+])
 
 // 标签页（缺省签 1）
 type Tab = 'punish' | 'quiet' | 'keyword'
@@ -111,7 +130,7 @@ async function load() {
     loaded.value = true
   } catch { /* toast 已提示 */ }
   await loadRules(true)
-  await loadViolations(true)
+  await loadViolations()
 }
 
 async function toggleEnabled(v: boolean) {
@@ -211,14 +230,13 @@ async function removeRule(rule: KeywordRule) {
 }
 
 // 违规记录：默认 20 行 + 加载更多（每次 +20）
-async function loadViolations(reset = false) {
+// UI-3g W3：取最近 200 条全量（后端 limit 上限 200），本地分页/搜索/过滤由 RecordPanel 承担
+async function loadViolations() {
   violationsLoading.value = true
   try {
-    const off = reset ? 0 : violationsOffset.value
-    const r = await getViolations(VIOLATION_PAGE, off)
+    const r = await getViolations(200, 0)
     violationsTotal.value = r.total
-    violations.value = reset ? r.items : [...violations.value, ...r.items]
-    violationsOffset.value = off + r.items.length
+    violations.value = r.items
   } catch { /* toast 已提示 */ } finally {
     violationsLoading.value = false
   }
@@ -338,32 +356,21 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 末卡：违规记录表（默认 20 行 + 加载更多；会话列接别名） -->
+    <!-- 末卡：违规记录（W3 RecordPanel：默认摘要 → 展开 20 行/页 + 搜索 + 处理过滤 + 行详情抽屉） -->
     <div class="card reveal d2">
-      <div class="card-title">违规记录</div>
-      <table v-if="violations.length" class="table">
-        <thead>
-          <tr><th class="th">时间</th><th class="th">会话</th><th class="th">成员</th><th class="th">命中词</th><th class="th">处理</th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="v in violations" :key="v.id">
-            <td class="td">{{ fmtTime(v.acted_at) }}</td>
-            <td class="td mono" :title="v.chat_id">{{ chatName(v.chat_id) }}</td>
-            <td class="td mono">{{ v.sender }}</td>
-            <td class="td">{{ v.matched }}</td>
-            <td class="td" :class="{ 'action-bad': v.action !== 'remind' }">{{ actionLabel(v.action) }}</td>
-          </tr>
-        </tbody>
-      </table>
-      <EmptyState
-        v-else-if="!violationsLoading"
-        :icon="Shield"
-        title="没有违规记录"
-        description="违禁词命中后会出现在这里"
-      />
-      <div v-if="violations.length < violationsTotal" class="more-row">
-        <button class="btn btn-secondary" :disabled="violationsLoading" @click="loadViolations()">加载更多</button>
+      <div class="card-title-row">
+        <div class="card-title title-no-mb">违规记录</div>
+        <button class="btn btn-secondary" :disabled="violationsLoading" @click="loadViolations()">刷新</button>
       </div>
+      <RecordPanel
+        :rows="violationRows"
+        :columns="violationColumns"
+        :filters="violationFilters"
+        :total="violationsTotal"
+        :summary-lines="violationSummary"
+        drawer-title="违规记录"
+        empty-text="没有违规记录"
+      />
     </div>
   </div>
 </template>

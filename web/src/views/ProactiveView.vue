@@ -6,7 +6,8 @@ import FormField from '../components/FormField.vue'
 import EmptyState from '../components/EmptyState.vue'
 import { useChatName } from '../composables/useChatName'
 import UiSelect from '../components/UiSelect.vue'
-import AppDrawer from '../components/AppDrawer.vue'
+import RecordPanel from '../components/RecordPanel.vue'
+import type { RPColumn, RPFilter } from '../components/RecordPanel.vue'
 
 const chatId = ref('')
 const content = ref('')
@@ -19,13 +20,26 @@ const quotaChat = ref('')
 
 const logItems = ref<ProactiveEntry[]>([])
 const logTotal = ref(0)
-const logOffset = ref(0)
 const logLoading = ref(false)
-// UI-3f §5.4 E.3：默认 15 条 + 加载更多；内容点击 → 抽屉全文
-const LOG_PAGE = 15
-const drawerRow = ref<ProactiveEntry | null>(null)
-const openRow = (it: ProactiveEntry) => { drawerRow.value = it }
-const brief = (s: string) => (s.length > 24 ? s.slice(0, 24) + '…' : s)
+// UI-3g W3：发送记录接入 RecordPanel——一次取最近 200 条全量，本地 20 行/页 + 搜索 + 状态过滤 + 行详情抽屉
+const logRows = computed(() => logItems.value.map((r) => ({ ...r })))
+const statusLabel = (s: string) => STATUS_MAP[s]?.label ?? s
+const statusDanger = (s: string) => s === 'failed' || s === 'rejected_quota'
+const logColumns: RPColumn[] = [
+  { key: 'sent_at', label: '时间', fmt: (_r, v) => fmtTime(Number(v)) },
+  { key: 'chat_id', label: '会话', mono: true, fmt: (_r, v) => sessionLabel(String(v)) },
+  { key: 'status', label: '状态', fmt: (_r, v) => statusLabel(String(v)), dangerWhen: (r) => statusDanger(String(r.status)) },
+  { key: 'content', label: '内容' },
+]
+const logFilters = computed<RPFilter[]>(() => {
+  const vals = [...new Set(logItems.value.map((r) => r.status))].filter(Boolean)
+  if (!vals.length) return []
+  return [{ key: 'status', label: '状态', options: vals.map((v) => ({ label: statusLabel(v), value: v })) }]
+})
+const logSummary = computed(() => [
+  `共 ${logTotal.value} 条主动消息记录`,
+  trialOn.value ? '试运行开启中：发送仅记录不实际发出' : '试运行关闭：真实发送',
+])
 
 // UI-3e C1 4.4：目标会话选择（/api/chats 并集别名 + 自定义 ID）
 const { chats, refresh: refreshChats } = useChatName()
@@ -75,14 +89,13 @@ async function refreshQuota() {
   } catch { /* toast 已提示 */ }
 }
 
-async function loadLog(reset = false) {
+// UI-3g W3：取最近 200 条全量（后端 limit 上限 200），本地分页/搜索/过滤由 RecordPanel 承担
+async function loadLog() {
   logLoading.value = true
   try {
-    const off = reset ? 0 : logOffset.value
-    const r = await getProactiveLog(LOG_PAGE, off)
+    const r = await getProactiveLog(200, 0)
     logTotal.value = r.total
-    logItems.value = reset ? r.items : [...logItems.value, ...r.items]
-    logOffset.value = off + r.items.length
+    logItems.value = r.items
   } catch { /* toast 已提示 */ } finally {
     logLoading.value = false
   }
@@ -104,7 +117,7 @@ async function send() {
   } catch { /* toast 已提示 */ } finally {
     sending.value = false
     await refreshQuota()
-    await loadLog(true)
+    await loadLog()
   }
 }
 
@@ -120,7 +133,7 @@ onMounted(async () => {
     trialOn.value = st.trial_mode
   } catch { /* toast 已提示 */ }
   refreshChats()
-  await loadLog(true)
+  await loadLog()
 })
 </script>
 
@@ -160,54 +173,23 @@ onMounted(async () => {
     <div class="card reveal d2">
       <div class="card-title-row">
         <div class="card-title">发送记录</div>
-        <button class="btn btn-secondary small" :disabled="logLoading" @click="loadLog(true)">刷新</button>
+        <button class="btn btn-secondary small" :disabled="logLoading" @click="loadLog()">刷新</button>
       </div>
 
-      <table v-if="logItems.length" class="table">
-        <thead>
-          <tr><th class="th">时间</th><th class="th">会话</th><th class="th">内容</th><th class="th">状态</th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="it in logItems" :key="it.id" class="log-row" @click="openRow(it)">
-            <td class="td nowrap">{{ fmtTime(it.sent_at) }}</td>
-            <td class="td mono" :title="it.chat_id">{{ sessionLabel(it.chat_id) }}</td>
-            <td class="td brief">{{ brief(it.content) }}</td>
-            <td class="td">
-              <span class="chip" :class="STATUS_MAP[it.status]?.cls ?? 'chip-muted'">
-                {{ STATUS_MAP[it.status]?.label ?? it.status }}
-              </span>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-
-      <EmptyState
-        v-else-if="!logLoading"
-        :icon="Send"
-        title="还没有主动发送记录"
-        description="在上方发送第一条主动消息后会出现在这里"
+      <!-- UI-3g W3：发送记录接入 RecordPanel（摘要→展开 20 行/页 + 搜索 + 状态过滤 + 行详情抽屉全文） -->
+      <EmptyState v-if="!logItems.length && !logLoading" :icon="Send" title="还没有主动发送记录" description="在上方发送第一条主动消息后会出现在这里" />
+      <RecordPanel
+        v-else
+        title="发送记录"
+        :rows="logRows"
+        :columns="logColumns"
+        :filters="logFilters"
+        :total="logTotal"
+        :summary-lines="logSummary"
+        long-key="content"
+        drawer-title="主动消息"
+        empty-text="在上方发送第一条主动消息后会出现在这里"
       />
-
-      <div v-if="logItems.length < logTotal" class="more-row">
-        <button class="btn btn-secondary" :disabled="logLoading" @click="loadLog()">加载更多</button>
-      </div>
-
-      <AppDrawer :open="!!drawerRow" @close="drawerRow = null">
-        <template v-if="drawerRow">
-          <div class="drawer-title">主动消息 · #{{ drawerRow.id }}</div>
-          <dl class="drawer-kv">
-            <dt>时间</dt><dd>{{ fmtTime(drawerRow.sent_at) }}</dd>
-            <dt>会话</dt><dd class="mono">{{ sessionLabel(drawerRow.chat_id) }}</dd>
-            <dt>状态</dt>
-            <dd>
-              <span class="chip" :class="STATUS_MAP[drawerRow.status]?.cls ?? 'chip-muted'">
-                {{ STATUS_MAP[drawerRow.status]?.label ?? drawerRow.status }}
-              </span>
-            </dd>
-          </dl>
-          <pre class="drawer-full mono">{{ drawerRow.content }}</pre>
-        </template>
-      </AppDrawer>
     </div>
 
     <div class="card reveal d3">
