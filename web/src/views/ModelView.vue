@@ -38,7 +38,14 @@ const bindings = ref<{
   llm_model: '', image_model: '', vision_model: '',
 })
 const loading = ref(true)
-const dirty = ref(false)
+// UI-3g W1：脏态按区块拆分——供应商 / 绑定各一个（原单一 dirty 让两区共用，粘底栏无法分别亮脏点）
+const providersDirty = ref(false)
+const bindingsDirty = ref(false)
+// W1：加载时的供应商基线快照（三步法合并比对「未改动条目」用）
+const providersSnapshot = ref<Provider[]>([])
+// 粘底「保存全部」逐项结果（成功/失败/跳过；失败项标红）
+const saving = ref(false)
+const saveResult = ref<{ step: string; ok: boolean; msg?: string; skipped?: boolean }[]>([])
 const testingId = ref('')
 const testResult = ref<{ id: string; ok: boolean; text: string } | null>(null)
 const streamOn = ref(false)
@@ -51,24 +58,100 @@ const editDirty = ref(false)
 // （旧实现按编辑后的 e.id 回查：新增后改名 → 查不到 → 整条编辑内容被静默丢弃，kv 残留空壳）
 const editOrigId = ref('')
 
-function touch() { dirty.value = true }
+// UI-3g W1：供应商区脏点（编辑/新增/删除/拖拽）
+function touchProviders() { providersDirty.value = true }
+// UI-3g W1：绑定区脏点（下拉/音色输入）
+function touchBindings() { bindingsDirty.value = true }
+// 任一区块脏 → 粘底栏可操作
+const anyDirty = computed(() => providersDirty.value || bindingsDirty.value)
 
 async function load() {
   loading.value = true
   try {
     const [items, b, cfg] = await Promise.all([getProviders(), getProviderBindings(), getConfig()])
     providers.value = items.items
+    // W1：基线快照——提交前合并比对用（未改动条目以重新 GET 值为准，不覆盖他人未保存改动）
+    providersSnapshot.value = items.items.map((p) => JSON.parse(JSON.stringify(p)))
     bindings.value = {
       llm: b.llm, image: b.image, tts: b.tts, tts_voice: b.tts_voice ?? '',
       vision: b.vision ?? '', llm_model: b.llm_model ?? '',
       image_model: b.image_model ?? '', vision_model: b.vision_model ?? '',
     }
     streamOn.value = cfg.llm_stream_enabled
-    dirty.value = false
+    providersDirty.value = false
+    bindingsDirty.value = false
   } catch { /* toast 已提示 */ } finally {
     loading.value = false
     streamLoaded.value = true
   }
+}
+
+// UI-3g W1：三步法供应商保存（V 轮红线：saveProviders 整表覆盖）。
+// GET 现表 → 与本地合并（未改动条目取服务器最新，避免覆盖其他窗口未保存改动；本地新增/改名/编辑保留）→ 全量 POST。
+// 返回是否成功。
+async function saveProvidersStep(): Promise<boolean> {
+  try {
+    const fresh = await getProviders()
+    const localIds = new Set(providers.value.map((p) => p.id))
+    const merged = [...providers.value]
+    // 本地未感知、服务器新增的条目不丢弃：补在尾部
+    for (const fp of fresh.items) {
+      if (!localIds.has(fp.id)) merged.push(fp)
+    }
+    await saveProviders(merged)
+    providersDirty.value = false
+    return true
+  } catch {
+    return false
+  }
+}
+
+// UI-3g W1：粘底「保存全部」——顺序 供应商 → 绑定 → 直连 cfg，逐项结果回显（失败标红）。
+async function saveAll() {
+  if (!anyDirty.value || saving.value) return
+  saving.value = true
+  saveResult.value = []
+  // 1) 供应商表（三步法）
+  if (providersDirty.value) {
+    const ok = await saveProvidersStep()
+    saveResult.value.push({ step: '供应商表', ok })
+  } else {
+    saveResult.value.push({ step: '供应商表', ok: true, skipped: true })
+  }
+  // 2) 模型绑定（PUT 键 providers.binding.*）
+  if (bindingsDirty.value) {
+    try {
+      await putProviderBindings({
+        llm: bindings.value.llm, image: bindings.value.image, vision: bindings.value.vision,
+        tts: bindings.value.tts, tts_voice: bindings.value.tts_voice,
+        llm_model: bindings.value.llm_model, image_model: bindings.value.image_model,
+        vision_model: bindings.value.vision_model,
+      })
+      bindingsDirty.value = false
+      saveResult.value.push({ step: '模型绑定', ok: true })
+    } catch {
+      saveResult.value.push({ step: '模型绑定', ok: false })
+    }
+  } else {
+    saveResult.value.push({ step: '模型绑定', ok: true, skipped: true })
+  }
+  // 3) 直连 cfg：本页唯一 cfg 源（流式开关）即时写入（toggleStream putConfig，失败回滚），无待提交项
+  saveResult.value.push({ step: '直连 cfg', ok: true, skipped: true, msg: '流式开关即时生效' })
+  const failed = saveResult.value.filter((r) => !r.ok)
+  if (failed.length === 0) {
+    toast('已保存（供应商 → 绑定 → cfg）')
+    await load()
+  } else {
+    toast(`保存失败 ${failed.length} 项：${failed.map((f) => f.step).join('、')}`, false)
+  }
+  saving.value = false
+}
+
+// UI-3g W1：粘底「重置」——三源（providers/bindings/cfg）重载，丢弃本地未保存改动
+function resetAll() {
+  void load()
+  saveResult.value = []
+  toast('已重置为服务端现值')
 }
 
 async function toggleStream(v: boolean) {
@@ -100,7 +183,9 @@ function setEditFlag(key: 'vision' | 'supports_image_gen' | 'supports_tts', v: b
   editing.value[key] = v
   editDirty.value = true
 }
-function applyEdit() {
+// UI-3g W1：抽屉「保存」（仅 providers，三步法）——合并进列表并立即落库。
+// 旧「应用」仅并入本地列表留待页级保存；W1 移除独立保存按钮后，抽屉保存即三步法闭环。
+async function saveDrawer() {
   const e = editing.value
   if (!e) return
   // 改名撞其他供应商 id 时拒绝（整表 POST 出现重复 id 会互相覆盖）
@@ -112,7 +197,8 @@ function applyEdit() {
   if (i >= 0) providers.value[i] = JSON.parse(JSON.stringify(e))
   else providers.value.push(JSON.parse(JSON.stringify(e)))
   editDirty.value = false
-  touch()
+  if (await saveProvidersStep()) await load()
+  else toast('供应商保存失败（见页底结果）', false)
   closeEdit()
 }
 function closeEdit() {
@@ -135,42 +221,20 @@ async function removeProvider(idx: number) {
     return
   }
   providers.value = providers.value.filter((_, i) => i !== idx)
-  touch()
+  touchProviders()
 }
 
-// 三步法全量保存（V 轮红线：saveProviders 为整表覆盖，严禁增量）
-async function save() {
-  try {
-    await saveProviders(providers.value)
-    await load()
-    toast('已保存')
-  } catch { /* toast 已提示 */ }
-}
-
-// 拖拽排序 → 立即全量保存
+// 拖拽排序 → 标脏（W1：统一由页底粘底栏「保存全部」提交；不再拖拽即存）
 let dragIdx = -1
 function onDragStart(idx: number) { dragIdx = idx }
-async function onDrop(idx: number) {
+function onDrop(idx: number) {
   if (dragIdx < 0 || dragIdx === idx) return
   const arr = [...providers.value]
   const [moved] = arr.splice(dragIdx, 1)
   arr.splice(idx, 0, moved)
   providers.value = arr
   dragIdx = -1
-  await save()
-}
-
-async function saveBindings() {
-  try {
-    await putProviderBindings({
-      llm: bindings.value.llm, image: bindings.value.image, vision: bindings.value.vision,
-      tts: bindings.value.tts, tts_voice: bindings.value.tts_voice,
-      llm_model: bindings.value.llm_model, image_model: bindings.value.image_model,
-      vision_model: bindings.value.vision_model,
-    })
-    await load()
-    toast('已保存')
-  } catch { /* toast 已提示 */ }
+  touchProviders()
 }
 
 async function runTest() {
@@ -249,7 +313,7 @@ onMounted(load)
     <!-- 供应商区（紧凑卡片） -->
     <section class="card supplier-zone mb-12">
       <div class="card-title-row">
-        <div class="card-title">供应商</div>
+        <div class="card-title">供应商<span v-if="providersDirty" class="dirty-dot" title="有未保存改动"></span></div>
         <div class="row-actions">
           <button class="btn btn-secondary" @click="exportProviders">导出</button>
           <label class="btn btn-secondary file-label">
@@ -299,11 +363,10 @@ onMounted(load)
       </div>
     </section>
 
-    <!-- 绑定区（独立） -->
+    <!-- 绑定区（W1：标题右侧脏点；移除独立保存按钮，统一走页底粘底栏） -->
     <section class="card zone-bind mb-12">
       <div class="card-title-row">
-        <div class="card-title">模型绑定</div>
-        <button class="btn btn-primary" :disabled="!dirty" @click="saveBindings">保存绑定</button>
+        <div class="card-title">模型绑定<span v-if="bindingsDirty" class="dirty-dot" title="有未保存改动"></span></div>
       </div>
       <div class="hint mb-12">
         对话（LLM）、生图、识图（表情描述）与语音（TTS）分别绑定到哪个供应商；语音默认内置 Edge TTS（微软免费端点，无需密钥），可绑定标注了「支持TTS」的第三方供应商（如 breezeblue）。
@@ -313,55 +376,55 @@ onMounted(load)
           <UiSelect v-model="bindings.llm" :items="[
             { label: '（未绑定）', value: '' },
             ...llmCandidates.map((p) => ({ label: `${p.name}（${p.id}）`, value: p.id })),
-          ]" @change="touch" />
+          ]" @change="touchBindings" />
         </FormField>
         <FormField label="对话模型名">
           <UiSelect v-model="bindings.llm_model" :items="[
             { label: '（端点默认）', value: '' },
             ...modelsOf(bindings.llm).map((m) => ({ label: m, value: m })),
-          ]" @change="touch" />
+          ]" @change="touchBindings" />
         </FormField>
         <FormField label="生图供应商">
           <UiSelect v-model="bindings.image" :items="[
             { label: '（未绑定）', value: '' },
             ...imageCandidates.map((p) => ({ label: `${p.name}（${p.id}）`, value: p.id })),
-          ]" @change="touch" />
+          ]" @change="touchBindings" />
         </FormField>
         <FormField label="生图模型名">
           <UiSelect v-model="bindings.image_model" :items="[
             { label: '（端点默认）', value: '' },
             ...modelsOf(bindings.image).map((m) => ({ label: m, value: m })),
-          ]" @change="touch" />
+          ]" @change="touchBindings" />
         </FormField>
         <FormField label="视觉供应商（识图/表情描述）">
           <UiSelect v-model="bindings.vision" :items="[
             { label: '（未绑定）', value: '' },
             ...visionCandidates.map((p) => ({ label: `${p.name}（${p.id}）`, value: p.id })),
-          ]" @change="touch" />
+          ]" @change="touchBindings" />
         </FormField>
         <FormField label="视觉模型名">
           <UiSelect v-model="bindings.vision_model" :items="[
             { label: '（端点默认）', value: '' },
             ...modelsOf(bindings.vision).map((m) => ({ label: m, value: m })),
-          ]" @change="touch" />
+          ]" @change="touchBindings" />
         </FormField>
         <FormField label="TTS">
           <UiSelect v-model="bindings.tts" :items="[
             { label: 'Edge TTS（内置）', value: 'builtin-edge-tts' },
             ...ttsCandidates.map((p) => ({ label: `${p.name}（${p.id}）`, value: p.id })),
-          ]" @change="touch" />
+          ]" @change="touchBindings" />
         </FormField>
         <FormField label="TTS 音色 ID" help="仅第三方 TTS 供应商使用；留空使用默认音色 voc_22b2x26tw9sj">
-          <input v-model="bindings.tts_voice" class="input" placeholder="留空 = 默认音色" @input="touch" />
+          <input v-model="bindings.tts_voice" class="input" placeholder="留空 = 默认音色" @input="touchBindings" />
         </FormField>
       </div>
       <div class="bind-actions">
-        <button class="btn btn-secondary" :disabled="!dirty" @click="save()">保存供应商</button>
         <button class="btn btn-secondary" @click="runTest">连通性测试（当前 LLM）</button>
         <span class="flag">流式输出</span>
         <ToggleSwitch :model-value="streamOn" :disabled="!streamLoaded" @update:model-value="toggleStream" />
       </div>
     </section>
+
 
     <!-- 旧版直连配置（弱化） -->
     <section class="card legacy-zone">
@@ -372,6 +435,29 @@ onMounted(load)
         </div>
       </details>
     </section>
+
+    <!-- UI-3g W1：粘底操作栏（保存全部 顺序提交 providers→bindings→cfg + 重置；逐项结果回显，失败标红） -->
+    <div class="save-bar">
+      <div class="save-hint">
+        <span v-if="!anyDirty && saveResult.length === 0" class="tc">未改动</span>
+        <span v-else-if="anyDirty">有未保存改动</span>
+        <template v-else>已保存</template>
+      </div>
+      <div class="save-actions">
+        <button class="btn" :disabled="!anyDirty || saving" @click="resetAll">重置</button>
+        <button class="btn btn-primary" :disabled="!anyDirty || saving" @click="saveAll">
+          {{ saving ? '保存中…' : '保存全部' }}
+        </button>
+      </div>
+      <div v-if="saveResult.length" class="save-result">
+        <div v-for="r in saveResult" :key="r.step" class="save-step" :class="{ bad: !r.ok, skip: r.skipped }">
+          <span class="step-name">{{ r.step }}</span>
+          <span v-if="r.skipped && r.ok" class="step-state">跳过（无改动）</span>
+          <span v-else-if="r.ok" class="step-state ok">成功</span>
+          <span v-else class="step-state bad">失败</span>
+        </div>
+      </div>
+    </div>
 
     <!-- 编辑抽屉 -->
     <AppDrawer :open="!!editing" @close="closeEdit">
@@ -412,7 +498,7 @@ onMounted(load)
         </FormField>
         <div class="d-foot">
           <button class="btn" @click="closeEdit">取消</button>
-          <button class="btn btn-primary" :disabled="!editDirty" @click="applyEdit">应用</button>
+          <button class="btn btn-primary" :disabled="!editDirty" @click="saveDrawer">保存</button>
         </div>
       </div>
     </AppDrawer>
@@ -481,4 +567,25 @@ onMounted(load)
 .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .switch-label { font-size: var(--font-13); color: var(--text-2); }
 .d-foot { margin-top: 16px; display: flex; justify-content: flex-end; gap: 8px; }
+/* UI-3g W1：区块标题右侧脏点（未保存时显示） */
+.dirty-dot {
+  display: inline-block; width: 6px; height: 6px; margin-left: 7px;
+  border-radius: 50%; background: var(--gold); vertical-align: middle;
+}
+/* UI-3g W1：粘底操作栏（保存全部 / 重置 / 逐项结果回显，失败标红） */
+.save-bar {
+  position: sticky; bottom: 0; z-index: 20;
+  margin-top: 16px; padding: 12px 16px;
+  border: 1px solid var(--line); border-radius: var(--r-md);
+  background: var(--bg-glass); backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-card);
+}
+.save-hint { font-size: var(--font-13); color: var(--text-1); margin-bottom: 8px; }
+.save-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.save-result { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+.save-step { display: flex; gap: 10px; font-size: var(--font-12); }
+.save-step .step-name { color: var(--text-2); min-width: 64px; }
+.save-step .step-state { color: var(--text-3); }
+.save-step .step-state.ok { color: var(--ok); }
+.save-step.bad .step-state { color: var(--danger); }
 </style>

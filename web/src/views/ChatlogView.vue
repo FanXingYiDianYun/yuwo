@@ -228,6 +228,29 @@ function resetAlias(cid: string) {
   deleteChatAlias(cid).then(() => refreshChats()).catch(() => {})
 }
 
+// UI-3g W2：复制完整 chat_id（剪贴板；无 http 降级 → textarea 兜底），toast「已复制」
+async function copyId(cid: string) {
+  if (!cid) return
+  try {
+    await navigator.clipboard.writeText(cid)
+    toast('已复制')
+  } catch {
+    const ta = document.createElement('textarea')
+    ta.value = cid
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    try { document.execCommand('copy'); toast('已复制') } catch { toast('复制失败', false) }
+    document.body.removeChild(ta)
+  }
+}
+
+// UI-3g W2：行 1 别名（空别名 → 显示 chat_id 原文）
+function aliasOf(c: ChatItem): string {
+  return c.alias ? c.alias : c.chat_id
+}
+
 function onDateChange() {
   loadDay()
 }
@@ -273,25 +296,31 @@ const canLoadMore = computed(() => offset.value + PAGE < total.value)
           :class="{ active: c.chat_id === activeChat }"
           @click="selectChat(c.chat_id)"
         >
-          <div class="chat-row-main">
+          <!-- UI-3g W2 行1：别名(15px/500) + 类型徽标 + 来源徽标 + 当日条数(mono 右对齐) -->
+          <div class="chat-line1">
             <template v-if="renaming === c.chat_id">
               <input v-model="renameValue" class="input rename-input" :maxlength="24" @keyup.enter="confirmRename()" @keyup.esc="renaming = ''" />
             </template>
             <template v-else>
-              <span class="chat-chip">{{ chatName(c.chat_id) }}</span>
-              <span class="src-badge" :class="'src-' + c.source">{{ c.source === 'manual' ? '手动' : c.source === 'auto' ? '自动' : '默认' }}</span>
+              <span class="chat-alias" :title="c.alias ? '自定义别名' : '无别名，显示原始 ID'">{{ aliasOf(c) }}</span>
               <span class="kind-badge">{{ c.kind === 'group' ? '群' : '私' }}</span>
+              <span class="src-badge" :class="'src-' + c.source">{{ c.source === 'manual' ? '手动' : c.source === 'auto' ? '自动' : '默认' }}</span>
             </template>
+            <span class="count ml-auto" :class="{ zero: !(dayCounts.get(c.chat_id) ?? 0) }">
+              {{ dayCounts.get(c.chat_id) ?? 0 }} 条
+            </span>
             <span v-if="renaming === c.chat_id" class="rename-actions">
               <button class="btn btn-link" :disabled="renameSaving" @click.stop="confirmRename()">保存</button>
               <button class="btn btn-link" @click.stop="renaming = ''; renameValue = ''">取消</button>
             </span>
-            <button v-else class="pencil" title="重命名会话（改的是同一会话别名，记忆页铅笔同源）" @click.stop="startRename(c.chat_id)">✎</button>
+            <template v-else>
+              <button class="pencil" title="重命名会话（改的是同一会话别名，记忆页铅笔同源）" @click.stop="startRename(c.chat_id)">✎</button>
+              <button class="pencil copy" title="复制完整会话 ID" @click.stop="copyId(c.chat_id)">⧉</button>
+            </template>
           </div>
-          <div class="chat-row-meta">
-            <span class="count" :class="{ zero: !(dayCounts.get(c.chat_id) ?? 0) }">
-              {{ dayCounts.get(c.chat_id) ?? 0 }} 条
-            </span>
+          <!-- UI-3g W2 行2：完整 chat_id(mono 11px) + 最后时间 -->
+          <div class="chat-line2">
+            <span class="chat-id">{{ c.chat_id }}</span>
             <span class="ts" v-if="lastTsOf(dayRows, c.chat_id)">{{ lastTsOf(dayRows, c.chat_id) }}</span>
             <button v-if="c.source !== 'default'" class="btn btn-link reset" title="清除手动别名" @click.stop="resetAlias(c.chat_id)">恢复</button>
           </div>
@@ -368,15 +397,13 @@ const canLoadMore = computed(() => offset.value + PAGE < total.value)
 }
 .chat-row:hover { background: rgba(255, 255, 255, 0.04); }
 .chat-row.active { border-color: var(--line2); background: var(--bg-glass); }
-.chat-row-main { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.chat-row-meta { display: flex; align-items: center; gap: 8px; font-size: var(--font-12); color: var(--text-3); }
-.chat-chip {
-  font-size: var(--font-13);
-  padding: 1px 8px;
-  border-radius: var(--r-pill);
-  border: 1px solid var(--line2);
-  background: var(--bg-glass);
-}
+/* UI-3g W2 行1：别名 + 类型徽标 + 来源徽标 + 当日条数(ml-auto 右对齐) */
+.chat-line1 { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+/* UI-3g W2 行2：完整 chat_id + 最后时间 + 恢复按钮 */
+.chat-line2 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--font-11); color: var(--text-3); }
+.chat-alias { font-size: 15px; font-weight: 500; color: var(--text-1); }
+.chat-id { font-family: var(--font-mono); font-size: 11px; color: var(--text-3); word-break: break-all; }
+.ml-auto { margin-left: auto; }
 .rename-input { width: 140px; height: 26px; }
 .src-badge {
   font-size: var(--font-11);
@@ -393,6 +420,7 @@ const canLoadMore = computed(() => offset.value + PAGE < total.value)
   border: 1px solid var(--line2);
   color: var(--text-2);
 }
+.count { font-family: var(--font-mono); font-size: var(--font-11); color: var(--text-2); }
 .count.zero { opacity: 0.45; }
 .pencil {
   background: none;
