@@ -1823,6 +1823,16 @@ impl ConfigRepo {
 
     // ---------- UI-3f §4.2：做梦保护名单（kv raw 家族 "dream_protect"，json 数组存 memories.id） ----------
 
+    /// UI-3g Z5：memories 行存在性（POST /api/memory/protect 的 404 校验用）。
+    pub fn memory_exists(&self, id: i64) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.query_row("SELECT COUNT(*) FROM memories WHERE id = ?1", [id], |r| {
+            let n: i64 = r.get(0)?;
+            Ok(n > 0)
+        })
+        .unwrap_or(false)
+    }
+
     /// 读保护名单（缺失/坏 JSON → 空名单）。
     pub fn get_dream_protected(&self) -> Vec<i64> {
         match self.get_raw(DREAM_PROTECT_KEY) {
@@ -2030,6 +2040,26 @@ mod tests {
         assert!(repo.remove_dream_protect(id).unwrap(), "移除 true");
         assert!(repo.get_dream_protected().is_empty(), "名单删空则删键");
         assert!(!repo.remove_dream_protect(id).unwrap(), "二次移除 false");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn memory_exists_and_protect_add_idempotent() {
+        // UI-3g Z5：memory_exists + add_dream_protect 幂等（POST /api/memory/protect 的存储层行为）
+        let dir = std::env::temp_dir().join(format!("yuwo-z5-protect-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let ok = repo.memory_insert("事实A", "c2c:A", 1.0, 1, 3000);
+        assert!(ok);
+        let (_total, items) = repo.memory_search(Some("c2c:A"), None, 10, 0);
+        let id = items[0].id;
+        // 存在性：命中 true / 不存在 false
+        assert!(repo.memory_exists(id), "已插入行 → true");
+        assert!(!repo.memory_exists(99_999), "不存在的 id → false");
+        // 保护添加：首次 true、重复幂等 false、名单不变
+        assert!(repo.add_dream_protect(id).unwrap(), "首次加入 true");
+        assert!(!repo.add_dream_protect(id).unwrap(), "重复加入幂等 false");
+        assert_eq!(repo.get_dream_protected(), vec![id], "名单不重复追加");
         std::fs::remove_dir_all(&dir).ok();
     }
 

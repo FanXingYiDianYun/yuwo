@@ -1,14 +1,43 @@
 <script setup lang="ts">
 // UI-3a §3.3：确认弹窗（useConfirm 的宿主；mask 淡入 + 面板 scale .96→1 淡入 180ms）
-// 本轮仅新增组件与 composable，全站替换 confirm() 归 UI-3b。
+// UI-3g Z3：遮罩关闭 = pointerdown/pointerup target 均为遮罩本身；Esc 仅 !isComposing 处理。
+import { ref, watch } from 'vue'
 import { confirmState, resolveConfirm } from './useConfirm'
+
+const maskRef = ref<HTMLElement | null>(null)
+let downOnMask = false
+function onMaskDown(e: PointerEvent) {
+  downOnMask = e.target === maskRef.value
+}
+function onMaskUp(e: PointerEvent) {
+  if (downOnMask && e.target === maskRef.value) resolveConfirm(false)
+  downOnMask = false
+}
+function onKey(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || !confirmState.open) return
+  if (e.isComposing || e.keyCode === 229) return
+  resolveConfirm(false)
+}
+watch(
+  () => confirmState.open,
+  (v) => {
+    if (v) window.addEventListener('keydown', onKey)
+    else window.removeEventListener('keydown', onKey)
+  },
+)
 </script>
 
 <template>
   <Teleport to="body">
     <Transition name="cfm">
-      <div v-if="confirmState.open" class="cfm-mask" @click="resolveConfirm(false)">
-        <div class="cfm-panel card" @click.stop>
+      <div
+        v-if="confirmState.open"
+        ref="maskRef"
+        class="cfm-mask"
+        @pointerdown="onMaskDown"
+        @pointerup="onMaskUp"
+      >
+        <div class="cfm-panel card">
           <div class="cfm-title">{{ confirmState.title }}</div>
           <div class="cfm-msg">{{ confirmState.message }}</div>
           <div class="cfm-foot">

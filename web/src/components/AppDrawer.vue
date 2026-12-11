@@ -1,12 +1,25 @@
 <script setup lang="ts">
 // UI-3a §3.3：右侧抽屉（teleport body；mask 淡入 180ms；面板右滑 240ms；Esc / mask 关闭）
-import { watch } from 'vue'
+// UI-3g Z3：遮罩关闭 = pointerdown 与 pointerup 的 target 均为遮罩本身（面板内按下/拖选文字到遮罩上释放 → 不关）；
+//           Esc 仅 !isComposing 且 keyCode!==229 时处理；下拉打开时由下拉自身 stopPropagation，Esc 先关下拉。
+import { ref, watch } from 'vue'
 
 const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
 
+const maskRef = ref<HTMLElement | null>(null)
+let downOnMask = false
+function onMaskDown(e: PointerEvent) {
+  downOnMask = e.target === maskRef.value
+}
+function onMaskUp(e: PointerEvent) {
+  if (downOnMask && e.target === maskRef.value) emit('close')
+  downOnMask = false
+}
 function onKey(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && props.open) emit('close')
+  if (ev.key !== 'Escape' || !props.open) return
+  if (ev.isComposing || ev.keyCode === 229) return
+  emit('close')
 }
 watch(
   () => props.open,
@@ -20,8 +33,14 @@ watch(
 <template>
   <Teleport to="body">
     <Transition name="drawer">
-      <div v-if="open" class="drawer-mask" @click="emit('close')">
-        <div class="drawer-panel" @click.stop>
+      <div
+        v-if="open"
+        ref="maskRef"
+        class="drawer-mask"
+        @pointerdown="onMaskDown"
+        @pointerup="onMaskUp"
+      >
+        <div class="drawer-panel">
           <button class="drawer-x btn" @click="emit('close')">关闭</button>
           <slot />
         </div>

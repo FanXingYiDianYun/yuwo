@@ -138,7 +138,8 @@ onMounted(() => { load().then(onLoadedFb) })
 </script>
 
 <template>
-  <div>
+  <!-- UI-3g Z4：根容器统一 .page-stack（纵向 flex gap 12px、卡 padding 16px），与语音页同一布局 -->
+  <div class="page-stack">
     <div class="head"><div class="eyebrow">IMAGE · GEN</div><h1 class="page-title">生图</h1></div>
 
     <!-- 卡0：当前生效（只读；镜像后端解析结果，模型来源标签与最终优先序一致） -->

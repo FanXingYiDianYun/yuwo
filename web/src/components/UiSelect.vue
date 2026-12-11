@@ -40,7 +40,11 @@ function onKey(e: KeyboardEvent) {
       e.preventDefault()
       if (active.value >= 0 && props.items[active.value]) pick(props.items[active.value].value)
     } else if (e.key === 'Escape') {
+      // UI-3g Z3：下拉打开时 Esc 先关下拉并阻断传播（外层 AppDrawer/ConfirmDialog 的全局 Esc 不再误关）
+      if (e.isComposing || e.keyCode === 229) return
       open.value = false
+      e.stopPropagation()
+      e.preventDefault()
     }
   }
 }

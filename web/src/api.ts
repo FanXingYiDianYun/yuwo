@@ -426,6 +426,15 @@ export function deleteMemoryProtect(id: number): Promise<{ ok: boolean; removed:
   return request<{ ok: boolean; removed: boolean }>(`/memory/protect/${id}`, { method: 'DELETE' })
 }
 
+// UI-3g Z5：记忆主动保护（POST 添加；不存在 404；重复添加幂等 added=false）
+export function addMemoryProtect(id: number): Promise<{ ok: boolean; id: number; added: boolean }> {
+  return request<{ ok: boolean; id: number; added: boolean }>('/memory/protect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
+  })
+}
+
 export interface MoodState {
   valence: number
   energy: number

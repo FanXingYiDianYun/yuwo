@@ -245,7 +245,7 @@ onMounted(() => { load().then(onLoadedFallback) })
 .test-result { margin-top: 10px; font-size: var(--font-13); color: var(--ok); }
 .test-result.bad { color: var(--danger); }
 .hint { font-size: var(--font-13); color: var(--text-2); }
-.advanced { margin-top: 4px; }
+/* UI-3g Z4：删 .advanced margin-top（与 page-stack flex gap 12px 叠加成 16px 不均）；间距统一由容器 gap 承担 */
 .advanced summary { cursor: pointer; list-style: none; }
 .advanced summary::-webkit-details-marker { display: none; }
 .fb-body { padding-top: 4px; }

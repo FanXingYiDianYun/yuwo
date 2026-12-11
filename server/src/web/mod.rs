@@ -263,7 +263,7 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/memory/{id}", axum::routing::delete(delete_memory))
         // UI-3f §4：记忆编辑（PUT 写回 content + 自动加 dream 保护；GET/DELETE 保护名单）
         .route("/api/memory/item", axum::routing::put(update_memory_item))
-        .route("/api/memory/protect", get(get_memory_protect))
+        .route("/api/memory/protect", get(get_memory_protect).post(post_memory_protect))
         .route("/api/memory/protect/{id}", axum::routing::delete(delete_memory_protect))
         // UI-3e C1：会话别名（GET 并集；PUT/DELETE 别名，KV raw 家族）
         .route("/api/chats", get(list_chats))
@@ -2828,6 +2828,25 @@ async fn update_memory_item(
 /// UI-3f §4.2：GET /api/memory/protect → {ids:[...]}（做梦保护名单，raw kv "dream_protect" json 数组）。
 async fn get_memory_protect(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ids": state.store.get_dream_protected() }))
+}
+
+/// UI-3g Z5：POST /api/memory/protect {id} → {ok, added}（记忆主动保护；不存在 404；重复幂等 added=false）。
+async fn post_memory_protect(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let id = body["id"].as_i64().ok_or((
+        axum::http::StatusCode::BAD_REQUEST,
+        "id 需为数字".to_string(),
+    ))?;
+    if !state.store.memory_exists(id) {
+        return Err((axum::http::StatusCode::NOT_FOUND, format!("记忆 {id} 不存在")));
+    }
+    let added = state
+        .store
+        .add_dream_protect(id)
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id, "added": added })))
 }
 
 /// UI-3f §4.2：DELETE /api/memory/protect/{id} → {ok, removed}（解除保护；MemoryView「解除保护」入口）。
@@ -6075,6 +6094,49 @@ mod tests {
             .delete(format!("{base}/api/memory/protect/{id}"))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(r["removed"], false, "二次解除 removed=false");
+    }
+
+    /// UI-3g Z5：POST /api/memory/protect {id}（记忆主动保护；不存在 404；重复添加幂等 added=false）。
+    #[tokio::test]
+    async fn memory_protect_post_api() {
+        let state = test_state().await;
+        let now = chrono::Utc::now().timestamp();
+        let ok = state
+            .store
+            .memory_insert("主动保护目标", "c2c:U1", 1.0, now, crate::store::MEMORY_CAP);
+        assert!(ok);
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        let (_total, items) = state.store.memory_search(Some("c2c:U1"), None, 10, 0);
+        let id = items[0].id;
+
+        // 不存在的 id → 404
+        let resp = client
+            .post(format!("{base}/api/memory/protect"))
+            .json(&serde_json::json!({ "id": 99_999 }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 404, "不存在的记忆 404");
+
+        // 首次添加 → added=true
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/memory/protect"))
+            .json(&serde_json::json!({ "id": id }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["added"], true, "首次添加 true");
+        assert!(state.store.get_dream_protected().contains(&id), "名单含该 id");
+
+        // 重复添加 → 幂等 added=false，名单不重复追加
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/memory/protect"))
+            .json(&serde_json::json!({ "id": id }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["added"], false, "重复添加幂等 false");
+        assert_eq!(
+            state.store.get_dream_protected().iter().filter(|x| **x == id).count(),
+            1,
+            "名单不重复追加"
+        );
     }
 
     /// UI-2 轮：故事卡端点（§5.1 五场景：mock 200 / 垃圾 400 / secret 脱敏 / 越界 clamp / caller 断言）。

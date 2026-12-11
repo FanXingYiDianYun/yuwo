@@ -8,7 +8,7 @@ import { Brain, Database, MoonStar, Pencil, User, X } from 'lucide-vue-next'
 import {
   addMemory, deleteMemory, deletePerson, getConfig, getMemories, getPersons, getExtractScope,
   putConfig, putExtractScope, getDreamLog, getDreamStatus, runMemoryDream, putChatAlias,
-  updateMemoryItem, getMemoryProtected, deleteMemoryProtect,
+  updateMemoryItem, getMemoryProtected, deleteMemoryProtect, addMemoryProtect,
   type ExtractScope, type MemoryItem, type PersonItem, type DreamLogRow, type DreamStatus,
 } from '../api'
 import { toast } from '../components/toast'
@@ -183,6 +183,15 @@ async function unprotect(id: number) {
       protectedIds.value.delete(id)
       toast('已解除保护（该条重新进入做梦候选）')
     }
+  } catch { /* toast 已提示 */ }
+}
+
+// UI-3g Z5：记忆主动保护（盾牌 → POST 添加；幂等，徽标即时翻转）
+async function protect(id: number) {
+  try {
+    await addMemoryProtect(id)
+    protectedIds.value.add(id)
+    toast('已加入做梦保护（不再被自动整理）')
   } catch { /* toast 已提示 */ }
 }
 
@@ -401,8 +410,12 @@ onBeforeUnmount(() => dreamPoller.stop())
                 <span v-if="protectedIds.has(m.id)" class="protect-badge" title="已加入做梦保护：不参与 LLM 自动整理">
                   受保护
                 </span>
-                <button v-if="protectedIds.has(m.id)" class="icon-btn" title="解除保护（该条重新进入做梦候选）" @click="unprotect(m.id)">
+                <!-- UI-3g Z5：盾牌按钮——未保护「保护」/ 已保护「取消保护」 -->
+                <button v-if="protectedIds.has(m.id)" class="icon-btn" title="取消保护（该条重新进入做梦候选）" @click="unprotect(m.id)">
                   <svg viewBox="0 0 24 24" width="13" height="13"><path d="M5 11V7a7 7 0 0 1 14 0v4M5 11h14v8H5zM12 11v3" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <button v-else class="icon-btn" title="保护（加入做梦保护，不再被自动整理）" @click="protect(m.id)">
+                  <svg viewBox="0 0 24 24" width="13" height="13"><path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linejoin="round"/></svg>
                 </button>
                 <button class="icon-btn" title="编辑" @click="startEdit(m)"><Pencil :size="13" /></button>
                 <span class="mem-time">{{ fmtTime(m.last_hit_at) }}</span>
