@@ -1,12 +1,13 @@
 <script setup lang="ts">
-// UI-3f §5.3 三卡收敛（现 11 控件挤单卡 → 三卡各 ≤6）：
-// 卡A 工具总线（总开关 + 白话 + 危险提示）；
-// 卡B 允许的命令（textarea 一行一条 + 示例库 chips 点击填入 + 危险词命中标红 + ConfirmDialog 二次确认 + 匹配规则如实）；
-// 卡C 审计日志（≤7 列，默认 20 行 + 加载更多，行 → 抽屉全文）。
+// UI-3h T1 工具页可视化重塑：
+// 自上而下：卡A 工具总线(保持) → 概览条(三格统计) → 区B 推荐命令(瓦片网格) → 区C 已放行命令(逐行) →
+// 区D 自定义命令(输入 + 实时三行校验 + 放行) → 区E 审计日志(RecordPanel 现状保留)。
+// 放行/移除即时生效（走既有单条 POST/DELETE 端点；无全表 POST 端点 → 见报告 §1.2 最近替代）。
+// 图标一律内联 SVG（stroke 1.5，currentColor）；hover 零位移（仅 border/bg/color）。
 import { computed, onMounted, ref } from 'vue'
 import {
   getConfig, putConfig, getBushRules, addBushRule, deleteBushRule, getToolLog,
-  type ToolLogRow,
+  type BushRule, type ToolLogRow,
 } from '../api'
 import { toast } from '../components/toast'
 import { useConfirm } from '../components/useConfirm'
@@ -15,7 +16,7 @@ import type { RPColumn, RPFilter } from '../components/RecordPanel.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import { useChatName } from '../composables/useChatName'
 
-// ---------- 卡A：工具总线（2 开关 + bash 允许用户输入 + 保存 = 4 控件 ≤6，既有功能全保留） ----------
+// ---------- 卡A：工具总线（总开关 / bash 开关 / 说明 / 危险提示，保持现状） ----------
 const loaded = ref(false)
 const bushEnabled = ref(false)
 const orderToolsEnabled = ref(false)
@@ -58,115 +59,150 @@ async function saveA() {
   } catch { /* toast 已提示 */ }
 }
 
-// ---------- 卡B：允许的命令（W5 条目化：条目列表 + 添加空条；前端预校验镜像后端 deny_check） ----------
-// 后端单一来源（server/src/chat/tools.rs）：白名单条目与请求命令「整条逐字相等」才放行；
-// 保存与执行双重 deny_check——METACHARS/PRIVILEGED/BASH_MAX_TOKENS 在此如实镜像为前端预检（最终防线仍为后端）。
-const entries = ref<Array<{ id: number; tokens: string; isNew: boolean; result?: { ok: boolean; reason?: string } }>>([])
-const saving = ref(false)
-// 示例库（点击新增一条；均为无元字符命令）
-const EXAMPLES = ['free -h', 'df -h', 'uptime', 'uname -a', 'echo yuwo-ok', 'date']
-// 白话说明（内置常见命令；未知 → 「无说明」）
-const DESC: Record<string, string> = {
-  'free -h': '查看内存',
-  'df -h': '查看磁盘',
-  uptime: '运行时长',
-  'uname -a': '内核信息',
-  whoami: '当前用户',
-  date: '当前时间',
-  'echo yuwo-ok': '连通测试',
-}
-function descOf(cmd: string): string {
-  return DESC[cmd.trim()] ?? '无说明'
-}
-
-// ---- 前端预校验（如实镜像 tools.rs:20-63）----
+// ---------- 前端预校验（如实镜像后端 deny_check：tools.rs BASH_MAX_TOKENS=8 / METACHARS / PRIVILEGED） ----------
+// 后端单一来源（server/src/chat/tools.rs:20-63）：白名单条目与请求命令「整条逐字相等」才放行；
+// 保存与执行双重校验。此处镜像为即时放行/移除的前端预检（最终防线仍为后端）。
 const MAX_TOKENS = 8
 const METACHARS = [';', '|', '&', '>', '<', '`', '(', ')', '"', "'"]
 const PRIVILEGED = ['sudo', 'su', 'rm', 'dd', 'mkfs', 'shutdown', 'reboot', 'halt', 'poweroff', 'chmod', 'chown', 'kill', 'pkill', 'mount', 'umount', 'useradd', 'passwd']
-function precheck(cmd: string): string | null {
-  const s = cmd.trim()
-  if (!s) return null // 空条：保存时忽略
-  const tokens = s.split(/\s+/).filter(Boolean)
-  if (tokens.length > MAX_TOKENS) return `超过 ${MAX_TOKENS} 个词（限 ${MAX_TOKENS}）`
-  for (const t of tokens) if (PRIVILEGED.includes(t)) return `特权命令 ${t}`
-  for (const c of s) if (METACHARS.includes(c)) return `含禁止元字符 ${c}`
+function tokensOf(cmd: string): string[] {
+  return cmd.trim().split(/\s+/).filter(Boolean)
+}
+function checkTokens(cmd: string): { ok: boolean; detail: string } {
+  const n = tokensOf(cmd).length
+  return { ok: n <= MAX_TOKENS, detail: `${n} / ${MAX_TOKENS} 词` }
+}
+function checkMeta(cmd: string): { ok: boolean; detail: string } {
+  const hit = [...cmd].find((c) => METACHARS.includes(c))
+  return hit ? { ok: false, detail: `命中 ${hit}` } : { ok: true, detail: '无' }
+}
+function checkPriv(cmd: string): { ok: boolean; detail: string } {
+  const hit = tokensOf(cmd).find((t) => PRIVILEGED.includes(t))
+  return hit ? { ok: false, detail: `特权 ${hit}` } : { ok: true, detail: '无' }
+}
+// 整条预检（任一不过 → 返回原因；用于区C「不会执行」徽标 + 区B 放行前置）
+function precheckReason(cmd: string): string | null {
+  if (!cmd.trim()) return null
+  const a = checkTokens(cmd)
+  if (!a.ok) return `超 ${MAX_TOKENS} 词`
+  const b = checkMeta(cmd)
+  if (!b.ok) return `元字符 ${b.detail}`
+  const c = checkPriv(cmd)
+  if (!c.ok) return `特权 ${c.detail}`
   return null
 }
-const entryDanger = (e: { tokens: string }) => precheck(e.tokens)
 
+// ---------- 内置库（逐条对照 deny_check 自检后入码；全 9 条通过，无剔除） ----------
+type Cat = 'res' | 'disk' | 'cpu' | 'time' | 'sys' | 'user'
+interface LibItem { cmd: string; desc: string; cat: Cat }
+const BUILTIN: LibItem[] = [
+  { cmd: 'free -h', desc: '查看内存', cat: 'res' },
+  { cmd: 'df -h', desc: '查看磁盘', cat: 'disk' },
+  { cmd: 'nproc', desc: 'CPU 核数', cat: 'cpu' },
+  { cmd: 'uptime', desc: '运行时长与负载', cat: 'time' },
+  { cmd: 'date', desc: '当前时间', cat: 'time' },
+  { cmd: 'uname -a', desc: '内核与系统信息', cat: 'sys' },
+  { cmd: 'hostname', desc: '主机名', cat: 'sys' },
+  { cmd: 'cat /etc/os-release', desc: '系统版本', cat: 'sys' },
+  { cmd: 'whoami', desc: '当前用户', cat: 'user' },
+]
+// 分类 → 色条色 + 图标（内联 SVG，20px，stroke 1.5，currentColor）
+const CAT: Record<Cat | 'custom', { color: string; label: string; icon: string }> = {
+  res: { color: '#6ea8fe', label: '资源', icon: '<rect x="4" y="6" width="16" height="9" rx="1.5"/><path d="M8 9.5h1.5M12 9.5h1.5M16 9.5h1.5"/><path d="M7 15v4M12 15v4M17 15v4"/>' },
+  disk: { color: '#34d399', label: '磁盘', icon: '<ellipse cx="12" cy="5.5" rx="7" ry="2.5"/><path d="M5 5.5v13c0 1.38 3.13 2.5 7 2.5s7-1.12 7-2.5v-13"/><path d="M5 12c0 1.38 3.13 2.5 7 2.5s7-1.12 7-2.5"/>' },
+  cpu: { color: '#a78bfa', label: 'CPU', icon: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 3.5v3M15 3.5v3M9 17.5v3M15 17.5v3M3.5 9h3M3.5 15h3M17.5 9h3M17.5 15h3"/>' },
+  time: { color: '#f5c26b', label: '时间', icon: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>' },
+  sys: { color: '#22d3ee', label: '系统', icon: '<rect x="3" y="4.5" width="18" height="12" rx="1.5"/><path d="M9 20.5h6M12 16.5v4"/>' },
+  user: { color: '#f472b6', label: '用户', icon: '<circle cx="12" cy="7.5" r="3.5"/><path d="M5 20c.5-3.2 3.5-5 7-5s6.5 1.8 7 5"/>' },
+  custom: { color: '#8b93a7', label: '自定义', icon: '<path d="M5.5 7l4.5 4.5L5.5 16"/><path d="M12.5 18.5H19"/>' },
+}
+function svgIcon(cat: Cat | 'custom'): string {
+  const m = CAT[cat]
+  return `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${m.icon}</svg>`
+}
+function catOf(cmd: string): Cat | 'custom' {
+  return BUILTIN.find((b) => b.cmd === cmd.trim())?.cat ?? 'custom'
+}
+
+// ---------- 区C：已放行命令（后端持久化） ----------
+const rules = ref<BushRule[]>([])
+const rulesLoading = ref(false)
 async function loadRules() {
+  rulesLoading.value = true
   try {
-    entries.value = (await getBushRules()).items.map((r) => ({ id: r.id, tokens: r.tokens, isNew: false }))
-  } catch { /* toast 已提示 */ }
-}
-
-// W5：「+ 添加命令」追加空条（保存时空条忽略）；示例库点击 = 新增一条已填值
-function addEntry() {
-  entries.value.push({ id: 0, tokens: '', isNew: true, result: undefined })
-}
-function addExample(cmd: string) {
-  if (!entries.value.some((e) => e.tokens.trim() === cmd)) {
-    entries.value.push({ id: 0, tokens: cmd, isNew: true, result: undefined })
+    rules.value = (await getBushRules()).items
+  } catch { /* toast 已提示 */ } finally {
+    rulesLoading.value = false
   }
 }
-function removeEntry(i: number) {
-  const e = entries.value[i]
-  if (e.isNew || e.id === 0) {
-    entries.value.splice(i, 1)
-    return
-  }
-  // 已保存条目 → 后端删除
-  deleteBushRule(e.id).then(() => loadRules()).catch(() => {})
-}
 
-// W5：保存——逐条 ✓/✗ + 原因；存在 ✗ 时 ConfirmDialog；失败项跳过。空条忽略。
-async function saveRules() {
-  const lines = entries.value.filter((e) => e.tokens.trim())
-  if (!lines.length) { toast('命令为空（空条已忽略）', false); return }
-  saving.value = true
+// 即时放行（铁律 20：GET 现表 → 本地去重合并 → POST；失败不动列表并 toast 回滚）
+const releasing = ref<Set<string>>(new Set())
+async function release(cmd: string) {
+  const c = cmd.trim()
+  if (!c || isReleased(c)) return
+  if (precheckReason(c)) { toast(`不可放行：${precheckReason(c)}`, false); return }
+  releasing.value.add(c)
   try {
-    // 逐条预检，回写 ✓/✗ 到条目
-    for (const e of entries.value) {
-      e.result = e.tokens.trim()
-        ? { ok: !precheck(e.tokens), reason: precheck(e.tokens) ?? undefined }
-        : undefined
-    }
-    const bads = lines.filter((e) => precheck(e.tokens))
-    if (bads.length) {
-      const ok = await useConfirm({
-        title: '条目未通过前端预检',
-        message: `以下 ${bads.length} 条预计被后端拒绝：\n${bads.map((e) => `· ${e.tokens}（${precheck(e.tokens)}）`).join('\n')}\n\n仍要逐条提交（失败项跳过）？`,
-        danger: true,
-      })
-      if (!ok) return
-    }
-    // 待新增 = 去重后的命令中「不在服务端已有列表」的（已保存条目不重复 POST）
-    const serverSet = new Set(entries.value.filter((e) => !e.isNew).map((e) => e.tokens.trim()).filter(Boolean))
-    const toAdd = [...new Set(lines.map((e) => e.tokens.trim()))].filter((s) => !serverSet.has(s))
-    let okN = 0
-    let failN = 0
-    const fails: string[] = []
-    for (const s of toAdd) {
-      const r = await addBushRule(s, '')
-      const e = entries.value.find((x) => x.tokens.trim() === s)
-      if (r.ok) { okN++; if (e) e.result = { ok: true } }
-      else { failN++; fails.push(`${s}（${r.error || '后端拒绝'}）`); if (e) e.result = { ok: false, reason: r.error || '后端拒绝' } }
-    }
-    if (okN || failN) await loadRules()
-    toast(
-      failN ? `✓${okN} ✗${failN}：${fails.join('；')}` : `已添加 ${okN} 条命令`,
-      failN === 0,
-    )
-  } finally {
-    saving.value = false
+    const r = await addBushRule(c, '')
+    if (r.ok) { await loadRules(); toast(`已放行 ${c}`) }
+    else toast(`放行失败：${r.error || '后端拒绝'}`, false)
+  } catch { toast('放行失败', false) } finally {
+    releasing.value.delete(c)
   }
 }
+function isReleased(cmd: string): boolean {
+  return rules.value.some((r) => r.tokens.trim() === cmd.trim())
+}
+// 即时移除（可执行条目 → ConfirmDialog；不可执行条目直接移除）
+async function removeRule(rule: BushRule) {
+  const reason = precheckReason(rule.tokens)
+  if (!reason) {
+    const ok = await useConfirm({
+      title: '移除放行',
+      message: `确认移除「${rule.tokens}」？移除后模型将不再逐字执行该命令。`,
+      danger: true,
+    })
+    if (!ok) return
+  }
+  try {
+    const r = await deleteBushRule(rule.id)
+    if (r.ok) { await loadRules(); toast('已移除') }
+    else toast('移除失败', false)
+  } catch { toast('移除失败', false) }
+}
 
-// ---------- 卡C：审计日志（RecordPanel：默认摘要 → 展开 20 行/页 + 搜索 + 结果过滤 + 行详情抽屉全文） ----------
+// 区C：最近调用时间（审计日志按命令文本匹配 bash 行的 target；无匹配 → 省略不显示）
+function lastCallOf(cmd: string): string {
+  const rows = logAll.value.filter((r) => r.tool === 'bash' && r.target === cmd && r.allowed)
+  if (!rows.length) return ''
+  const max = Math.max(...rows.map((r) => Number(r.created_at)))
+  return fmtTs(max)
+}
+
+// 概览条三格统计
+const releasedCount = computed(() => rules.value.filter((r) => !precheckReason(r.tokens)).length)
+const notRunCount = computed(() => rules.value.filter((r) => precheckReason(r.tokens)).length)
+const recentOkCount = computed(() => logAll.value.filter((r) => r.allowed).length)
+
+// ---------- 区D：自定义命令（mono 输入 + 实时三行校验 + 放行） ----------
+const customCmd = ref('')
+const cTok = computed(() => checkTokens(customCmd.value))
+const cMeta = computed(() => checkMeta(customCmd.value))
+const cPriv = computed(() => checkPriv(customCmd.value))
+const cAllOk = computed(() => customCmd.value.trim() && cTok.value.ok && cMeta.value.ok && cPriv.value.ok)
+const cAlready = computed(() => isReleased(customCmd.value))
+async function releaseCustom() {
+  if (!cAllOk.value || cAlready.value) return
+  const c = customCmd.value.trim()
+  await release(c)
+  if (isReleased(c)) customCmd.value = ''
+}
+
+// ---------- 区E：审计日志（RecordPanel 现状保留） ----------
 const logAll = ref<ToolLogRow[]>([])
 const logLoading = ref(false)
 const { chatName, refresh: refreshChats } = useChatName()
-// UI-3g W3：审计日志接入 RecordPanel（本地 50 条 → 20 行/页 + 搜索 + 放行/拒绝过滤 + 抽屉全文）
 const logRows = computed(() => logAll.value.map((r) => ({ ...r })))
 const toolColumns: RPColumn[] = [
   { key: 'created_at', label: '时间', fmt: (_r, v) => fmtTs(Number(v)) },
@@ -182,9 +218,7 @@ const toolFilters = computed<RPFilter[]>(() => {
   if (!vals.length) return []
   return [{ key: 'allowed', label: '结果', options: vals.map((v) => ({ label: v, value: v })) }]
 })
-const toolSummary = computed(() => [
-  `共 ${logAll.value.length} 条工具调用（最近 50 条）`,
-])
+const toolSummary = computed(() => [`共 ${logAll.value.length} 条工具调用（最近 50 条）`])
 
 async function loadLog() {
   logLoading.value = true
@@ -213,7 +247,7 @@ onMounted(() => {
   <div class="page-stack">
     <div class="head"><div class="eyebrow">TOOLS</div><h1 class="page-title">工具</h1></div>
 
-    <!-- 卡A：工具总线（控件 2 开关 + 保存 1 = 3 ≤6） -->
+    <!-- 卡A：工具总线（保持现状） -->
     <div class="card reveal d1">
       <div class="card-title">工具总线</div>
       <div class="tool-switch-row">
@@ -224,66 +258,111 @@ onMounted(() => {
         <span class="switch-label">Order 应用工具（draw/sing/meme）</span>
         <ToggleSwitch v-if="loaded" :model-value="orderToolsEnabled" @update:model-value="(v: boolean) => (orderToolsEnabled = v)" />
       </div>
-      <div class="danger-note">bash 可执行任意命令，只放行确认安全的命令（下方白名单逐字匹配）；群聊永远不可用 bash。</div>
+      <div class="danger-note">bash 可执行任意命令；仅放行你确认安全的命令；模型只能逐字执行已放行的命令。</div>
       <div class="actions">
         <button class="btn btn-primary" :disabled="!dirtyA || !loaded" @click="saveA">保存</button>
       </div>
     </div>
 
-    <!-- 卡B：允许的命令（W5 条目化：条目列表 + 添加空条；危险徽标 + 逐条 ✓/✗ + ConfirmDialog + 示例库 chips + 匹配规则折叠） -->
-    <div class="card reveal d2">
-      <div class="card-title">允许的命令</div>
-      <ul v-if="entries.length" class="rule-list">
-        <li v-for="(e, i) in entries" :key="e.id || `new-${i}`" class="rule-item">
-          <div class="rule-main">
-            <input
-              v-if="e.isNew"
-              v-model="e.tokens"
-              class="input mono rule-input"
-              :class="{ danger: entryDanger(e) }"
-              placeholder="完整命令，如 free -h"
-            />
-            <template v-else>
-              <span class="mono rule-tokens" :class="{ danger: entryDanger(e) }">{{ e.tokens }}</span>
-            </template>
-            <span class="rule-desc">{{ descOf(e.tokens) }}</span>
-            <span v-if="entryDanger(e)" class="rule-danger" :title="entryDanger(e) || ''">{{ entryDanger(e) }}</span>
-          </div>
-          <div class="rule-ops">
-            <span v-if="e.result && !e.result.ok" class="rule-res bad">✗ {{ e.result.reason }}</span>
-            <span v-else-if="e.result && e.result.ok" class="rule-res ok">✓</span>
-            <button class="btn btn-danger-outline small" @click="removeEntry(i)">删除</button>
-          </div>
-        </li>
-      </ul>
-      <div v-else class="hint">暂无白名单条目（零命令可执行）</div>
-      <div class="rule-add-row">
-        <button class="btn btn-secondary" @click="addEntry">+ 添加命令</button>
-        <button class="btn btn-primary" :disabled="!entries.some((e) => e.tokens.trim()) || saving" @click="saveRules">
-          {{ saving ? '保存中…' : '保存' }}
-        </button>
+    <!-- 概览条：三格统计（已放行 / 不会执行 / 近期调用） -->
+    <div class="overview">
+      <div class="ov-cell">
+        <div class="ov-num">{{ releasedCount }}</div>
+        <div class="ov-label">已放行 N 条</div>
       </div>
-      <div v-if="entries.some((e) => entryDanger(e))" class="precheck danger-line">
-        ⚠ 命中危险条目（特权命令/元字符）：后端 deny_check 大概率拒绝，保存前需二次确认
+      <div class="ov-cell">
+        <div class="ov-num">{{ notRunCount }}</div>
+        <div class="ov-label">不会执行 N 条</div>
       </div>
-      <details class="ex-details">
-        <summary class="ex-summary">示例库（点击新增一条）</summary>
-        <div class="ex-lib">
-          <button v-for="ex in EXAMPLES" :key="ex" class="ex-chip mono" @click="addExample(ex)">{{ ex }}</button>
-        </div>
-      </details>
-      <details class="match-rule-details">
-        <summary class="ex-summary">匹配规则（如实读后端）</summary>
-        <div class="match-rule">
-          模型输出的命令串必须与某条白名单<b>整条逐字相等</b>（空格分词后逐 token 比对，hub.rs 执行侧）；
-          保存与执行双重校验——任一 shell 元字符（; | &amp; &gt; &lt; ` 引号）或特权命令名（sudo/rm/dd/mkfs/…）即拒；单条 ≤8 个 token；
-          永不走 shell（直接预分词 exec），10s 超时击杀，结果截断 500 字。
-        </div>
-      </details>
+      <div class="ov-cell" title="口径：审计日志已加载（最近 50 条）内 allowed=true 的成功调用数">
+        <div class="ov-num">{{ recentOkCount }}</div>
+        <div class="ov-label">近期调用 N 次</div>
+      </div>
     </div>
 
-    <!-- 卡C：工具审计日志（W3 RecordPanel：默认摘要 → 展开 20 行/页 + 搜索 + 结果过滤 + 行详情抽屉全文） -->
+    <!-- 区B：推荐命令（瓦片网格 auto-fill minmax(200px,1fr)；3px 分类色条 + 图标 + 命令 + 说明 + 状态按钮） -->
+    <div class="card reveal d2">
+      <div class="card-title">推荐命令</div>
+      <div class="tile-grid">
+        <div v-for="b in BUILTIN" :key="b.cmd" class="tile" :style="{ '--cat': CAT[b.cat].color }">
+          <span class="tile-bar"></span>
+          <div class="tile-body">
+            <div class="tile-top">
+              <span class="tile-ico" :style="{ color: CAT[b.cat].color }" v-html="svgIcon(b.cat)"></span>
+              <span class="tile-cmd mono">{{ b.cmd }}</span>
+            </div>
+            <div class="tile-desc">{{ b.desc }}</div>
+            <button
+              v-if="isReleased(b.cmd)"
+              class="tile-btn is-on"
+              disabled
+            >✓ 已放行</button>
+            <button
+              v-else
+              class="tile-btn"
+              :disabled="releasing.has(b.cmd)"
+              @click="release(b.cmd)"
+            >{{ releasing.has(b.cmd) ? '放行中…' : '放行' }}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 区C：已放行的命令（逐行：图标 + 命令 + 说明 + 不会执行徽标 + 最近调用 + 移除） -->
     <div class="card reveal d3">
+      <div class="card-title">已放行的命令</div>
+      <ul v-if="rules.length" class="allowed-list">
+        <li v-for="r in rules" :key="r.id" class="allowed-row">
+          <span class="allowed-ico" :style="{ color: CAT[catOf(r.tokens)].color }" v-html="svgIcon(catOf(r.tokens))"></span>
+          <span class="mono allowed-cmd">{{ r.tokens }}</span>
+          <span class="allowed-desc">{{ BUILTIN.find((b) => b.cmd === r.tokens.trim())?.desc ?? '自定义命令' }}</span>
+          <span v-if="precheckReason(r.tokens)" class="allowed-norun" :title="precheckReason(r.tokens) || ''">
+            不会执行 · {{ precheckReason(r.tokens) }}
+          </span>
+          <span v-if="lastCallOf(r.tokens)" class="allowed-last" :title="`最近调用 ${lastCallOf(r.tokens)}`">最近 {{ lastCallOf(r.tokens) }}</span>
+          <button class="allowed-x" title="移除" @click="removeRule(r)">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+          </button>
+        </li>
+      </ul>
+      <div v-else class="hint">还没有放行任何命令，从上方推荐中选择或添加自定义命令</div>
+    </div>
+
+    <!-- 区D：自定义命令（mono 输入 + 实时三行校验 + 放行；全 ✓ 才可用） -->
+    <div class="card reveal d4">
+      <div class="card-title">自定义命令</div>
+      <input
+        v-model="customCmd"
+        class="input mono custom-input"
+        placeholder="输入完整命令，如 ls -la"
+        spellcheck="false"
+      />
+      <div class="ck-lines">
+        <div class="ck-line" :class="{ on: !!customCmd.trim() }">
+          <span class="ck-mark" :class="customCmd.trim() ? (cTok.ok ? 'ok' : 'bad') : ''">{{ customCmd.trim() ? (cTok.ok ? '✓' : '✗') : '' }}</span>
+          <span class="ck-label">不超过 8 个词</span>
+          <span class="ck-detail">{{ cTok.detail }}</span>
+        </div>
+        <div class="ck-line" :class="{ on: !!customCmd.trim() }">
+          <span class="ck-mark" :class="customCmd.trim() ? (cMeta.ok ? 'ok' : 'bad') : ''">{{ customCmd.trim() ? (cMeta.ok ? '✓' : '✗') : '' }}</span>
+          <span class="ck-label">无特殊字符</span>
+          <span class="ck-detail">{{ cMeta.detail }}</span>
+        </div>
+        <div class="ck-line" :class="{ on: !!customCmd.trim() }">
+          <span class="ck-mark" :class="customCmd.trim() ? (cPriv.ok ? 'ok' : 'bad') : ''">{{ customCmd.trim() ? (cPriv.ok ? '✓' : '✗') : '' }}</span>
+          <span class="ck-label">非特权命令</span>
+          <span class="ck-detail">{{ cPriv.detail }}</span>
+        </div>
+      </div>
+      <div class="custom-actions">
+        <button v-if="cAlready" class="btn btn-primary" disabled>✓ 已放行</button>
+        <button v-else class="btn btn-primary" :disabled="!cAllOk" @click="releaseCustom">放行</button>
+        <span v-if="customCmd.trim() && !cAllOk" class="custom-block-note">该命令执行前会被安全规则拦截，无法放行</span>
+      </div>
+    </div>
+
+    <!-- 区E：审计日志（RecordPanel 现状保留） -->
+    <div class="card reveal d5">
       <div class="card-title-row">
         <div class="card-title title-no-mb">工具审计日志</div>
         <button class="btn btn-secondary" :disabled="logLoading" @click="loadLog">刷新</button>
@@ -307,10 +386,11 @@ onMounted(() => {
 .card-title { font-size: var(--font-14); font-weight: 600; margin-bottom: 12px; }
 .card-title-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .card-title-row .card-title { margin-bottom: 0; }
-.tool-switch-row {
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 6px 0;
-}
+.mono { font-family: var(--font-mono, monospace); }
+.hint { font-size: var(--font-13); color: var(--text-3); margin-top: 4px; }
+.actions { display: flex; gap: 8px; margin-top: 4px; }
+/* 卡A */
+.tool-switch-row { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; }
 .switch-label { font-size: var(--font-13); color: var(--text-2); }
 .danger-note {
   font-size: var(--font-12); color: var(--warn);
@@ -318,64 +398,75 @@ onMounted(() => {
   border: 1px solid rgba(251, 191, 36, 0.3);
   border-radius: 6px; padding: 8px 10px; margin: 10px 0;
 }
-.actions { display: flex; gap: 8px; margin-top: 4px; }
-.mono { font-family: var(--font-mono, monospace); }
-.ex-details { margin: 0 0 10px; }
-.ex-summary { cursor: pointer; font-size: var(--font-13); color: var(--text-2); user-select: none; }
-.ex-lib { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-.ex-chip {
-  font-size: var(--font-12);
-  padding: 3px 10px;
-  border-radius: var(--r-pill);
-  border: 1px solid var(--line2);
+/* 概览条 */
+.overview {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+}
+.ov-cell {
+  padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-md);
+  background: var(--bg-glass); text-align: center;
+}
+.ov-num { font-size: 22px; font-weight: 700; color: var(--text-1); }
+.ov-label { font-size: var(--font-12); color: var(--text-2); margin-top: 2px; }
+.ov-cell { cursor: default; }
+/* 区B 瓦片网格 */
+.tile-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px;
+}
+.tile {
+  display: flex; overflow: hidden;
+  border: 1px solid var(--line); border-radius: var(--r-md);
   background: var(--bg-glass);
-  color: var(--text-2);
-  cursor: pointer;
+  transition: border-color var(--dur-fast), background var(--dur-fast);
 }
-.ex-chip:hover { color: var(--acc); border-color: var(--acc); }
-.precheck { font-size: var(--font-13); margin: 4px 0 8px; }
-.precheck.danger-line { color: var(--warn); }
-.rule-list { list-style: none; padding: 0; margin: 8px 0 0; }
-/* W5 条目化：每行 = mono 命令 + 白话说明小字 + 危险徽标（左）/ 结果徽标 + 删除（右） */
-.rule-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 6px 0; border-bottom: 1px solid var(--border);
+.tile:hover { border-color: var(--line2); background: var(--surface-2, rgba(255,255,255,0.03)); }
+.tile-bar { width: 3px; flex: none; background: var(--cat); }
+.tile-body { flex: 1; min-width: 0; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.tile-top { display: flex; align-items: center; gap: 8px; }
+.tile-ico { display: inline-flex; flex: none; }
+.tile-cmd { font-size: 14px; font-family: var(--font-mono, monospace); color: var(--text-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile-desc { font-size: 13px; color: var(--text-2); }
+.tile-btn {
+  margin-top: 2px; height: 28px; padding: 0 12px; font-size: var(--font-12);
+  border-radius: var(--r-sm); border: 1px solid var(--line2);
+  background: var(--bg-glass); color: var(--text-1); cursor: pointer;
+  transition: border-color var(--dur-fast), color var(--dur-fast), background var(--dur-fast);
 }
-.rule-main { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; flex-wrap: wrap; }
-.rule-tokens { flex: 1; }
-.rule-tokens.danger { color: var(--danger); text-decoration: line-through; }
-.rule-input { flex: 1; min-width: 200px; }
-.rule-input.danger { border-color: var(--danger); }
-.rule-desc { font-size: var(--font-11); color: var(--text-3); }
-.rule-danger {
-  font-size: var(--font-11); padding: 1px 6px; border-radius: var(--r-pill);
-  color: var(--danger); border: 1px solid var(--danger);
+.tile-btn:hover:not(:disabled) { border-color: var(--acc); color: var(--acc); }
+.tile-btn:disabled { opacity: 0.55; cursor: default; }
+.tile-btn.is-on { border-color: var(--ok); color: var(--ok); opacity: 1; }
+/* 区C 已放行列表 */
+.allowed-list { list-style: none; padding: 0; margin: 0; }
+.allowed-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 8px 4px; border-bottom: 1px solid var(--border);
 }
-.rule-ops { display: flex; align-items: center; gap: 8px; flex: none; }
-.rule-res { font-size: var(--font-12); }
-.rule-res.ok { color: var(--ok); }
-.rule-res.bad { color: var(--danger); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rule-add-row { display: flex; gap: 8px; margin-top: 10px; }
-.match-rule {
-  font-size: var(--font-12); color: var(--text-2); line-height: 1.6;
-  margin-top: 10px; padding: 8px 10px;
-  background: var(--surface-2); border-radius: 6px;
+.allowed-row:last-child { border-bottom: none; }
+.allowed-ico { display: inline-flex; flex: none; }
+.allowed-cmd { font-size: var(--font-13); color: var(--text-1); }
+.allowed-desc { font-size: var(--font-12); color: var(--text-3); }
+.allowed-norun {
+  font-size: var(--font-11); padding: 1px 7px; border-radius: var(--r-pill);
+  color: var(--warn); border: 1px solid var(--warn);
 }
-.tool-log { width: 100%; border-collapse: collapse; font-size: var(--font-12); }
-.tool-log th, .tool-log td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); }
-.tool-log .ok { color: var(--ok); }
-.tool-log .bad { color: var(--danger); }
-.log-row { cursor: pointer; }
-.log-row:hover { background: rgba(255, 255, 255, 0.04); }
-.hint { font-size: var(--font-13); color: var(--text-2); margin-top: 4px; }
-.drawer-title { font-size: var(--font-14); font-weight: 600; margin-bottom: 10px; }
-.drawer-kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0 0 10px; }
-.drawer-kv dt { color: var(--text-2); font-size: var(--font-12); }
-.drawer-kv dd { margin: 0; font-size: var(--font-13); }
-.drawer-full {
-  font-size: var(--font-12);
-  white-space: pre-wrap; word-break: break-all;
-  background: rgba(0, 0, 0, 0.25);
-  border-radius: 6px; padding: 8px 10px;
+.allowed-last { font-size: var(--font-11); color: var(--text-3); margin-left: auto; }
+.allowed-x {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; border-radius: var(--r-sm);
+  border: 1px solid transparent; background: transparent; color: var(--text-3); cursor: pointer;
+  transition: border-color var(--dur-fast), color var(--dur-fast), background var(--dur-fast);
 }
+.allowed-x:hover { border-color: var(--line2); color: var(--danger); background: var(--surface-2, rgba(255,255,255,0.03)); }
+/* 区D 自定义 */
+.custom-input { width: 100%; box-sizing: border-box; height: 38px; }
+.ck-lines { display: flex; flex-direction: column; gap: 4px; margin: 8px 0 10px; }
+.ck-line { display: flex; align-items: center; gap: 8px; font-size: var(--font-12); color: var(--text-3); }
+.ck-line.on { color: var(--text-2); }
+.ck-mark { width: 16px; text-align: center; font-weight: 700; }
+.ck-mark.ok { color: var(--ok); }
+.ck-mark.bad { color: var(--danger); }
+.ck-label { min-width: 90px; }
+.ck-detail { color: var(--text-3); }
+.custom-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.custom-block-note { font-size: var(--font-12); color: var(--warn); }
 </style>
