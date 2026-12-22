@@ -1,23 +1,28 @@
 <script setup lang="ts">
-// UI-3g W4 表情库整页重塑（先列既有功能并逐项映射到新结构；规格无存储支撑的项按报告注记保留/省略）：
-// 既有功能 → 新位置：
-//  上传/导入 JSON（importStickers）→ 工具条「上传」+ 拖放区（进度=导入中，结果行=导入 X 跳过 Y）
-//  收集/自动打标/目录概率/429 开关 → 「设置」折叠卡（原样保留）
-//  打标提示词（默认/自定义/保存/恢复）→ 设置折叠卡内（原样保留）
-//  网格 1:1 缩略图 + 描述 + 已标注徽标 → 主卡网格（自适应 6~8 列；lazy；名称=描述，无 name 字段）
-//  多选/全选/取消 + 批量打标/批量删除（ConfirmDialog）→ 工具条（全选/补全未标注）+ 底部粘选条（选中>0 出现）
-//  单条 打标/编辑描述/删除 → 网格 hover 操作；编辑走 AppDrawer（大图预览+描述，替代旧 modal）
-//  打标队列 状态聚合 + 10s 轮询 + 行内 15 行分页 → 折叠一行「队列 · N 项 · 空闲/进行中」，展开 = RecordPanel
-//    + 重试失败 + 行详情抽屉内「移除」（RecordPanel drawer-actions 槽）
-//  分页 50/页 → 60/页 + 加载更多
-// 规格项映射注记（报告 §W4 同步）：
-//  - 「名称/标签 chips/关键词」无存储字段（stickers 表仅 hash/ext/bytes/chat_id/sender/first_seen/use_count/description）→ 卡片名称=描述；标签 chips 省略
-//  - 「来源/启用」过滤无存储字段 → 过滤 = 全部/已打标/未打标；「启用」过滤省略
-//  - 「排序 时间/名称」= first_seen 降序 / 描述字典序（已加载范围内本地排序）
-//  - 「开始/暂停」无后端端点（零后端改动）→ 保留「重试失败」（retryFailedLabels）；暂停省略
-//  - 描述编辑 0/60 字 + 留空清除（既有行为保留）
+// UI-3h T2 表情库打标工作台（§2.1 先核实 API；§2.2 页面结构；§2.3 功能零丢失逐项打勾）
+//
+// §2.1 核实记录（写入报告 §0）：
+//   - 打标队列端点 GET /api/stickers/label_queue → { ok, pending, running, failed, done, items }
+//   - 条目字段 LabelTaskRow { id, hash, status, attempts, error, created_at, updated_at }
+//   - 状态枚举 status: 'pending' | 'running' | 'done' | 'failed'
+//   - 服务端计数：有（pending/running/failed/done 由 store.label_stats() 聚合）
+//   - 失败原因字段：有（error 列，最近一次失败信息）
+//   - 轮询间隔：10s（既有 setInterval(loadQueue, 10_000)）
+//   四状态判定（§2.1）：已打标 = description 非空；打标中 = 该 hash 在队列中 pending/running；
+//   失败 = 该 hash 在队列中最近一次 failed；未打标 = 其余。全部可判，无需「判不出」兜底。
+//
+// 功能零丢失映射（§2.3，逐项）：
+//  上传/导入 JSON=importStickers / 导出=doExport / 收集开关=toggleCollect / 自动打标=toggleAutolabel /
+//  目录概率=saveProbability / 429=toggleForever / 打标提示词默认·保存·恢复=load/save/resetPrompt /
+//  搜索=search / 排序=sort(时间/使用次数/状态) / 网格=grid / 多选·全选·取消=selected /
+//  批量打标=enqueueSelected / 批量删除=deleteSelected / 单条打标=enqueueSingle / 描述编辑=saveEdit /
+//  单条删除=remove / 队列状态聚合·轮询·分页·移除=loadQueue(10s)+RecordPanel / 重试失败=retryFailed /
+//  补全未标注=enqueueMissing / 加载更多=loadMore / 说明=底部 hint 卡。
+//
+// 新增（§2.2）：状态条四格 + 分段进度条；网格左上状态角标；底行 使用次数·来源会话名(useChatName)；
+//  详情抽屉（大图 + 状态徽标 + 描述编辑 0/60 + AI 打标/保存/删除 + 队列中第 N 位 + 完成高亮 1.2s）。
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { Check, Image as ImageIcon, Pencil } from 'lucide-vue-next'
+import { Check, Image as ImageIcon, Pencil, Trash2, Sparkles } from 'lucide-vue-next'
 import {
   deleteLabelItem,
   deleteSticker,
@@ -45,36 +50,84 @@ import EmptyState from '../components/EmptyState.vue'
 import AppDrawer from '../components/AppDrawer.vue'
 import RecordPanel from '../components/RecordPanel.vue'
 import type { RPColumn, RPFilter } from '../components/RecordPanel.vue'
+import { useChatName } from '../composables/useChatName'
 
 const GRID_PAGE = 60
+const { chatName, refresh: refreshChats } = useChatName()
 
-// ---------- 主网格（搜索/过滤/排序 + 60/页加载更多） ----------
+// ---------- 四状态（§2.1 判定） ----------
+type StkStatus = 'labeled' | 'labeling' | 'failed' | 'unlabeled'
+const STATUS_META: Record<StkStatus, { label: string; color: string }> = {
+  labeled: { label: '已打标', color: 'var(--ok)' },
+  labeling: { label: '打标中', color: 'var(--acc-cyan, #22d3ee)' },
+  failed: { label: '失败', color: 'var(--danger)' },
+  unlabeled: { label: '未打标', color: 'var(--text-3)' },
+}
+
+// ---------- 主网格（搜索 / 状态筛选 / 排序 + 60/页加载更多） ----------
 const items = ref<StickerMeta[]>([])
 const total = ref(0)
 const offset = ref(0)
 const loading = ref(true)
 const gridPage = ref(1)
 const search = ref('')
-const filter = ref<'all' | 'labeled' | 'unlabeled'>('all')
-const sort = ref<'time' | 'name'>('time')
+// §2.2 排序 = 时间 / 使用次数 / 状态
+const sort = ref<'time' | 'uses' | 'status'>('time')
+// §2.2 状态条点击即筛选网格（四态 + 全部）
+const statusFilter = ref<'all' | StkStatus>('all')
+
+// 队列按 hash 归集（含 pending/running/failed/done 全量最近 50）
+const qByHash = computed(() => {
+  const map = new Map<string, LabelTaskRow[]>()
+  for (const r of queue.value?.items ?? []) {
+    const arr = map.get(r.hash) ?? []
+    arr.push(r)
+    map.set(r.hash, arr)
+  }
+  return map
+})
+// 打标中（pending/running）的 hash 集合 → 抽屉「禁止重复入队」
+const activeHashes = computed(() => {
+  const s = new Set<string>()
+  for (const r of queue.value?.items ?? []) if (r.status === 'pending' || r.status === 'running') s.add(r.hash)
+  return s
+})
+// 队列位置（§2.2「第 N 位」）：active 按 id 升序（worker 串行、FIFO），无服务端 position 字段 → 计算值（报告注记）
+const queuePos = computed(() => {
+  const active = (queue.value?.items ?? []).filter((r) => r.status === 'pending' || r.status === 'running')
+  active.sort((a, b) => a.id - b.id)
+  const m = new Map<string, number>()
+  active.forEach((r, i) => m.set(r.hash, i + 1))
+  return m
+})
+function statusOf(m: StickerMeta): StkStatus {
+  if (m.description) return 'labeled'
+  const recs = qByHash.value.get(m.content_hash) ?? []
+  if (recs.some((r) => r.status === 'pending' || r.status === 'running')) return 'labeling'
+  if (recs.some((r) => r.status === 'failed')) return 'failed'
+  return 'unlabeled'
+}
 
 const displayItems = computed(() => {
   let list = items.value
+  if (statusFilter.value !== 'all') list = list.filter((m) => statusOf(m) === statusFilter.value)
   const q = search.value.trim().toLowerCase()
   if (q) {
-    list = list.filter((m) =>
-      (m.description ?? '').toLowerCase().includes(q) ||
-      m.content_hash.toLowerCase().includes(q) ||
-      m.chat_id.toLowerCase().includes(q),
+    list = list.filter(
+      (m) =>
+        (m.description ?? '').toLowerCase().includes(q) ||
+        m.content_hash.toLowerCase().includes(q) ||
+        m.chat_id.toLowerCase().includes(q),
     )
   }
-  if (filter.value === 'labeled') list = list.filter((m) => m.description)
-  else if (filter.value === 'unlabeled') list = list.filter((m) => !m.description)
-  return [...list].sort((a, b) =>
-    sort.value === 'time'
-      ? b.first_seen - a.first_seen
-      : String(a.description ?? '').localeCompare(String(b.description ?? ''), 'zh'),
-  )
+  return [...list].sort((a, b) => {
+    if (sort.value === 'uses') return b.use_count - a.use_count
+    if (sort.value === 'status') {
+      const order: Record<StkStatus, number> = { labeled: 0, labeling: 1, failed: 2, unlabeled: 3 }
+      return order[statusOf(a)] - order[statusOf(b)] || b.first_seen - a.first_seen
+    }
+    return b.first_seen - a.first_seen // time
+  })
 })
 const shownItems = computed(() => displayItems.value.slice(0, gridPage.value * GRID_PAGE))
 const hasMoreLocal = computed(() => shownItems.value.length < displayItems.value.length)
@@ -92,21 +145,31 @@ async function load(reset = false) {
     loading.value = false
   }
 }
-
-// 加载更多：先把已加载范围内未显示的翻完，再取服务端下一页
 function loadMore() {
   if (hasMoreLocal.value) gridPage.value++
   else load()
 }
 
-// ---------- 收集/自动打标/概率/429（设置卡，原样保留） ----------
+// §2.2 状态条四格计数（口径：已加载 N 张中；服务端全量 per-state 无端点，仅队列聚合，故按已加载）
+const statusCounts = computed(() => {
+  const c = { labeled: 0, labeling: 0, failed: 0, unlabeled: 0 }
+  for (const m of items.value) c[statusOf(m)]++
+  return c
+})
+const segs = computed(() => [
+  { key: 'labeled' as StkStatus, count: statusCounts.value.labeled },
+  { key: 'labeling' as StkStatus, count: statusCounts.value.labeling },
+  { key: 'failed' as StkStatus, count: statusCounts.value.failed },
+  { key: 'unlabeled' as StkStatus, count: statusCounts.value.unlabeled },
+])
+
+// ---------- 收集 / 自动打标 / 概率 / 429（设置卡，原样保留） ----------
 const collectOn = ref(true)
 const collectLoaded = ref(false)
 const autolabelOn = ref(false)
 const probText = ref('100')
 const foreverOn = ref(false)
 const probBusy = ref(false)
-
 async function loadCollectFlag() {
   try {
     const cfg = await getConfig()
@@ -158,11 +221,10 @@ async function saveProbability() {
   }
 }
 
-// ---------- 批量选择（粘选条；选中>0 出现） ----------
+// ---------- 批量选择（粘选条；选中 >0 出现） ----------
 const selected = ref<Set<string>>(new Set())
 const batchBusy = ref(false)
 const enqueueBusy = ref(false)
-
 function toggleSelect(hash: string) {
   const s = new Set(selected.value)
   if (s.has(hash)) s.delete(hash)
@@ -231,16 +293,16 @@ async function enqueueSingle(hash: string) {
   } catch { /* toast 已提示 */ }
 }
 
-// ---------- 编辑描述（AppDrawer 大图预览 + 0/60；替代旧 modal） ----------
+// ---------- 详情/编辑抽屉（§2.2：大图 + 状态徽标 + 描述 0/60 + AI 打标/保存/删除 + 队列中第 N 位 + 完成高亮） ----------
 const editingHash = ref('')
 const editText = ref('')
 const savingEdit = ref(false)
-const editingItem = computed(() => items.value.find((m) => m.content_hash === editingHash.value) ?? null)
-function startEdit(m: StickerMeta) {
+const openItem = computed(() => items.value.find((m) => m.content_hash === editingHash.value) ?? null)
+function openDetail(m: StickerMeta) {
   editingHash.value = m.content_hash
   editText.value = m.description || ''
 }
-function cancelEdit() {
+function closeDrawer() {
   editingHash.value = ''
   editText.value = ''
 }
@@ -253,13 +315,28 @@ async function saveEdit() {
     const m = items.value.find((x) => x.content_hash === hash)
     if (m) m.description = r.description
     toast(r.description ? '已保存描述' : '已清除描述')
-    cancelEdit()
+    closeDrawer()
   } catch { /* toast 已提示 */ } finally {
     savingEdit.value = false
   }
 }
+// 抽屉内 AI 打标（入队后禁止重复）
+async function drawerEnqueue() {
+  const m = openItem.value
+  if (!m || activeHashes.value.has(m.content_hash)) return
+  await enqueueSingle(m.content_hash)
+}
+// 「队列中 · 第 N 位」
+const openPos = computed(() => {
+  if (!openItem.value) return 0
+  return queuePos.value.get(openItem.value.content_hash) ?? 0
+})
+const openInQueue = computed(() => {
+  const m = openItem.value
+  return !!m && activeHashes.value.has(m.content_hash)
+})
 
-// ---------- 上传/导入（拖放区 + 文件选择；进度=导入中；结果行） ----------
+// ---------- 上传 / 导入（拖放区 + 文件选择；进度=导入中；结果行） ----------
 const importBusy = ref(false)
 const importResult = ref('')
 async function onImportFile(ev: Event) {
@@ -291,24 +368,52 @@ function doExport() {
   window.open(stickersExportUrl(), '_blank')
 }
 
-// ---------- 打标队列（折叠一行；展开 = RecordPanel；10s 轮询） ----------
+// ---------- 打标队列（§2.2 队列卡：标题行 + 实时计数 + 迷你进度 + 补全/重试；展开 = RecordPanel） ----------
 const queue = ref<{ pending: number; running: number; failed: number; done: number; items: LabelTaskRow[] } | null>(null)
 const queueOpen = ref(false)
 const retryBusy = ref(false)
 const QUEUE_STATUS: Record<string, string> = { pending: '待打标', running: '处理中', done: '已完成', failed: '失败' }
 
+// §2.2 完成高亮：轮询到 done → 刷新该条描述 + 背景高亮 1.2s
+const flashHashes = ref<Set<string>>(new Set())
+const prevActive = ref<Set<string>>(new Set())
+function refreshDescriptions() {
+  if (!items.value.length) return
+  getStickers(items.value.length, 0).then((r) => {
+    const map = new Map(r.items.map((m) => [m.content_hash, m.description] as const))
+    for (const m of items.value) {
+      const d = map.get(m.content_hash)
+      if (d !== undefined) m.description = d
+    }
+  }).catch(() => {})
+}
 async function loadQueue() {
   try {
-    queue.value = await getLabelQueue()
+    const q = await getLabelQueue()
+    const active = new Set(q.items.filter((r) => r.status === 'pending' || r.status === 'running').map((r) => r.hash))
+    const doneNow = new Set(q.items.filter((r) => r.status === 'done').map((r) => r.hash))
+    // 新完成 = 上轮在 active、本轮变 done（且不仍 active）
+    const newlyDone = [...prevActive.value].filter((h) => doneNow.has(h) && !active.has(h))
+    queue.value = q
+    if (newlyDone.length) {
+      newlyDone.forEach((h) => {
+        flashHashes.value.add(h)
+        setTimeout(() => flashHashes.value.delete(h), 1200)
+      })
+      refreshDescriptions()
+    }
+    prevActive.value = active
   } catch { /* 轮询静默失败 */ }
 }
 function queueBusy() {
   return !!queue.value && queue.value.running > 0
 }
-function queueCount() {
-  if (!queue.value) return 0
-  return queue.value.items.length
-}
+// 迷你进度（已打标占队列最近行比例；按 done/总行数）
+const queuePct = computed(() => {
+  const q = queue.value
+  if (!q || q.items.length === 0) return 0
+  return Math.round((q.done / q.items.length) * 100)
+})
 
 async function retryFailed() {
   retryBusy.value = true
@@ -356,7 +461,6 @@ const promptDefault = ref('')
 const promptModified = ref(false)
 const promptBusy = ref(false)
 const promptLoaded = ref(false)
-
 async function loadPrompt() {
   try {
     const p = await getLabelPrompt()
@@ -396,6 +500,7 @@ onMounted(() => {
   loadCollectFlag()
   loadQueue()
   loadPrompt()
+  refreshChats()
   pollTimer = setInterval(loadQueue, 10_000)
 })
 onUnmounted(() => {
@@ -408,18 +513,34 @@ onUnmounted(() => {
   <div class="page-stack">
     <div class="head"><div class="eyebrow">STICKERS</div><h1 class="page-title">表情库</h1></div>
 
-    <!-- 工具条：搜索 + 过滤（已打标/未打标）+ 排序（时间/名称）+ 刷新 + 上传/导出 -->
+    <!-- §2.2 状态条：四格（未打标/打标中/已打标/失败，色点+数量+标签，点击筛选）+ 右侧分段进度条 -->
+    <div class="status-bar">
+      <div class="st-cell" v-for="s in segs" :key="s.key" :class="{ on: statusFilter === s.key }" @click="statusFilter = statusFilter === s.key ? 'all' : s.key">
+        <span class="st-dot" :style="{ background: STATUS_META[s.key].color }"></span>
+        <span class="st-num">{{ s.count }}</span>
+        <span class="st-label">{{ STATUS_META[s.key].label }}</span>
+      </div>
+      <div class="seg-progress">
+        <div class="seg-track">
+          <span
+            v-for="s in segs" :key="s.key"
+            :class="'seg-' + s.key"
+            :style="{ flexGrow: s.count || 0, flexBasis: 0, minWidth: s.count ? 6 : 0 }"
+            :title="`${STATUS_META[s.key].label} ${s.count}`"
+          ></span>
+        </div>
+        <span class="seg-cap">已打标 {{ statusCounts.labeled }} / 已加载 {{ items.length }} 张</span>
+      </div>
+    </div>
+
+    <!-- 工具条：搜索(描述) / 排序(时间/使用次数/状态) / 刷新 / 上传 / 导出 / 补全未标注 / 全选 -->
     <div class="card reveal d1">
       <div class="toolbar">
-        <input v-model="search" class="input search" placeholder="搜索描述 / hash / 会话" />
-        <select v-model="filter" class="input sel">
-          <option value="all">全部</option>
-          <option value="labeled">已打标</option>
-          <option value="unlabeled">未打标</option>
-        </select>
+        <input v-model="search" class="input search" placeholder="搜索描述" />
         <select v-model="sort" class="input sel">
           <option value="time">按时间</option>
-          <option value="name">按名称</option>
+          <option value="uses">按使用次数</option>
+          <option value="status">按状态</option>
         </select>
         <button class="btn btn-secondary small" @click="load(true)">刷新</button>
         <span class="toolbar-spacer"></span>
@@ -441,13 +562,14 @@ onUnmounted(() => {
         {{ importBusy ? '导入中…' : importResult }}
       </div>
 
-      <!-- 网格（1:1 缩略图 lazy + 名称=描述 + 已标注徽标；hover 复选框 + 编辑/打标/删除；60/页） -->
+      <!-- 网格卡：1:1 lazy 缩略图 + 左上状态角标 + 描述两行(未打标=待打标) + 底行(使用次数·来源会话名) + 悬浮复选框/操作 -->
       <div v-if="shownItems.length" class="grid">
         <div
           v-for="m in shownItems"
           :key="m.content_hash"
           class="sticker-cell"
-          :class="{ selected: selected.has(m.content_hash) }"
+          :class="{ selected: selected.has(m.content_hash), flash: flashHashes.has(m.content_hash) }"
+          @click="openDetail(m)"
         >
           <input
             type="checkbox"
@@ -456,20 +578,30 @@ onUnmounted(() => {
             @click.stop
             @change="toggleSelect(m.content_hash)"
           />
-          <span v-if="m.description" class="cell-badge" title="已标注"><Check :size="12" /></span>
+          <span class="cell-status" :class="'st-' + statusOf(m)" :title="STATUS_META[statusOf(m)].label">
+            <!-- 未打标灰点 / 打标中青绿脉冲环 / 已打标绿勾 / 失败红叹号（内联 SVG，currentColor） -->
+            <span v-if="statusOf(m) === 'labeled'" class="cs-mark cs-ok"><Check :size="11" /></span>
+            <svg v-else-if="statusOf(m) === 'failed'" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v9M12 18h.01"/></svg>
+            <span v-else-if="statusOf(m) === 'labeling'" class="cs-pulse"></span>
+            <span v-else class="cs-dot"></span>
+          </span>
           <img :src="stickerRawUrl(m.content_hash)" alt="" loading="lazy" />
-          <div class="sticker-desc" :title="m.description || ''">{{ m.description || '未标注' }}</div>
+          <div class="sticker-desc" :title="m.description || ''">{{ m.description || '待打标' }}</div>
+          <div class="sticker-foot">
+            <span class="st-use">使用 {{ m.use_count }}</span>
+            <span class="st-src" :title="m.chat_id">{{ m.chat_id === 'import' ? '导入' : chatName(m.chat_id) }}</span>
+          </div>
           <div class="mask">
-            <button class="btn btn-secondary small" title="加入打标队列" @click="enqueueSingle(m.content_hash)">打标</button>
-            <button class="btn btn-secondary small" title="编辑描述" @click="startEdit(m)"><Pencil :size="12" /></button>
-            <button class="btn btn-danger-outline small" title="删除" @click="remove(m)">删除</button>
+            <button class="btn btn-secondary small" title="加入打标队列" @click.stop="enqueueSingle(m.content_hash)"><Sparkles :size="12" /></button>
+            <button class="btn btn-secondary small" title="编辑描述" @click.stop="openDetail(m)"><Pencil :size="12" /></button>
+            <button class="btn btn-danger-outline small" title="删除" @click.stop="remove(m)"><Trash2 :size="12" /></button>
           </div>
         </div>
       </div>
       <EmptyState
         v-else-if="!loading"
         :icon="ImageIcon"
-        title="表情库还是空的"
+        :title="statusFilter !== 'all' || search ? '没有符合条件的表情' : '表情库还是空的'"
         description="在会话中给机器人发送图片即可自动收集（≤5MB，png/jpg/gif/webp）；或用右上「上传」导入导出的 JSON"
       />
       <div v-if="hasMoreLocal || hasMoreServer" class="more-row">
@@ -477,7 +609,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 多选批量条（sticky 底部；选中 >0 出现）：已选 N / 批量打标 / 批量删除（ConfirmDialog）/ 取消 -->
+    <!-- 选择条（选中 >0 出现，粘底）：已选 N / 批量打标 / 批量删除（ConfirmDialog）/ 取消 -->
     <div v-if="selected.size" class="batch-bar">
       <span class="batch-count">已选 {{ selected.size }}</span>
       <button class="btn btn-secondary small" :disabled="enqueueBusy" @click="enqueueSelected">
@@ -489,23 +621,24 @@ onUnmounted(() => {
       <button class="btn" @click="clearSelection">取消</button>
     </div>
 
-    <!-- 打标队列卡：默认折叠一行「队列 · N 项 · 空闲/进行中」；展开 = RecordPanel + 重试失败 + 抽屉内移除 -->
+    <!-- 打标队列卡：标题行（实时计数 等待/进行中/失败 + 迷你进度 + 补全未标注/重试失败）；展开 = RecordPanel -->
     <div v-if="queue" class="card reveal d2">
       <details :open="queueOpen" @toggle="queueOpen = ($event.target as HTMLDetailsElement).open">
         <summary class="queue-line">
-          <span class="ql-main">打标队列 · {{ queueCount() }} 项 · {{ queueBusy() ? '进行中' : '空闲' }}</span>
-          <span class="ql-stats">
-            待打标 {{ queue.pending }} · 处理中 {{ queue.running }} · 已完成 {{ queue.done }} · 失败 {{ queue.failed }}
+          <span class="ql-main">打标队列</span>
+          <span class="ql-stats">等待 {{ queue.pending }} · 进行中 {{ queue.running }} · 失败 {{ queue.failed }}</span>
+          <span class="ql-mini">
+            <span class="mini-track"><span class="mini-fill" :style="{ width: queuePct + '%' }"></span></span>
+            <span class="mini-num">{{ queuePct }}%</span>
           </span>
-          <span v-if="queue.failed > 0" class="ql-err">失败 {{ queue.failed }}</span>
-        </summary>
-        <div class="queue-body">
-          <div class="queue-actions">
-            <button v-if="queue.failed > 0" class="btn btn-secondary small" :disabled="retryBusy" @click="retryFailed">
+          <span class="ql-btns">
+            <button class="btn btn-secondary small" :disabled="enqueueBusy" @click="enqueueMissing">补全未标注</button>
+            <button v-if="queue.failed > 0" class="btn btn-danger-outline small" :disabled="retryBusy" @click="retryFailed">
               {{ retryBusy ? '重排中…' : '重试失败' }}
             </button>
-            <button class="btn btn-link small" @click="loadQueue">刷新</button>
-          </div>
+          </span>
+        </summary>
+        <div class="queue-body">
           <RecordPanel
             :rows="queueRows"
             :columns="queueColumns"
@@ -528,10 +661,10 @@ onUnmounted(() => {
       </details>
     </div>
 
-    <!-- 设置卡（收集/自动打标/目录概率/429/提示词；折叠收纳，功能原样保留） -->
+    <!-- 设置卡（收集 / 自动打标 / 目录概率 / 429 / 打标提示词；折叠收纳，原样保留） -->
     <div class="card reveal d3">
       <details>
-        <summary class="set-summary">设置（收集 / 自动打标 / 目录概率 / 提示词）</summary>
+        <summary class="set-summary">设置（收集 / 自动打标 / 目录概率 / 429 / 提示词）</summary>
         <div class="set-body">
           <div class="switch-row">
             <span class="switch-label" title="收集会话中的图片表情">收集开关</span>
@@ -542,7 +675,7 @@ onUnmounted(() => {
             <ToggleSwitch v-if="collectLoaded" :model-value="autolabelOn" @update:model-value="toggleAutolabel" />
           </div>
           <div class="switch-row">
-            <span class="switch-label" title="bot 携带表情包的比例；100 = 只要模型想发就发（默认）；调低可节省目录 token">目录概率</span>
+            <span class="switch-label" title="bot 携带表情包的比例；100 = 只要模型想发就发（默认）">目录概率</span>
             <span class="prob-wrap">
               <input
                 v-model="probText"
@@ -590,26 +723,44 @@ onUnmounted(() => {
       </details>
     </div>
 
-    <!-- 编辑描述抽屉（大图预览 + 0/60；替代旧 modal；留空保存 = 清除标注） -->
-    <AppDrawer :open="!!editingHash" @close="cancelEdit">
-      <div v-if="editingItem" class="edit-drawer">
-        <div class="eyebrow">EDIT</div>
-        <h2 class="d-title">编辑描述</h2>
-        <img class="d-img" :src="stickerRawUrl(editingItem.content_hash)" alt="" />
+    <!-- 说明卡（保留） -->
+    <div class="card reveal d4">
+      <div class="card-title">说明</div>
+      <div class="hint">
+        表情库收集会话中的图片（≤5MB，png/jpg/gif/webp），仅存本地数据目录。「AI 打标」将表情加入后台队列（需先在模型页绑定视觉供应商），worker 串行生成描述，遇限流自动退避；
+        队列每 10 秒刷新，完成后该条自动回填描述并高亮提示。带描述的表情会进入机器人回复时的表情目录（配置页可关闭目录注入）。
+      </div>
+    </div>
+
+    <!-- §2.2 详情抽屉：大图 + 状态徽标 + 描述编辑(0/60) + AI 打标 / 保存描述 / 删除；入队后显示「队列中 · 第 N 位」并禁止重复入队 -->
+    <AppDrawer :open="!!editingHash" @close="closeDrawer">
+      <div v-if="openItem" class="edit-drawer">
+        <div class="eyebrow">DETAIL</div>
+        <h2 class="d-title">表情详情</h2>
+        <div class="d-head">
+          <img class="d-img" :src="stickerRawUrl(openItem.content_hash)" alt="" />
+          <span class="d-status" :class="'st-' + statusOf(openItem)">{{ STATUS_META[statusOf(openItem)].label }}</span>
+        </div>
+        <div v-if="openInQueue" class="d-queue-pos">
+          队列中 · 第 {{ openPos }} 位
+        </div>
         <textarea
           v-model="editText"
           class="d-textarea"
           rows="3"
           maxlength="60"
-          placeholder="输入描述（同过消毒；留空保存 = 清除标注）"
-          @keyup.esc="cancelEdit"
+          placeholder="描述（同过消毒；留空保存 = 清除标注）"
+          @keyup.esc="closeDrawer"
         ></textarea>
+        <div class="d-count">{{ editText.length }}/60 · 留空 = 清除标注</div>
         <div class="d-foot">
-          <span class="d-count">{{ editText.length }}/60 · 留空 = 清除标注</span>
-          <button class="btn btn-secondary small" :disabled="savingEdit" @click="cancelEdit">取消</button>
-          <button class="btn btn-primary small" :disabled="savingEdit" @click="saveEdit()">
-            {{ savingEdit ? '保存中…' : '保存' }}
+          <button class="btn btn-secondary small" :disabled="openInQueue" @click="drawerEnqueue">
+            <Sparkles :size="12" /> AI 打标
           </button>
+          <button class="btn btn-primary small" :disabled="savingEdit || editText === (openItem.description || '')" @click="saveEdit()">
+            {{ savingEdit ? '保存中…' : '保存描述' }}
+          </button>
+          <button class="btn btn-danger-outline small" @click="remove(openItem)">删除</button>
         </div>
       </div>
     </AppDrawer>
@@ -618,122 +769,138 @@ onUnmounted(() => {
 
 <style scoped>
 .page-title { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
-/* 工具条 */
-.toolbar {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;
+.card-title { font-size: var(--font-14); font-weight: 600; margin-bottom: 12px; }
+.hint { font-size: var(--font-13); color: var(--text-2); }
+.small { padding: 4px 8px; font-size: var(--font-12); height: auto; }
+/* §2.2 状态条 */
+.status-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--r-md);
+  background: var(--bg-glass); margin-bottom: 12px;
 }
+.st-cell {
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  padding: 4px 10px; border-radius: var(--r-sm); border: 1px solid transparent;
+  transition: border-color var(--dur-fast), background var(--dur-fast);
+}
+.st-cell:hover { border-color: var(--line2); }
+.st-cell.on { border-color: var(--line2); background: var(--surface-2, rgba(255,255,255,0.03)); }
+.st-dot { width: 8px; height: 8px; border-radius: 50%; }
+.st-num { font-size: 15px; font-weight: 700; color: var(--text-1); }
+.st-label { font-size: var(--font-12); color: var(--text-2); }
+.seg-progress { flex: 1; min-width: 160px; display: flex; flex-direction: column; gap: 4px; }
+.seg-track { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--surface-2, rgba(255,255,255,0.05)); }
+.seg-track span { display: block; height: 100%; }
+.seg-labeled { background: var(--ok); }
+.seg-labeling { background: var(--acc-cyan, #22d3ee); }
+.seg-failed { background: var(--danger); }
+.seg-unlabeled { background: var(--text-3); opacity: 0.5; }
+.seg-cap { font-size: var(--font-11); color: var(--text-3); }
+/* 工具条 */
+.toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
 .toolbar-spacer { flex: 1; }
 .search { width: 220px; height: 34px; padding: 0 10px; font-size: var(--font-13); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--bg-glass); color: var(--text-1); }
-.sel { width: 110px; height: 34px; padding: 0 8px; font-size: var(--font-13); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--bg-glass); color: var(--text-1); }
+.sel { width: 120px; height: 34px; padding: 0 8px; font-size: var(--font-13); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--bg-glass); color: var(--text-1); }
 .import-line { font-size: var(--font-12); color: var(--ok); margin-bottom: 10px; }
 .import-line.bad { color: var(--danger); }
 /* 网格（自适应 6~8 列；1:1 缩略图 lazy） */
-.grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
-  gap: 8px;
-}
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; }
 .sticker-cell {
-  position: relative;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--line);
-  overflow: hidden;
-  background: var(--bg-glass);
+  position: relative; cursor: pointer;
+  border-radius: var(--r-sm); border: 1px solid var(--line);
+  overflow: hidden; background: var(--bg-glass);
+  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
 }
+.sticker-cell:hover { border-color: var(--line2); }
 .sticker-cell.selected { border-color: var(--acc); }
+/* §2.2 完成高亮 1.2s（仅 box-shadow，无位移） */
+.sticker-cell.flash { animation: stkFlash 1.2s var(--ez); }
+@keyframes stkFlash { 0%, 60% { box-shadow: 0 0 0 2px var(--ok); } 100% { box-shadow: 0 0 0 0 transparent; } }
 .sticker-cell img {
-  width: 100%;
-  aspect-ratio: 1 / 1;
-  object-fit: cover;
-  display: block;
+  width: 100%; aspect-ratio: 1 / 1; object-fit: cover; display: block;
   background: rgba(0, 0, 0, 0.2);
 }
 .cell-check {
-  position: absolute;
-  top: 6px;
-  left: 6px;
-  z-index: 2;
-  width: 16px;
-  height: 16px;
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity var(--dur-fast);
+  position: absolute; top: 6px; left: 6px; z-index: 3;
+  width: 16px; height: 16px; cursor: pointer;
+  opacity: 0; transition: opacity var(--dur-fast);
 }
 .sticker-cell:hover .cell-check, .sticker-cell.selected .cell-check { opacity: 1; }
-.cell-badge {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  z-index: 2;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--ok);
-  color: #fff;
-}
-.sticker-desc {
-  position: absolute;
-  left: 0; right: 0; bottom: 0;
-  padding: 2px 6px;
-  font-size: var(--font-11);
-  line-height: 1.4;
-  color: #fff;
+/* §2.2 左上状态角标 */
+.cell-status {
+  position: absolute; top: 6px; left: 6px; z-index: 2;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; border-radius: 50%;
   background: rgba(0, 0, 0, 0.55);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+}
+.sticker-cell:hover .cell-status, .sticker-cell.selected .cell-status { opacity: 0.4; }
+.st-labeled .cell-status, .cell-status.st-labeled { color: var(--ok); }
+.st-failed .cell-status, .cell-status.st-failed { color: var(--danger); }
+.st-labeling .cell-status, .cell-status.st-labeling { color: var(--acc-cyan, #22d3ee); }
+.cs-mark { display: inline-flex; color: var(--ok); }
+.cs-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); display: block; }
+/* 打标中青绿脉冲环（常驻动画仅 opacity/transform） */
+.cs-pulse {
+  width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid var(--acc-cyan, #22d3ee);
+  animation: stkPulse 1.4s ease-in-out infinite;
+}
+@keyframes stkPulse { 0%, 100% { opacity: 0.4; transform: scale(0.8); } 50% { opacity: 1; transform: scale(1.1); } }
+/* 描述两行 + 底行（使用次数·来源） */
+.sticker-desc {
+  position: absolute; left: 0; right: 0; bottom: 18px;
+  padding: 2px 6px; font-size: var(--font-11); line-height: 1.3;
+  color: #fff; background: rgba(0, 0, 0, 0.55);
+  overflow: hidden; text-overflow: ellipsis; display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   pointer-events: none;
 }
+.sticker-foot {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 1px 6px; font-size: 10px; line-height: 1.4;
+  color: #fff; background: rgba(0, 0, 0, 0.72);
+  pointer-events: none;
+}
+.st-use { font-variant-numeric: tabular-nums; }
+.st-src {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55%;
+  opacity: 0.85;
+}
+/* 悬浮操作 */
 .mask {
-  position: absolute;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.45);
-  display: none;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  padding: 6px;
+  position: absolute; inset: 0; z-index: 2;
+  background: rgba(0, 0, 0, 0.5);
+  display: none; align-items: center; justify-content: center;
+  gap: 6px; flex-wrap: wrap; padding: 6px;
 }
 .sticker-cell:hover .mask { display: flex; }
-/* 粘选条（sticky 底部；选中 >0 出现） */
+/* 选择条 */
 .batch-bar {
-  position: sticky;
-  bottom: 0;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 16px;
-  border: 1px solid var(--line2);
-  border-radius: var(--r-md);
-  background: var(--bg-glass);
-  backdrop-filter: blur(14px);
-  box-shadow: var(--shadow-card);
+  position: sticky; bottom: 0; z-index: 20;
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 16px; border: 1px solid var(--line2); border-radius: var(--r-md);
+  background: var(--bg-glass); backdrop-filter: blur(14px); box-shadow: var(--shadow-card);
 }
 .batch-count { font-size: var(--font-13); color: var(--text-1); font-weight: 600; }
-/* 队列折叠行 */
+/* 队列卡 */
 .queue-line {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  cursor: pointer;
-  font-size: var(--font-13);
-  padding: 4px 0;
-  user-select: none;
-  list-style: none;
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  cursor: pointer; font-size: var(--font-13); padding: 4px 0;
+  user-select: none; list-style: none;
 }
 .queue-line::-webkit-details-marker { display: none; }
 .queue-line::before { content: '▸'; color: var(--text-3); transition: transform var(--dur-fast); }
 details[open] > .queue-line::before { transform: rotate(90deg); }
-.queue-line .ql-main { font-weight: 600; color: var(--text-1); }
-.queue-line .ql-stats { color: var(--text-2); font-size: var(--font-12); }
-.queue-line .ql-err { color: var(--danger); font-size: var(--font-12); }
+.ql-main { font-weight: 600; color: var(--text-1); }
+.ql-stats { color: var(--text-2); font-size: var(--font-12); }
+.ql-err { color: var(--danger); font-size: var(--font-12); }
+.ql-btns { display: inline-flex; gap: 8px; margin-left: auto; }
+.ql-mini { display: inline-flex; align-items: center; gap: 6px; }
+.mini-track { width: 80px; height: 6px; border-radius: 3px; background: var(--surface-2, rgba(255,255,255,0.05)); overflow: hidden; }
+.mini-fill { display: block; height: 100%; background: var(--ok); }
+.mini-num { font-size: var(--font-11); color: var(--text-3); }
 .queue-body { margin-top: 10px; }
-.queue-actions { display: flex; gap: 8px; margin-bottom: 8px; }
 /* 设置卡 */
 .set-summary { cursor: pointer; font-size: var(--font-14); font-weight: 600; color: var(--text-1); user-select: none; list-style: none; }
 .set-summary::-webkit-details-marker { display: none; }
@@ -742,60 +909,53 @@ details[open] > .queue-line::before { transform: rotate(90deg); }
 .switch-label { font-size: var(--font-13); color: var(--text-2); }
 .prob-wrap { display: inline-flex; align-items: center; gap: 4px; }
 .prob-input {
-  width: 56px;
-  padding: 2px 6px;
-  font-size: var(--font-13);
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
-  background: var(--bg-glass);
-  color: var(--text-1);
+  width: 56px; padding: 2px 6px; font-size: var(--font-13);
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--bg-glass); color: var(--text-1);
 }
 .prompt-block { margin-top: 6px; }
 .prompt-head { display: flex; justify-content: space-between; margin-bottom: 6px; }
 .prompt-flag { font-size: var(--font-12); color: var(--text-2); }
 .prompt-flag.modified { color: var(--acc); }
 .prompt-input {
-  width: 100%;
-  box-sizing: border-box;
-  resize: vertical;
-  padding: 8px;
-  font-size: var(--font-13);
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
-  background: var(--bg-glass);
-  color: var(--text-1);
+  width: 100%; box-sizing: border-box; resize: vertical; padding: 8px;
+  font-size: var(--font-13); border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--bg-glass); color: var(--text-1);
 }
 .prompt-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 .prompt-hint { font-size: var(--font-12); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 360px; }
-/* 编辑抽屉 */
+/* 详情抽屉 */
 .edit-drawer { display: flex; flex-direction: column; gap: 10px; }
 .d-title { font-size: 18px; font-weight: 600; margin: 4px 0 2px; color: var(--text-1); }
+.d-head { display: flex; align-items: flex-start; gap: 12px; }
 .d-img {
-  width: 160px;
-  height: 160px;
-  object-fit: cover;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--line);
-  align-self: center;
+  width: 140px; height: 140px; object-fit: cover;
+  border-radius: var(--r-sm); border: 1px solid var(--line); flex: none;
 }
+.d-status {
+  align-self: flex-start; margin-top: 4px;
+  font-size: var(--font-12); padding: 2px 8px; border-radius: var(--r-pill);
+  border: 1px solid var(--line2); color: var(--text-2);
+}
+.d-status.st-labeled { color: var(--ok); border-color: var(--ok); }
+.d-status.st-labeling { color: var(--acc-cyan, #22d3ee); border-color: var(--acc-cyan, #22d3ee); }
+.d-status.st-failed { color: var(--danger); border-color: var(--danger); }
+.d-queue-pos { font-size: var(--font-13); color: var(--acc-cyan, #22d3ee); }
 .d-textarea {
-  width: 100%;
-  box-sizing: border-box;
-  resize: vertical;
-  padding: 8px;
-  font-size: var(--font-13);
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
-  background: var(--bg-glass);
-  color: var(--text-1);
+  width: 100%; box-sizing: border-box; resize: vertical; padding: 8px;
+  font-size: var(--font-13); border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--bg-glass); color: var(--text-1);
 }
-.d-foot { display: flex; align-items: center; gap: 8px; }
-.d-count { font-size: var(--font-12); color: var(--text-3); margin-right: auto; }
+.d-count { font-size: var(--font-12); color: var(--text-3); }
+.d-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 /* 通用 */
-.small { padding: 4px 8px; font-size: var(--font-12); height: auto; }
 .check-label {
   display: flex; align-items: center; gap: 6px;
   font-size: var(--font-13); color: var(--text-2); cursor: pointer; user-select: none;
 }
 .more-row { margin-top: 12px; }
+@media (prefers-reduced-motion: reduce) {
+  .cs-pulse { animation: none; }
+  .sticker-cell.flash { animation: none; box-shadow: 0 0 0 2px var(--ok); }
+}
 </style>
