@@ -68,6 +68,16 @@ const PRIVILEGED = ['sudo', 'su', 'rm', 'dd', 'mkfs', 'shutdown', 'reboot', 'hal
 function tokensOf(cmd: string): string[] {
   return cmd.trim().split(/\s+/).filter(Boolean)
 }
+// UI-3i T4 命令/参数分显：命令词 = 首 token，参数 = 余下 token。
+// 分词安全依据：后端 deny_check（server/src/chat/tools.rs）METACHARS（:23-25，含引号）、
+// 引号双保险拒（:44-47）、非法空白拒（:58-60）→ 白名单条目内不存在引号/歧义语义，
+// 按空白切分是确定性的（API 的 tokens 字段为整条字符串，自定义输入按空白切分）。
+function cmdOf(s: string): string {
+  return s.trim().split(/\s+/).filter(Boolean)[0] ?? ''
+}
+function argsOf(s: string): string[] {
+  return s.trim().split(/\s+/).filter(Boolean).slice(1)
+}
 function checkTokens(cmd: string): { ok: boolean; detail: string } {
   const n = tokensOf(cmd).length
   return { ok: n <= MAX_TOKENS, detail: `${n} / ${MAX_TOKENS} 词` }
@@ -289,7 +299,12 @@ onMounted(() => {
           <div class="tile-body">
             <div class="tile-top">
               <span class="tile-ico" :style="{ color: CAT[b.cat].color }" v-html="svgIcon(b.cat)"></span>
-              <span class="tile-cmd mono">{{ b.cmd }}</span>
+              <span class="cmd-split mono">
+                <span class="cmd-word">{{ cmdOf(b.cmd) }}</span>
+                <span v-if="argsOf(b.cmd).length" class="cmd-args">
+                  <span v-for="(a, i) in argsOf(b.cmd)" :key="i" class="cmd-arg">{{ a }}</span>
+                </span>
+              </span>
             </div>
             <div class="tile-desc">{{ b.desc }}</div>
             <button
@@ -314,7 +329,12 @@ onMounted(() => {
       <ul v-if="rules.length" class="allowed-list">
         <li v-for="r in rules" :key="r.id" class="allowed-row">
           <span class="allowed-ico" :style="{ color: CAT[catOf(r.tokens)].color }" v-html="svgIcon(catOf(r.tokens))"></span>
-          <span class="mono allowed-cmd">{{ r.tokens }}</span>
+          <span class="cmd-split mono">
+            <span class="cmd-word">{{ cmdOf(r.tokens) }}</span>
+            <span v-if="argsOf(r.tokens).length" class="cmd-args">
+              <span v-for="(a, i) in argsOf(r.tokens)" :key="i" class="cmd-arg">{{ a }}</span>
+            </span>
+          </span>
           <span class="allowed-desc">{{ BUILTIN.find((b) => b.cmd === r.tokens.trim())?.desc ?? '自定义命令' }}</span>
           <span v-if="precheckReason(r.tokens)" class="allowed-norun" :title="precheckReason(r.tokens) || ''">
             不会执行 · {{ precheckReason(r.tokens) }}
@@ -337,6 +357,16 @@ onMounted(() => {
         placeholder="输入完整命令，如 ls -la"
         spellcheck="false"
       />
+      <!-- UI-3i T4：解析行（输入非空时出现）；命令词 + 参数胶囊（无参数显示「无参数」） -->
+      <div v-if="customCmd.trim()" class="parse-line">
+        <span class="parse-label">命令</span>
+        <span class="parse-cmd mono">{{ cmdOf(customCmd) }}</span>
+        <span class="parse-label">参数</span>
+        <span v-if="argsOf(customCmd).length" class="cmd-args">
+          <span v-for="(a, i) in argsOf(customCmd)" :key="i" class="cmd-arg">{{ a }}</span>
+        </span>
+        <span v-else class="cmd-args-none">无参数</span>
+      </div>
       <div class="ck-lines">
         <div class="ck-line" :class="{ on: !!customCmd.trim() }">
           <span class="ck-mark" :class="customCmd.trim() ? (cTok.ok ? 'ok' : 'bad') : ''">{{ customCmd.trim() ? (cTok.ok ? '✓' : '✗') : '' }}</span>
@@ -424,7 +454,18 @@ onMounted(() => {
 .tile-body { flex: 1; min-width: 0; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
 .tile-top { display: flex; align-items: center; gap: 8px; }
 .tile-ico { display: inline-flex; flex: none; }
-.tile-cmd { font-size: 14px; font-family: var(--font-mono, monospace); color: var(--text-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* UI-3i T4 命令/参数分显：命令词 mono 15/600 text-1；参数胶囊 mono 12.5 text-2
+   bg rgba(255,255,255,.06) radius 4 padding 1px 6px；参数间距 4px；命令↔首参 8px */
+.cmd-split { display: inline-flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
+.cmd-word { font-size: 15px; font-weight: 600; color: var(--text-1); white-space: nowrap; }
+.cmd-args { display: inline-flex; gap: 4px; }
+.cmd-arg {
+  font-size: 12.5px; color: var(--text-2);
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 4px; padding: 1px 6px; white-space: nowrap;
+}
+/* 瓦片命令区（原 .tile-cmd 视觉并入 .cmd-split） */
+.tile-top .cmd-split { overflow: hidden; text-overflow: ellipsis; flex: 1; }
 .tile-desc { font-size: 13px; color: var(--text-2); }
 .tile-btn {
   margin-top: 2px; height: 28px; padding: 0 12px; font-size: var(--font-12);
@@ -459,6 +500,16 @@ onMounted(() => {
 .allowed-x:hover { border-color: var(--line2); color: var(--danger); background: var(--surface-2, rgba(255,255,255,0.03)); }
 /* 区D 自定义 */
 .custom-input { width: 100%; box-sizing: border-box; height: 38px; }
+/* UI-3i T4 解析行：11px text-3 标签「命令」「参数」+ 同款命令词/胶囊渲染 */
+.parse-line {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 8px 0 0; padding: 6px 10px;
+  border: 1px dashed var(--line); border-radius: var(--r-sm);
+  background: var(--bg-glass);
+}
+.parse-label { font-size: 11px; color: var(--text-3); }
+.parse-cmd { font-size: 15px; font-weight: 600; color: var(--text-1); font-family: var(--font-mono, monospace); }
+.cmd-args-none { font-size: 11px; color: var(--text-3); }
 .ck-lines { display: flex; flex-direction: column; gap: 4px; margin: 8px 0 10px; }
 .ck-line { display: flex; align-items: center; gap: 8px; font-size: var(--font-12); color: var(--text-3); }
 .ck-line.on { color: var(--text-2); }
