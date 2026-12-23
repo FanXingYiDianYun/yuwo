@@ -6,7 +6,9 @@
 ![license](https://img.shields.io/badge/License-MIT-yellow.svg)
 ![rustc](https://img.shields.io/badge/rustc-stable-orange.svg)
 
-> 本 README 以中文为主。仓库开源基线见 [CHANGELOG.md](CHANGELOG.md)。
+**中文 | [English](README.en.md)**
+
+> 仓库开源基线见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 它是什么
 
@@ -47,6 +49,13 @@ flowchart LR
   "web (Vue 3)" --> "axum /api + 静态托管"
   "axum /api + 静态托管" --> "store"
 ```
+
+### 记忆如何工作
+
+- **写入**：每轮对话后异步提取（LLM 按提示词产出 ≤2 条记忆 + ≤2 条人物印象，单条 ≤50 字、截断入库、过出站清洗），初值权重 1.0，容量上限 3000 条（超限按分数淘汰最旧最低）。
+- **读取**：下次组上下文时取该会话最近 50 条，按 `score = 权重 / (1 + 距上次命中天数)` 降序注入前 8 条，并异步 bump 命中计数；命中只记录不额外加分。
+- **做梦**：每日节流整理——按会话分组、剔除保护名单，LLM 输出合并/删除/保留动作，经「id 恰好覆盖 + 删减比例下限 + 全表备份回滚」三重防丢后才落库。
+- **星图**：`/api/memory/graph` 纯读，对记忆做停用词/文档频率聚类成主题簇（每簇签名短语为组名），供面板绘制会话星图，不参与对话注入。
 
 ## 快速开始
 

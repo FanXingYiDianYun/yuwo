@@ -2,6 +2,7 @@
 name = "yuwo-server"
 version = "0.2.0-beta.1"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 anyhow = "1.0.104"

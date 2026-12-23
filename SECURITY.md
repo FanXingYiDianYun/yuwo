@@ -7,7 +7,7 @@
 
 ## 报告渠道
 
-TODO(owner)：报告渠道未定（不公开邮箱）。请 owner 在本文件填入报告方式（如 GitHub Private Vulnerability Reporting 或专用邮箱）后再启用。
+请使用 GitHub 私有漏洞报告（Private Vulnerability Reporting）提交：<https://github.com/FanXingYiDianYun/yuwo/security/advisories/new>。请勿在公开 issue / 讨论区报告安全漏洞。
 
 ## 请勿公开提交漏洞
 
