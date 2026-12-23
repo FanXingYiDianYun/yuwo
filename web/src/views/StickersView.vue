@@ -841,6 +841,7 @@ onUnmounted(() => {
 /* UI-3j S5 §3.2 工具条：按钮统一 高34px / 13px / padding 0 12px / gap 8px；上传主色，其余描边；全选保持复选框 */
 .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
 .toolbar > .btn, .toolbar .file-label {
+  box-sizing: border-box;
   height: 34px; font-size: 13px; padding: 0 12px;
   border-radius: var(--r-sm); border: 1px solid var(--line2);
   background: var(--bg-glass); color: var(--text-1);
