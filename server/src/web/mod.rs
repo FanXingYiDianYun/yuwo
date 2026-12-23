@@ -1079,9 +1079,10 @@ async fn test_provider(
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .expect("provider test client");
-    let result: Result<axum::http::StatusCode, String> = if base.is_empty() {
-        Err("base_url 为空（内置供应商无需测试）".to_string())
-    } else if supports_image {
+    if base.is_empty() {
+        return Json(serde_json::json!({ "ok": false, "error": "base_url 为空（内置供应商无需测试）" }));
+    }
+    let result: Result<axum::http::StatusCode, reqwest::Error> = if supports_image {
         // images 探测
         let mut body = serde_json::json!({ "prompt": "ping", "n": 1, "size": "1024x1024", "response_format": "url" });
         if let Some(m) = models.first() {
@@ -1091,7 +1092,7 @@ async fn test_provider(
         if !key.is_empty() {
             req = req.header("Authorization", format!("Bearer {key}"));
         }
-        req.send().await.map(|r| r.status()).map_err(|e| e.to_string())
+        req.send().await.map(|r| r.status())
     } else if !models.is_empty() {
         // chat completions 探测（model 取 models 第一个）
         let mut req = http
@@ -1104,17 +1105,17 @@ async fn test_provider(
         if !key.is_empty() {
             req = req.header("Authorization", format!("Bearer {key}"));
         }
-        req.send().await.map(|r| r.status()).map_err(|e| e.to_string())
+        req.send().await.map(|r| r.status())
     } else if p["supports_tts"].as_bool().unwrap_or(false) {
         // V 轮：TTS 供应商探测（breezeblue 形态，T0 实测 GET /v1/voices 200）——鉴权头 xi-api-key（非 Bearer）
         let mut req = http.get(format!("{base}/v1/voices"));
         if !key.is_empty() {
             req = req.header("xi-api-key", key.as_str());
         }
-        req.send().await.map(|r| r.status()).map_err(|e| e.to_string())
+        req.send().await.map(|r| r.status())
     } else {
         // 无标注：GET 根路径判可达
-        http.get(&base).send().await.map(|r| r.status()).map_err(|e| e.to_string())
+        http.get(&base).send().await.map(|r| r.status())
     };
     let latency = started.elapsed().as_millis() as u64;
     match result {
@@ -1123,7 +1124,24 @@ async fn test_provider(
             let brief = format!("HTTP {st}");
             Json(serde_json::json!({ "ok": false, "error": brief }))
         }
-        Err(e) => Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        Err(e) => {
+            // UI-3j Z1 §1.5：DEBUG 级错误链（is_connect/is_timeout/is_request + source 链；不含凭据）
+            let mut chain: Vec<String> = Vec::new();
+            let mut src: Option<&dyn std::error::Error> = std::error::Error::source(&e);
+            while let Some(err) = src {
+                chain.push(err.to_string());
+                if chain.len() >= 4 { break; }
+                src = std::error::Error::source(err);
+            }
+            tracing::debug!(
+                "供应商测试失败: url={base} 分类(connect={}, timeout={}, request={}) source链=[{}]",
+                e.is_connect(),
+                e.is_timeout(),
+                e.is_request(),
+                chain.join(" | ")
+            );
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() }))
+        }
     }
 }
 
@@ -4230,6 +4248,25 @@ mod tests {
             .json(&serde_json::json!({ "items": [ { "id": "p2", "name": "", "base_url": "", "api_key": "", "context_window": 0, "vision": false, "supports_image_gen": false, "models": [] } ]}))
             .send().await.unwrap();
         assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn providers_has_api_key_empty_and_filled() {
+        // UI-3j Z1 §1.7：has_api_key = 非空判定（空串 false / 非空 true），钉住既有语义
+        let state = test_state().await;
+        state.store.providers_set(&[
+            serde_json::json!({"id":"pk-empty","name":"E","base_url":"http://pk-e","api_key":"","context_window":0,"vision":false,"supports_image_gen":false,"models":[]}),
+            serde_json::json!({"id":"pk-full","name":"F","base_url":"http://pk-f","api_key":"K123","context_window":0,"vision":false,"supports_image_gen":false,"models":[]}),
+        ]);
+        let base = serve(state).await;
+        let body: serde_json::Value = reqwest::get(format!("{base}/api/providers")).await.unwrap().json().await.unwrap();
+        let items = body["items"].as_array().unwrap();
+        let empty = items.iter().find(|x| x["id"] == "pk-empty").unwrap();
+        assert_eq!(empty["has_api_key"], false, "空 key → has_api_key=false");
+        let full = items.iter().find(|x| x["id"] == "pk-full").unwrap();
+        assert_eq!(full["has_api_key"], true, "非空 key → has_api_key=true");
+        // 响应体不得含明文 key
+        assert!(empty.get("api_key").is_none() && full.get("api_key").is_none());
     }
 
     #[tokio::test]

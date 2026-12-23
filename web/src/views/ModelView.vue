@@ -260,14 +260,38 @@ function badgesOf(id: string): string[] {
 const isCurrent = (id: string) => bindings.value.llm === id || bindings.value.image === id ||
   bindings.value.vision === id || bindings.value.tts === id
 
+// UI-3j Z1 §1.8：测试结果解读（解读表 4 类 + 兜底；只按端点返回的 error 文本判定，不涉 key）
+function hostOf(url: string): string {
+  try { return new URL(url).hostname } catch { return url }
+}
+function interpretResult(ok: boolean, error: string | undefined): string {
+  if (ok) return '连通正常'
+  const e = error || ''
+  const m = e.match(/HTTP (\d{3})/)
+  if (m) {
+    const code = Number(m[1])
+    if (code === 401) return 'key 无效或为空'
+    if (code === 403) return 'key 无该模型权限 / 路径错误 / 网关拦截'
+    if (code === 404) return 'base_url 路径错误'
+    if (code >= 500) return '网关侧错误（5xx）'
+  }
+  if (e.includes('error sending request') || e.includes('timed out')) return '网络或代理（端点 15s 超时）'
+  return '见错误详情'
+}
 async function runProviderTest(p: Provider) {
   testingId.value = p.id
   testResult.value = null
   try {
     const r = await testProvider(p.id)
+    const host = hostOf(p.base_url)
+    const probeModel = p.supports_tts && !p.supports_image_gen && !(p.models?.length) ? '（TTS voices）' : (p.models?.[0] || '—')
+    const usage = badgesOf(p.id)
+    const usageText = usage.length
+      ? `当前 ${usage.join(' / ')} 走此供应商`
+      : '未被任何绑定使用'
     testResult.value = r.ok
-      ? { id: p.id, ok: true, text: `连通正常 · ${r.latency_ms}ms` }
-      : { id: p.id, ok: false, text: r.error || '测试失败' }
+      ? { id: p.id, ok: true, text: `${host} · ${probeModel} · ${r.latency_ms}ms · 连通正常（${usageText}）` }
+      : { id: p.id, ok: false, text: `${host} · ${probeModel} · ${r.error || '失败'} → ${interpretResult(r.ok, r.error)}` }
   } catch { /* toast 已提示 */ } finally {
     testingId.value = ''
   }
