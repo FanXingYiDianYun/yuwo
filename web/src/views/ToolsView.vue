@@ -105,16 +105,21 @@ function precheckReason(cmd: string): string | null {
 // ---------- 内置库（逐条对照 deny_check 自检后入码；全 9 条通过，无剔除） ----------
 type Cat = 'res' | 'disk' | 'cpu' | 'time' | 'sys' | 'user'
 interface LibItem { cmd: string; desc: string; cat: Cat }
+// UI-3j T6 §2.3：推荐库按母命令分组的组合清单（每条组合 = 一条完整命令，逐条过 deny_check 后入码；
+// free 4 组合 / df / uptime / uname / whoami / date / hostname / nproc / cat 共 11 条，全通过无剔除）
 const BUILTIN: LibItem[] = [
-  { cmd: 'free -h', desc: '查看内存', cat: 'res' },
-  { cmd: 'df -h', desc: '查看磁盘', cat: 'disk' },
-  { cmd: 'nproc', desc: 'CPU 核数', cat: 'cpu' },
+  { cmd: 'free', desc: '查看内存（无参数）', cat: 'res' },
+  { cmd: 'free -h', desc: '查看内存（人类可读）', cat: 'res' },
+  { cmd: 'free -m', desc: '查看内存（MB）', cat: 'res' },
+  { cmd: 'free -h -t', desc: '查看内存（含合计）', cat: 'res' },
+  { cmd: 'df -h', desc: '查看磁盘（人类可读）', cat: 'disk' },
   { cmd: 'uptime', desc: '运行时长与负载', cat: 'time' },
-  { cmd: 'date', desc: '当前时间', cat: 'time' },
   { cmd: 'uname -a', desc: '内核与系统信息', cat: 'sys' },
   { cmd: 'hostname', desc: '主机名', cat: 'sys' },
   { cmd: 'cat /etc/os-release', desc: '系统版本', cat: 'sys' },
   { cmd: 'whoami', desc: '当前用户', cat: 'user' },
+  { cmd: 'date', desc: '当前时间', cat: 'time' },
+  { cmd: 'nproc', desc: 'CPU 核数', cat: 'cpu' },
 ]
 // 分类 → 色条色 + 图标（内联 SVG，20px，stroke 1.5，currentColor）
 const CAT: Record<Cat | 'custom', { color: string; label: string; icon: string }> = {
@@ -130,8 +135,74 @@ function svgIcon(cat: Cat | 'custom'): string {
   const m = CAT[cat]
   return `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${m.icon}</svg>`
 }
-function catOf(cmd: string): Cat | 'custom' {
-  return BUILTIN.find((b) => b.cmd === cmd.trim())?.cat ?? 'custom'
+// ---------- UI-3j T6：按母命令（首词）分组，纯前端计算（存储不变、POST 形状不变） ----------
+function cmdKeyOf(cmd: string): string {
+  return cmd.trim().split(/\s+/).filter(Boolean)[0] ?? cmd.trim()
+}
+interface CmdGroup {
+  key: string
+  cat: Cat | 'custom'
+  desc: string
+  rules: BushRule[]
+  combos: LibItem[]
+}
+// 推荐库按母命令分组（组头 = 母命令 + 说明；组合 chips 逐个放行/移除）
+const builtinGroups = computed<CmdGroup[]>(() => {
+  const map = new Map<string, CmdGroup>()
+  for (const b of BUILTIN) {
+    const k = cmdKeyOf(b.cmd)
+    let g = map.get(k)
+    if (!g) {
+      g = { key: k, cat: b.cat, desc: b.desc, rules: [], combos: [] }
+      map.set(k, g)
+    }
+    g.combos.push(b)
+  }
+  return [...map.values()]
+})
+// 已放行按母命令分组（组内每行 = 参数胶囊；不含「不会执行」条目）
+const runGroups = computed<CmdGroup[]>(() => {
+  const exec = rules.value.filter((r) => !precheckReason(r.tokens))
+  const map = new Map<string, CmdGroup>()
+  for (const r of exec) {
+    const k = cmdKeyOf(r.tokens)
+    let g = map.get(k)
+    if (!g) {
+      const builtin = builtinGroups.value.find((b) => b.key === k)
+      g = { key: k, cat: builtin?.cat ?? 'custom', desc: builtin?.desc ?? '', rules: [], combos: [] }
+      map.set(k, g)
+    }
+    g.rules.push(r)
+  }
+  return [...map.values()]
+})
+// 2.4「不会执行」条目单独成组（组头标红 + 原因）
+const badRules = computed(() => rules.value.filter((r) => precheckReason(r.tokens)))
+const badReason = computed(() => {
+  const set = new Set(badRules.value.map((r) => precheckReason(r.tokens)))
+  return [...set].join('；')
+})
+// 概览条 2.5：已放行 N 条 · M 个命令
+const cmdGroupCount = computed(() => new Set(rules.value.map((r) => cmdKeyOf(r.tokens))).size)
+// 组尾「+ 添加参数组合」：母命令固定显示，只输入参数部分；实时三行校验（全✓ 才可用）
+const groupArgInput = ref<Record<string, string>>({})
+function groupFull(g: CmdGroup): string {
+  const extra = (groupArgInput.value[g.key] || '').trim()
+  return extra ? `${g.key} ${extra}` : g.key
+}
+function groupChecks(g: CmdGroup) {
+  const full = groupFull(g)
+  return { full, tok: checkTokens(full), meta: checkMeta(full), priv: checkPriv(full) }
+}
+function groupOk(g: CmdGroup): boolean {
+  const c = groupChecks(g)
+  return c.full.trim() !== '' && c.tok.ok && c.meta.ok && c.priv.ok && !precheckReason(c.full)
+}
+async function addGroupCombo(g: CmdGroup) {
+  if (!groupOk(g) || isReleased(groupFull(g))) return
+  const full = groupFull(g)
+  await release(full)
+  groupArgInput.value[g.key] = ''
 }
 
 // ---------- 区C：已放行命令（后端持久化） ----------
@@ -278,7 +349,7 @@ onMounted(() => {
     <div class="overview">
       <div class="ov-cell">
         <div class="ov-num">{{ releasedCount }}</div>
-        <div class="ov-label">已放行 N 条</div>
+        <div class="ov-label">已放行 N 条 · {{ cmdGroupCount }} 个命令</div>
       </div>
       <div class="ov-cell">
         <div class="ov-num">{{ notRunCount }}</div>
@@ -290,61 +361,101 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 区B：推荐命令（瓦片网格 auto-fill minmax(200px,1fr)；3px 分类色条 + 图标 + 命令 + 说明 + 状态按钮） -->
+    <!-- 区B：推荐命令（UI-3j T6 按母命令分组：组头 母命令+说明；组合 chips 逐个放行/移除） -->
     <div class="card reveal d2">
       <div class="card-title">推荐命令</div>
+      <div class="rule-note">
+        每条规则 = 一条完整命令，逐字匹配。bot 只能执行与某条规则完全相同的命令；free -h 不会放行 free，也不会放行 free -m。
+      </div>
       <div class="tile-grid">
-        <div v-for="b in BUILTIN" :key="b.cmd" class="tile" :style="{ '--cat': CAT[b.cat].color }">
+        <div v-for="g in builtinGroups" :key="g.key" class="tile" :style="{ '--cat': CAT[g.cat].color }">
           <span class="tile-bar"></span>
           <div class="tile-body">
             <div class="tile-top">
-              <span class="tile-ico" :style="{ color: CAT[b.cat].color }" v-html="svgIcon(b.cat)"></span>
-              <span class="cmd-split mono">
-                <span class="cmd-word">{{ cmdOf(b.cmd) }}</span>
-                <span v-if="argsOf(b.cmd).length" class="cmd-args">
-                  <span v-for="(a, i) in argsOf(b.cmd)" :key="i" class="cmd-arg">{{ a }}</span>
-                </span>
-              </span>
+              <span class="tile-ico" :style="{ color: CAT[g.cat].color }" v-html="svgIcon(g.cat)"></span>
+              <span class="cmd-word mono group-key">{{ g.key }}</span>
+              <span class="tile-desc-inline">{{ g.desc.split('（')[0] }}</span>
             </div>
-            <div class="tile-desc">{{ b.desc }}</div>
-            <button
-              v-if="isReleased(b.cmd)"
-              class="tile-btn is-on"
-              disabled
-            >✓ 已放行</button>
-            <button
-              v-else
-              class="tile-btn"
-              :disabled="releasing.has(b.cmd)"
-              @click="release(b.cmd)"
-            >{{ releasing.has(b.cmd) ? '放行中…' : '放行' }}</button>
+            <div class="tile-combos">
+              <button
+                v-for="c in g.combos" :key="c.cmd"
+                class="combo-chip"
+                :class="{ on: isReleased(c.cmd) }"
+                :title="isReleased(c.cmd) ? `移除 ${c.cmd}` : `放行 ${c.cmd}`"
+                @click="isReleased(c.cmd) ? removeRule(rules.find((r) => r.tokens.trim() === c.cmd)!) : release(c.cmd)"
+              >
+                <span class="cmd-args">
+                  <template v-if="argsOf(c.cmd).length"><span v-for="(a, i) in argsOf(c.cmd)" :key="i" class="cmd-arg">{{ a }}</span></template>
+                  <span v-else class="cmd-arg none">无参数</span>
+                </span>
+                <span class="combo-state">{{ isReleased(c.cmd) ? '已放行' : '放行' }}</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- 区C：已放行的命令（逐行：图标 + 命令 + 说明 + 不会执行徽标 + 最近调用 + 移除） -->
+    <!-- 区C：已放行命令（UI-3j T6 按母命令分组；组尾添加参数组合；「不会执行」单独成组标红） -->
     <div class="card reveal d3">
       <div class="card-title">已放行的命令</div>
-      <ul v-if="rules.length" class="allowed-list">
-        <li v-for="r in rules" :key="r.id" class="allowed-row">
-          <span class="allowed-ico" :style="{ color: CAT[catOf(r.tokens)].color }" v-html="svgIcon(catOf(r.tokens))"></span>
-          <span class="cmd-split mono">
-            <span class="cmd-word">{{ cmdOf(r.tokens) }}</span>
-            <span v-if="argsOf(r.tokens).length" class="cmd-args">
-              <span v-for="(a, i) in argsOf(r.tokens)" :key="i" class="cmd-arg">{{ a }}</span>
+      <div v-if="runGroups.length || badRules.length" class="group-list">
+        <div v-for="g in runGroups" :key="'r' + g.key" class="cmd-group" :style="{ '--cat': CAT[g.cat].color }">
+          <div class="group-head">
+            <span class="cmd-word mono group-key">{{ g.key }}</span>
+            <span class="group-desc">{{ g.desc || '自定义命令' }}</span>
+            <span class="group-count">{{ g.rules.length }} 条规则</span>
+          </div>
+          <div v-for="r in g.rules" :key="r.id" class="group-row">
+            <span class="cmd-args">
+              <template v-if="argsOf(r.tokens).length"><span v-for="(a, i) in argsOf(r.tokens)" :key="i" class="cmd-arg">{{ a }}</span></template>
+              <span v-else class="cmd-arg none">无参数</span>
             </span>
-          </span>
-          <span class="allowed-desc">{{ BUILTIN.find((b) => b.cmd === r.tokens.trim())?.desc ?? '自定义命令' }}</span>
-          <span v-if="precheckReason(r.tokens)" class="allowed-norun" :title="precheckReason(r.tokens) || ''">
-            不会执行 · {{ precheckReason(r.tokens) }}
-          </span>
-          <span v-if="lastCallOf(r.tokens)" class="allowed-last" :title="`最近调用 ${lastCallOf(r.tokens)}`">最近 {{ lastCallOf(r.tokens) }}</span>
-          <button class="allowed-x" title="移除" @click="removeRule(r)">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
-          </button>
-        </li>
-      </ul>
+            <span v-if="lastCallOf(r.tokens)" class="allowed-last" :title="`最近调用 ${lastCallOf(r.tokens)}`">最近 {{ lastCallOf(r.tokens) }}</span>
+            <button class="allowed-x" title="移除" @click="removeRule(r)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+            </button>
+          </div>
+          <div class="group-add">
+            <span class="group-add-key mono">{{ g.key }}<template v-if="(groupArgInput[g.key] || '').trim()">&nbsp;<span class="cmd-args"><span v-for="(a, i) in ((groupArgInput[g.key] || '').trim().split(/\s+/).filter(Boolean))" :key="i" class="cmd-arg">{{ a }}</span></span></template></span>
+            <input
+              v-model="groupArgInput[g.key]"
+              class="group-arg-input mono"
+              :placeholder="g.combos.length ? '添加参数组合（只输入参数部分）' : '参数（留空 = 无参数命令）'"
+              spellcheck="false"
+            />
+            <span v-if="(groupArgInput[g.key] || '').trim()" class="group-checks">
+              <span :class="groupChecks(g).tok.ok ? 'ok' : 'bad'">{{ groupChecks(g).tok.detail }}</span>
+              <span :class="groupChecks(g).meta.ok ? 'ok' : 'bad'">{{ groupChecks(g).meta.ok ? '无特殊字符' : groupChecks(g).meta.detail }}</span>
+              <span :class="groupChecks(g).priv.ok ? 'ok' : 'bad'">{{ groupChecks(g).priv.ok ? '非特权' : groupChecks(g).priv.detail }}</span>
+            </span>
+            <button
+              class="btn btn-secondary small group-add-btn"
+              :disabled="!groupOk(g) || isReleased(groupFull(g))"
+              @click="addGroupCombo(g)"
+            >{{ isReleased(groupFull(g)) ? '已放行' : '+ 添加参数组合' }}</button>
+          </div>
+        </div>
+        <div v-if="badRules.length" class="cmd-group is-bad">
+          <div class="group-head">
+            <span class="cmd-word mono group-key bad">不会执行</span>
+            <span class="group-desc">被安全规则拦截，无法实际执行</span>
+            <span class="group-count">{{ badRules.length }} 条 · {{ badReason }}</span>
+          </div>
+          <div v-for="r in badRules" :key="r.id" class="group-row">
+            <span class="cmd-split mono">
+              <span class="cmd-word">{{ cmdOf(r.tokens) }}</span>
+              <span v-if="argsOf(r.tokens).length" class="cmd-args">
+                <span v-for="(a, i) in argsOf(r.tokens)" :key="i" class="cmd-arg">{{ a }}</span>
+              </span>
+            </span>
+            <span class="allowed-norun" :title="precheckReason(r.tokens) || ''">不会执行 · {{ precheckReason(r.tokens) }}</span>
+            <button class="allowed-x" title="移除" @click="removeRule(r)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
       <div v-else class="hint">还没有放行任何命令，从上方推荐中选择或添加自定义命令</div>
     </div>
 
@@ -467,6 +578,59 @@ onMounted(() => {
 /* 瓦片命令区（原 .tile-cmd 视觉并入 .cmd-split） */
 .tile-top .cmd-split { overflow: hidden; text-overflow: ellipsis; flex: 1; }
 .tile-desc { font-size: 13px; color: var(--text-2); }
+/* UI-3j T6：规则说明行 + 组内母命令 + 组合 chips */
+.rule-note {
+  font-size: var(--font-12); color: var(--text-3);
+  background: rgba(139, 147, 167, 0.08);
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  padding: 7px 10px; margin-bottom: 12px;
+}
+.group-key { font-size: 16px; }
+.tile-desc-inline { font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile-combos { display: flex; flex-wrap: wrap; gap: 6px; }
+.combo-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 26px; padding: 0 8px; font-size: var(--font-12);
+  border: 1px solid var(--line2); border-radius: var(--r-pill);
+  background: var(--bg-glass); color: var(--text-1); cursor: pointer;
+  transition: border-color var(--dur-fast), color var(--dur-fast), background var(--dur-fast);
+}
+.combo-chip:hover { border-color: var(--acc); color: var(--acc); }
+.combo-chip.on { border-color: var(--ok); color: var(--ok); }
+.combo-state { font-size: 11px; color: var(--text-3); }
+.combo-chip.on .combo-state { color: var(--ok); }
+.cmd-arg.none { background: none; padding: 0; color: var(--text-3); font-size: var(--font-12); }
+/* 区C 分组卡 */
+.group-list { display: flex; flex-direction: column; gap: 12px; }
+.cmd-group {
+  border: 1px solid var(--line); border-radius: var(--r-md);
+  background: var(--bg-glass); padding: 10px 12px;
+  border-left: 3px solid var(--cat);
+}
+.cmd-group.is-bad { border-left-color: var(--danger); }
+.group-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.group-key.bad { color: var(--danger); }
+.group-desc { font-size: var(--font-12); color: var(--text-2); }
+.group-count { font-size: var(--font-11); color: var(--text-3); margin-left: auto; }
+.group-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 6px 0; border-bottom: 1px solid var(--border);
+}
+.group-row:last-of-type { border-bottom: none; }
+.group-add {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line);
+}
+.group-add-key { font-size: var(--font-13); font-weight: 600; color: var(--text-1); min-width: 90px; }
+.group-arg-input {
+  flex: 1; min-width: 140px; height: 30px; padding: 0 10px;
+  font-size: var(--font-13); border: 1px solid var(--line2); border-radius: var(--r-sm);
+  background: var(--bg-glass); color: var(--text-1);
+}
+.group-checks { display: inline-flex; gap: 8px; font-size: 11px; }
+.group-checks .ok { color: var(--ok); }
+.group-checks .bad { color: var(--danger); }
+.group-add-btn { height: 30px; }
 .tile-btn {
   margin-top: 2px; height: 28px; padding: 0 12px; font-size: var(--font-12);
   border-radius: var(--r-sm); border: 1px solid var(--line2);
