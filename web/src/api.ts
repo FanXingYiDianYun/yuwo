@@ -965,6 +965,29 @@ export function getVersion(): Promise<VersionInfo> {
   return request<VersionInfo>('/version')
 }
 
+// UI3k §4：监听地址与端口（kv listen_cfg 优先级三态；改后需重启生效）+ 重启端点（失败 500 原进程继续服务）
+export interface ListenSettingsView {
+  effective: { bind: string; port: number }
+  source: 'panel' | 'env' | 'default'
+  cfg: { bind: string; port: number } | null
+}
+
+export function getListenSettings(): Promise<ListenSettingsView> {
+  return request<ListenSettingsView>('/settings/listen')
+}
+
+export function putListenSettings(bind: string, port: number): Promise<{ ok: boolean; needs_restart: boolean }> {
+  return request('/settings/listen', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ bind, port }),
+  })
+}
+
+export function systemRestart(): Promise<{ ok: boolean; pid: number }> {
+  return request('/system/restart', { method: 'POST' })
+}
+
 export function getLogDates(): Promise<{ dates: string[] }> {
   return request<{ dates: string[] }>('/logs/dates')
 }

@@ -156,22 +156,50 @@ async fn async_main(env_cfg: config::Config, store: Arc<store::ConfigRepo>) {
     // HTTP 面板（静态目录锚定：env 优先，其次 current_exe 上溯，最后相对 cwd）
     let web_dist = web::resolve_web_dir(std::env::var("YUWO_WEB_DIR").ok().as_deref());
     let app = web::router(Arc::clone(&state), web_dist);
-    // UI-3c A16 端口/绑定解耦：
-    //   YUWO_BIND 控制 host（默认 127.0.0.1；0.0.0.0 = 监听所有网卡，远程访问由 owner 验收）
-    //   YUWO_PORT 控制端口（默认沿用 config.json/YUWO_LISTEN 的 listen_addr；设 "0" = 随机端口）
-    // 未设 YUWO_BIND/YUWO_PORT 时完全回退既有 listen_addr（config.json 优先、YUWO_LISTEN、默认 127.0.0.1:8787）。
-    let host = std::env::var("YUWO_BIND").unwrap_or_else(|_| "127.0.0.1".into());
-    let port = std::env::var("YUWO_PORT").unwrap_or_default();
-    let listen_addr: String = if port.is_empty() {
-        state.cfg.read().await.listen_addr.clone()
-    } else {
-        format!("{host}:{port}") // port=="0" → "{host}:0" 随机端口
-    };
-    let listener = match tokio::net::TcpListener::bind(&listen_addr).await {
-        Ok(l) => l,
-        Err(e) => {
+    // UI3k §4 启动监听优先级（面板 kv listen_cfg > env YUWO_BIND/YUWO_PORT > 默认 127.0.0.1:8787）：
+    //   kv 层：面板「监听地址与端口」卡 PUT 写入 raw kv `listen_cfg`={"bind","port"}（铁律 16 对称读）
+    //   env 层（UI-3c A16 原语义，kv 之上前置、不破坏）：YUWO_BIND 控制 host（默认 127.0.0.1；0.0.0.0 = 监听所有网卡），
+    //     YUWO_PORT 控制端口（默认沿用 config.json/YUWO_LISTEN 的 listen_addr；设 "0" = 随机端口）
+    //   无 kv 无 env 时完全回退既有 listen_addr（config.json 优先、YUWO_LISTEN、默认 127.0.0.1:8787）
+    let cfg_listen = state.cfg.read().await.listen_addr.clone();
+    let kv_listen_raw = store.get_raw("listen_cfg");
+    let plan = web::resolve_listen(
+        kv_listen_raw.as_deref(),
+        std::env::var("YUWO_BIND").ok().as_deref(),
+        std::env::var("YUWO_PORT").ok().as_deref(),
+        &cfg_listen,
+    );
+    let listen_addr = plan.listen_addr.clone();
+    // 重启接管窗口（UI3k §4）：/api/system/restart spawn 的新进程带 YUWO_RESTART_WAIT_SECS=3，
+    // bind 失败按 200ms 步长重试至该上限（旧进程响应后 80ms 内 exit(0) 释放端口）；未设 = 原单次 bind 行为零漂移
+    let restart_wait_secs = std::env::var("YUWO_RESTART_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| (1..=30).contains(&s))
+        .unwrap_or(0);
+    let mut listener: Option<tokio::net::TcpListener> = None;
+    let mut last_err = String::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(restart_wait_secs);
+    loop {
+        match tokio::net::TcpListener::bind(&listen_addr).await {
+            Ok(l) => {
+                listener = Some(l);
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if restart_wait_secs == 0 || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+    let listener = match listener {
+        Some(l) => l,
+        None => {
             tracing::error!(
-                "监听失败: {e}（提示：端口被占用时可设 YUWO_PORT=0 随机端口，或 YUWO_PORT=<空闲端口> 换端口；远程访问另设 YUWO_BIND=0.0.0.0）"
+                "监听失败: {last_err}（提示：端口被占用时可设 YUWO_PORT=0 随机端口，或 YUWO_PORT=<空闲端口> 换端口；远程访问另设 YUWO_BIND=0.0.0.0；面板「权限」页监听卡可持久化改端口）"
             );
             return;
         }

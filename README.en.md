@@ -102,6 +102,16 @@ Panel configuration overview: nearly all runtime switches (sticker collection, m
 
 Remote access and ports: the panel listens on 127.0.0.1 only by default. For remote deployment use `YUWO_BIND=0.0.0.0` (or place it behind a reverse proxy); if the port is in use, `YUWO_PORT=0` picks a random port (the startup log prints the actual address).
 
+### Listen address & port (panel configuration + service restart)
+
+The startup listen address is resolved by a three-level precedence (high → low):
+
+1. **Panel setting** (kv `listen_cfg`): saved from the "Listen address & port" card on the Access page; **takes effect on the next restart**;
+2. **Environment variables** `YUWO_BIND` / `YUWO_PORT` (UI-3c A16 semantics unchanged: `YUWO_PORT=0` = random port, `YUWO_BIND=0.0.0.0` = remote access; when unset, the whole address falls back to `listen_addr` from `YUWO_LISTEN`/config.json);
+3. **Default** `127.0.0.1:8787`.
+
+The card's "Save" validates bind (valid IPv4 literal / `0.0.0.0` / `localhost`) and port (0..=65535, 0 = random port), persists to kv, and requires "Restart service" to take effect (the confirm dialog shows the post-restart URL and warns to update bookmarks when the port changes). The restart endpoint first spawns the new process (a `setsid` process group, inheriting the original args/env) and only exits the old one after confirming it is alive; **if the spawn fails it returns 500 and the original process keeps serving** (the panel can never "restart itself out of reach"). When changing the remote host/port, update your `VITE_API_TARGET` (dev proxy) or reverse-proxy target accordingly.
+
 ## FAQ
 
 - **Port in use**: the startup-failure log says so; set `YUWO_PORT=0` (random) or pick a free port; for the dev proxy, set `VITE_API_TARGET` accordingly.

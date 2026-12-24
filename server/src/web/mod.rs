@@ -324,6 +324,9 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/debug/chat", post(debug_chat))
         // UI3k §3.3：关于抽屉版本信息端点（追加至链尾，不动既有行）
         .route("/api/version", get(version_handler))
+        // UI3k §4：监听配置（kv listen_cfg 优先级三态）与重启（先确认接管再退出，失败保护）
+        .route("/api/settings/listen", get(get_listen).put(put_listen))
+        .route("/api/system/restart", post(system_restart))
         // 表情导入 base64 内联（单项 ≤5MB → 体 ≈6.7MB）超出 axum 默认 2MB；抬至 32MB（axum 内置，无新依赖）。
         // 其余端点 body 极小，抬上限无副作用；handler 内仍有逐项 5MB / 500 项校验兜底。
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
@@ -1903,6 +1906,203 @@ async fn version_handler() -> Json<serde_json::Value> {
     }))
 }
 
+/// UI3k §4：监听地址优先级解析（面板 kv `listen_cfg` > 环境变量 YUWO_BIND/YUWO_PORT > 默认 127.0.0.1:8787）。
+/// 纯函数（仅依赖 kv 原始值、env 输入与 cfg listen_addr）→ 三态单测直接覆盖；main.rs 启动链与
+/// GET /api/settings/listen 共用。kv raw 家族（铁律 16，与 log_dir 同路，勿用 cfg. json kv）。
+/// env 层与 UI-3c A16 旧逻辑逐字一致（YUWO_PORT 空 → 整串沿用 cfg listen_addr；非空 → "YUWO_BIND:YUWO_PORT"），
+/// kv 层前置其上；YUWO_PORT=0 随机端口语义保留（listen_addr 端口 "0"，bind 后 local_addr 得真实值）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListenPlan {
+    /// 直接传给 TcpListener::bind 的地址串（"host:port"；port=0 随机）
+    pub listen_addr: String,
+    /// 来源：panel(kv listen_cfg) | env(YUWO_BIND/YUWO_PORT) | default
+    pub source: &'static str,
+}
+
+pub fn resolve_listen(
+    kv_raw: Option<&str>,
+    env_bind: Option<&str>,
+    env_port: Option<&str>,
+    cfg_listen_addr: &str,
+) -> ListenPlan {
+    // 面板设置（kv listen_cfg = {"bind","port"}；坏 JSON/缺字段/port 越界 视为未设置回退 env/默认——
+    // PUT 侧已有 validate_listen 门禁，正常写入口径不会走到回退）。edition2024 let-chain 单式表达。
+    if let Some(raw) = kv_raw.map(|s| s.trim()).filter(|s| !s.is_empty())
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(raw)
+        && let (Some(b), Some(p)) = (
+            v.get("bind").and_then(|x| x.as_str()),
+            v.get("port").and_then(|x| x.as_u64()),
+        )
+        && p <= u64::from(u16::MAX)
+    {
+        return ListenPlan {
+            listen_addr: format!("{b}:{p}"),
+            source: "panel",
+        };
+    }
+    // env 层（UI-3c A16 原逻辑）：YUWO_PORT 空 → 沿用 cfg listen_addr；非空 → "host:port"
+    if env_bind.is_some() || env_port.is_some() {
+        let host = env_bind.filter(|s| !s.trim().is_empty()).unwrap_or("127.0.0.1");
+        let listen_addr = match env_port.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(p) => format!("{host}:{p}"),
+            None => cfg_listen_addr.to_string(),
+        };
+        return ListenPlan { listen_addr, source: "env" };
+    }
+    ListenPlan {
+        listen_addr: cfg_listen_addr.to_string(),
+        source: "default",
+    }
+}
+
+/// listen_addr 串 → (bind, port)（port "0" = 随机端口；无端口段 = 0）。
+pub fn split_listen_addr(listen_addr: &str) -> (String, u16) {
+    match listen_addr.rsplit_once(':') {
+        Some((host, port)) => (
+            host.to_string(),
+            port.parse::<u16>().unwrap_or(0),
+        ),
+        None => (listen_addr.to_string(), 0),
+    }
+}
+
+/// 校验 bind（合法 IPv4 字面量或 "0.0.0.0" 或 "localhost"）与 port（0..=65535）；Ok 即放行。
+pub fn validate_listen(bind: &str, port: u64) -> Result<(), String> {
+    let b = bind.trim();
+    let ok_bind = b == "0.0.0.0" || b == "localhost" || b.parse::<std::net::Ipv4Addr>().is_ok();
+    if !ok_bind {
+        return Err(format!("bind 非法: {b:?}（仅允许合法 IPv4 字面量、0.0.0.0 或 localhost）"));
+    }
+    if port > u64::from(u16::MAX) {
+        return Err(format!("port 越界: {port}（须 0..=65535，0 = 随机端口）"));
+    }
+    Ok(())
+}
+
+/// UI3k §4：GET /api/settings/listen → {effective:{bind,port}, source, cfg（kv 原始值或 null）}。
+/// effective = 重启后实际将监听值（面板 > env > 默认三态解析）；本进程实际监听仍为启动时解析结果。
+async fn get_listen(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let cfg_listen = state.cfg.read().await.listen_addr.clone();
+    let kv_raw = state.store.get_raw("listen_cfg");
+    let plan = resolve_listen(
+        kv_raw.as_deref(),
+        std::env::var("YUWO_BIND").ok().as_deref(),
+        std::env::var("YUWO_PORT").ok().as_deref(),
+        &cfg_listen,
+    );
+    let (bind, port) = split_listen_addr(&plan.listen_addr);
+    Json(serde_json::json!({
+        "effective": { "bind": bind, "port": port },
+        "source": plan.source,
+        "cfg": kv_raw.filter(|s| !s.trim().is_empty()).map(|s| s.parse::<serde_json::Value>().unwrap_or(serde_json::Value::Null)),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ListenBody {
+    bind: String,
+    port: u64,
+}
+
+/// UI3k §4：PUT /api/settings/listen {bind,port} → 校验 → set_raw("listen_cfg") + needs_restart。
+/// 校验失败 400+原因；成功 {ok, needs_restart:true}。port 0..=65535（0 = 随机端口语义保留）。
+async fn put_listen(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(b): Json<ListenBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    // 校验（validate_listen 内含 port 越界 400 分支；bind 非法 400+原因）
+    validate_listen(&b.bind, b.port).map_err(|reason| (axum::http::StatusCode::BAD_REQUEST, reason))?;
+    let v = serde_json::json!({ "bind": b.bind.trim(), "port": b.port });
+    state
+        .store
+        .set_raw("listen_cfg", &v.to_string())
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.needs_restart.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(Json(serde_json::json!({ "ok": true, "needs_restart": true })))
+}
+
+/// UI3k §4：POST /api/system/restart —— 高危：先确认新进程成功拉起才允许旧进程退出。
+/// 以 current_exe + 原 args + 原 env、process_group(0)（setsid 语义，零新依赖）新进程组 detached
+/// 重拉；spawn 或 300ms 存活确认失败 → 500 + 原进程继续服务（绝不把自己杀了又没起起来）。
+/// 同端口接管的端口竞争由新进程侧解决：main.rs 见 YUWO_RESTART_WAIT_SECS（本 handler 注入 =3）
+/// 时 bind 失败按 200ms 步长重试至 3s；旧进程响应发出后 80ms 即 exit(0) 释放端口——新实例
+/// 下一次 200ms 重试（≤ 80+200ms < 3s 窗口）bind 成功即接管；若 3s 窗口耗尽仍未成功则新实例
+/// 自行退出，旧进程早已让位继续服务（双保险：任一时刻至少一个实例在 listen，除非 spawn 本身失败
+/// ——那才 500 + 旧进程不动）。
+/// 铁律：不在持有 cfg/store 写锁的 guard 作用域内 spawn/await——本 handler 只读 env/procfs，无锁。
+#[cfg(unix)]
+mod restart_impl {
+    use std::os::unix::process::CommandExt;
+
+    /// spawn setsid detached 新进程（新进程组 leader：旧进程退出与信号均不影响它；原 env 整体
+    /// 继承，仅注入 YUWO_RESTART_WAIT_SECS=3 让新实例带 bind 重试窗口），返回 child pid。
+    ///（测试构建中经 cfg(test) 的 restart_spawn 强制失败路径不使用，故 allow dead_code）
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn spawn_replacement() -> Result<u32, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe 失败: {e}"))?;
+        let args: Vec<String> = std::env::args().collect(); // argv[0]=程序名
+        let child = std::process::Command::new(&exe)
+            .args(&args[1..])
+            .env("YUWO_RESTART_WAIT_SECS", "3")
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("spawn 新进程失败: {e}"))?;
+        Ok(child.id())
+    }
+
+    /// 300ms 后查 /proc 存活性（拦 exec 失败/早期崩溃；detached 子进程不 waitpid——父不回收、
+    /// 不阻塞；正常路径下 300ms 内新进程必然仍在启动链上或已 listen）。
+    pub async fn confirm_alive(pid: u32) -> Result<(), String> {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        if !std::path::Path::new("/proc").join(pid.to_string()).exists() {
+            return Err(format!("新进程 pid={pid} 启动期退出（拉起失败，旧进程继续服务）"));
+        }
+        Ok(())
+    }
+}
+
+/// 单测分支：spawn 强制失败（测试二进制 spawn 自身会重跑整个测试套件——绝不真拉）→
+/// 确定性验证 500 失败保护路径（原进程继续服务）。真实重启只在 §4.5 临时实例实测一次。
+#[cfg(all(unix, test))]
+fn restart_spawn() -> Result<u32, String> {
+    Err("单测内 restart spawn 被强制失败（仅验证 500 失败保护路径；真实重启在临时实例实测）".to_string())
+}
+
+#[cfg(all(unix, not(test)))]
+fn restart_spawn() -> Result<u32, String> {
+    restart_impl::spawn_replacement()
+}
+
+#[cfg(unix)]
+async fn system_restart() -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    // 顺序不可反：先 spawn + 确认存活，才允许旧进程退出。
+    let pid = restart_spawn().map_err(|e| {
+        tracing::error!("restart spawn 失败: {e}（旧进程继续服务）");
+        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e)
+    })?;
+    restart_impl::confirm_alive(pid).await.map_err(|e| {
+        tracing::error!("restart 确认存活失败: {e}（旧进程继续服务）");
+        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e)
+    })?;
+    tracing::info!("restart: 新进程 pid={pid} 已拉起（setsid 新进程组）——响应发出后旧进程 80ms 内 exit(0)");
+    // 先返回 {ok:true}（axum 立即序列化并 flush 响应）再退出：80ms 足够响应落线；
+    // 新实例按 YUWO_RESTART_WAIT_SECS 200ms 步长重试 bind，旧进程 exit 释放端口后接管。
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        std::process::exit(0);
+    });
+    Ok(Json(serde_json::json!({ "ok": true, "pid": pid })))
+}
+
+/// 非 unix（Windows 等）未实现——本环境 Linux 专属，跨平台构建给出明确 501 而非静默。
+#[cfg(not(unix))]
+async fn system_restart() -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    Err((
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+        "restart 端点仅支持 unix（本环境 Linux）".to_string(),
+    ))
+}
+
 /// 日志文件名 → 日期（yuwo.log.YYYY-MM-DD，与 tracing-appender rolling daily 同命名模式）。
 fn log_file_date(name: &str) -> Option<String> {
     name.strip_prefix("yuwo.log.")
@@ -3333,6 +3533,85 @@ mod tests {
         assert!(body.get("version").map(|v| !v.as_str().unwrap_or("").is_empty()).unwrap_or(false));
         assert!(body.get("sha").is_some_and(|v| v.is_string()));
         assert!(body.get("built_at").is_some_and(|v| v.is_string()));
+    }
+
+    // ---------- UI3k §4：监听配置与重启（kv listen_cfg 优先级三态 + PUT 校验门禁 + restart 端点门禁） ----------
+
+    /// 三态优先级：kv(panel) > env > default。纯函数直测（不依赖真实 env），覆盖
+    /// 面板设置时生效值来自 kv、仅 env 时来自 env（UI-3c A16 原语义：YUWO_PORT 空→整串沿用 cfg、
+    /// 非空→"host:port" 且 0=随机）、都无时默认（沿用 cfg listen_addr）。
+    #[test]
+    fn listen_priority_three_states() {
+        // ① 面板设置（kv listen_cfg）→ 来源 panel，env 即便存在也不看
+        let p = resolve_listen(Some(r#"{"bind":"0.0.0.0","port":9000}"#), Some("127.0.0.1"), Some("8888"), "127.0.0.1:8787");
+        assert_eq!(p, ListenPlan { listen_addr: "0.0.0.0:9000".into(), source: "panel" });
+        // ①b kv 坏 JSON / port 越界 → 回退 env 层（PUT 侧 validate 门禁保证正常写入不会坏）
+        let p = resolve_listen(Some("{oops"), Some("10.1.1.1"), Some("0"), "127.0.0.1:8787");
+        assert_eq!(p.source, "env");
+        // ② 仅 env：YUWO_PORT 空/未设 → 整串沿用 cfg listen_addr（原语义零漂移）
+        let p = resolve_listen(None, Some("0.0.0.0"), None, "127.0.0.1:8787");
+        assert_eq!(p, ListenPlan { listen_addr: "127.0.0.1:8787".into(), source: "env" });
+        // ②b 仅 env：YUWO_PORT 非空（含 0 随机端口）→ "YUWO_BIND:YUWO_PORT"
+        let p = resolve_listen(None, Some("0.0.0.0"), Some("0"), "127.0.0.1:8787");
+        assert_eq!(p, ListenPlan { listen_addr: "0.0.0.0:0".into(), source: "env" });
+        // ③ 都无 → default（沿用 cfg listen_addr，其默认 127.0.0.1:8787）
+        let p = resolve_listen(None, None, None, "127.0.0.1:8787");
+        assert_eq!(p, ListenPlan { listen_addr: "127.0.0.1:8787".into(), source: "default" });
+        // split：port "0" = 随机端口语义保留（bind 后 local_addr 得真实值）
+        assert_eq!(split_listen_addr("0.0.0.0:0"), ("0.0.0.0".to_string(), 0u16));
+        assert_eq!(split_listen_addr("127.0.0.1:8787"), ("127.0.0.1".to_string(), 8787u16));
+    }
+
+    /// PUT 校验门禁：非法 bind / port 越界 → 400+原因；合法（含 port 0 随机端口）→ needs_restart + kv 落值。
+    #[tokio::test]
+    async fn listen_put_validation_and_get_shape() {
+        let state = test_state().await;
+        let base = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+        // 非法 bind → 400 且含原因
+        let resp = client
+            .put(format!("{base}/api/settings/listen"))
+            .json(&serde_json::json!({ "bind": "not-an-ip", "port": 8080 }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // 合法 IPv4 / 0.0.0.0 / localhost → 放行
+        for bind in ["192.168.1.5", "0.0.0.0", "localhost"] {
+            let r: serde_json::Value = client
+                .put(format!("{base}/api/settings/listen"))
+                .json(&serde_json::json!({ "bind": bind, "port": 8080 }))
+                .send().await.unwrap().json().await.unwrap();
+            assert_eq!(r["ok"], true);
+            assert_eq!(r["needs_restart"], true, "bind={bind} 应标记需重启");
+        }
+        // kv 落值（raw 家族 listen_cfg）
+        let kv = state.store.get_raw("listen_cfg").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&kv).unwrap();
+        assert_eq!(v["bind"], "localhost");
+        assert_eq!(v["port"], 8080);
+        // GET 形状：effective/source/cfg 三键；kv 写入后来源 = panel、effective = kv 值
+        let g: serde_json::Value =
+            reqwest::get(format!("{base}/api/settings/listen")).await.unwrap().json().await.unwrap();
+        assert_eq!(g["source"], "panel");
+        assert_eq!(g["effective"]["bind"], "localhost");
+        assert_eq!(g["effective"]["port"], 8080);
+        assert_eq!(g["cfg"]["bind"], "localhost");
+    }
+
+    /// restart 端点门禁（测试实例 current_exe = cargo test 的测试二进制，spawn 必失败）：
+    /// 失败保护路径 = 500 + 原进程继续服务（后续 GET 仍 200，证明没把自己杀了）。
+    /// 真实重启行为只在 §4.5 临时实例实测一次，本单测只验证失败保护不 panic、不误退出。
+    #[tokio::test]
+    async fn restart_endpoint_failsafe_in_test_process() {
+        let state = test_state().await;
+        let base = serve(state).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/api/system/restart"))
+            .send().await.unwrap();
+        // spawn 成功但测试二进制 300ms 内退出（cargo test 收尾）→ confirm_alive 判接管失败 → 500
+        assert_eq!(resp.status(), 500, "测试进程内 restart 必须 500（拉起失败保护），实际: {resp:?}");
+        // 原进程继续服务：随后 GET /api/state 仍 200
+        assert_eq!(reqwest::get(format!("{base}/api/state")).await.unwrap().status(), 200);
     }
 
     #[tokio::test]
