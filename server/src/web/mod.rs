@@ -322,6 +322,8 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/logs/download", get(logs_download))
         .route("/api/logs/dir", get(get_logs_dir).put(put_logs_dir))
         .route("/api/debug/chat", post(debug_chat))
+        // UI3k §3.3：关于抽屉版本信息端点（追加至链尾，不动既有行）
+        .route("/api/version", get(version_handler))
         // 表情导入 base64 内联（单项 ≤5MB → 体 ≈6.7MB）超出 axum 默认 2MB；抬至 32MB（axum 内置，无新依赖）。
         // 其余端点 body 极小，抬上限无副作用；handler 内仍有逐项 5MB / 500 项校验兜底。
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
@@ -1891,6 +1893,16 @@ async fn metrics_handler(State(state): State<std::sync::Arc<AppState>>) -> Json<
     }))
 }
 
+/// UI3k §3.3：GET /api/version → {version, sha, built_at}（sha/built_at 由 build.rs 编译期注入，
+/// 非 git 环境 = "unknown"；前端关于抽屉展示）。
+async fn version_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "sha": env!("YUWO_GIT_SHA"),
+        "built_at": env!("YUWO_BUILD_DATE"),
+    }))
+}
+
 /// 日志文件名 → 日期（yuwo.log.YYYY-MM-DD，与 tracing-appender rolling daily 同命名模式）。
 fn log_file_date(name: &str) -> Option<String> {
     name.strip_prefix("yuwo.log.")
@@ -3305,6 +3317,22 @@ mod tests {
         assert_eq!(body["master_enabled"], false);
         assert_eq!(body["trial_mode"], true);
         assert_eq!(body["needs_restart"], false);
+    }
+
+    // UI3k §3.3：不联网、不依赖真实 git 值（build.rs 非 git 环境注入 "unknown"，断言只查键与类型）
+    #[tokio::test]
+    async fn version_endpoint_returns_three_keys() {
+        let state = test_state().await;
+        let app = router(std::sync::Arc::clone(&state), PathBuf::from("/nonexistent-dist"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let body: serde_json::Value =
+            reqwest::get(format!("http://{addr}/api/version")).await.unwrap().json().await.unwrap();
+        assert!(body.get("version").map(|v| !v.as_str().unwrap_or("").is_empty()).unwrap_or(false));
+        assert!(body.get("sha").is_some_and(|v| v.is_string()));
+        assert!(body.get("built_at").is_some_and(|v| v.is_string()));
     }
 
     #[tokio::test]

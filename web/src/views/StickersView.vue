@@ -4,7 +4,7 @@
 // §2.1 核实记录（写入报告 §0）：
 //   - 打标队列端点 GET /api/stickers/label_queue → { ok, pending, running, failed, done, items }
 //   - 条目字段 LabelTaskRow { id, hash, status, attempts, error, created_at, updated_at }
-//   - 状态枚举 status: 'pending' | 'running' | 'done' | 'failed'
+//   - 状态枚举 status: 'pending' | 'running' | 'done' | 'failed' | 'skipped'（UI3k §2 起：gif 动图终态）
 //   - 服务端计数：有（pending/running/failed/done 由 store.label_stats() 聚合）
 //   - 失败原因字段：有（error 列，最近一次失败信息）
 //   - 轮询间隔：10s（既有 setInterval(loadQueue, 10_000)）
@@ -57,14 +57,14 @@ const { chatName, refresh: refreshChats } = useChatName()
 type StkStatus = 'labeled' | 'labeling' | 'failed' | 'unlabeled'
 const STATUS_META: Record<StkStatus, { label: string; color: string }> = {
   labeled: { label: '已打标', color: '#2ECC71' },
-  labeling: { label: '打标中', color: '#2DD4BF' },
+  labeling: { label: '打标中', color: '#4C8DFF' },
   failed: { label: '失败', color: '#FF6E6E' },
   unlabeled: { label: '未打标', color: 'var(--text-3)' },
 }
-// UI-3j S5 §3.1 分段进度条四色（已打标 #2ECC71 / 打标中 #2DD4BF / 失败 #FF6E6E / 未打标 text-3）
+// UI-3j S5 §3.1 分段进度条四色（UI3k §3.1 配色：已打标 #2ECC71 / 打标中 #4C8DFF / 失败 #FF6E6E / 未打标 text-3）
 const STATUS_COLOR: Record<StkStatus, string> = {
   labeled: '#2ECC71',
-  labeling: '#2DD4BF',
+  labeling: '#4C8DFF',
   failed: '#FF6E6E',
   unlabeled: 'var(--text-3)',
 }
@@ -374,10 +374,10 @@ function doExport() {
 }
 
 // ---------- 打标队列（§2.2 队列卡：标题行 + 实时计数 + 迷你进度 + 补全/重试；展开 = RecordPanel） ----------
-const queue = ref<{ pending: number; running: number; failed: number; done: number; items: LabelTaskRow[] } | null>(null)
+const queue = ref<{ pending: number; running: number; failed: number; done: number; skipped: number; items: LabelTaskRow[] } | null>(null)
 const queueOpen = ref(false)
 const retryBusy = ref(false)
-const QUEUE_STATUS: Record<string, string> = { pending: '待打标', running: '处理中', done: '已完成', failed: '失败' }
+const QUEUE_STATUS: Record<string, string> = { pending: '待打标', running: '处理中', done: '已完成', failed: '失败', skipped: '已跳过' }
 
 // §2.2 完成高亮：轮询到 done → 刷新该条描述 + 背景高亮 1.2s
 const flashHashes = ref<Set<string>>(new Set())
@@ -440,7 +440,8 @@ async function removeQueueItem(row: LabelTaskRow) {
 const activeRows = computed(() =>
   (queue.value?.items ?? []).filter((r) => r.status === 'pending' || r.status === 'running' || r.status === 'failed'),
 )
-const doneRows = computed(() => (queue.value?.items ?? []).filter((r) => r.status === 'done'))
+// UI3k §2/§3：skipped（gif 动图终态）归终态类展示（与 done 同折叠区），队列行显示跳过原因
+const doneRows = computed(() => (queue.value?.items ?? []).filter((r) => r.status === 'done' || r.status === 'skipped'))
 const doneOpen = ref(false)
 const qSearch = ref('')
 // §3.4：行数 >15 才出现搜索
@@ -648,7 +649,7 @@ onUnmounted(() => {
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg>
         </span>
         <span class="ql-main">打标队列</span>
-        <span class="ql-stats">等待 {{ queue.pending }} · 进行中 {{ queue.running }} · 失败 {{ queue.failed }}</span>
+        <span class="ql-stats">等待 {{ queue.pending }} · 进行中 {{ queue.running }} · 失败 {{ queue.failed }}<template v-if="queue.skipped"> · 跳过 {{ queue.skipped }}</template></span>
         <span class="ql-mini">
           <span class="mini-track"><span class="mini-fill" :style="{ width: queuePct + '%' }"></span></span>
           <span class="mini-num">{{ queuePct }}%</span>
@@ -693,6 +694,7 @@ onUnmounted(() => {
               <img v-if="qThumb(r.hash)" class="q-thumb" :src="qThumb(r.hash)" alt="" loading="lazy" />
               <span v-else class="q-thumb q-thumb-none"></span>
               <span class="q-desc">{{ qDescOf(r) }}</span>
+              <span v-if="r.status === 'skipped'" class="q-pill q-skipped" :title="r.error">已跳过</span>
               <span class="q-time">{{ qTimeOf(r) }}</span>
             </div>
           </div>
@@ -835,7 +837,7 @@ onUnmounted(() => {
 .seg-track { display: flex; height: 14px; border-radius: 7px; overflow: hidden; background: var(--surface-2, rgba(255,255,255,0.05)); }
 .seg-track span { display: block; height: 100%; }
 .seg-labeled { background: #2ECC71; }
-.seg-labeling { background: #2DD4BF; }
+.seg-labeling { background: #4C8DFF; }
 .seg-failed { background: #FF6E6E; }
 .seg-unlabeled { background: var(--text-3); opacity: 0.35; }
 /* UI-3j S5 §3.2 工具条：按钮统一 高34px / 13px / padding 0 12px / gap 8px；上传主色，其余描边；全选保持复选框 */
@@ -890,13 +892,13 @@ onUnmounted(() => {
 .sticker-cell:hover .cell-status, .sticker-cell.selected .cell-status { opacity: 0.4; }
 .st-labeled .cell-status, .cell-status.st-labeled { color: #2ECC71; }
 .st-failed .cell-status, .cell-status.st-failed { color: #FF6E6E; }
-.st-labeling .cell-status, .cell-status.st-labeling { color: #2DD4BF; }
+.st-labeling .cell-status, .cell-status.st-labeling { color: #4C8DFF; }
 .cs-mark { display: inline-flex; color: #2ECC71; }
 .cs-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); display: block; }
 /* 打标中青绿脉冲环（常驻动画仅 opacity/transform） */
 .cs-pulse {
   width: 12px; height: 12px; border-radius: 50%;
-  border: 2px solid #2DD4BF;
+  border: 2px solid #4C8DFF;
   animation: stkPulse 1.4s ease-in-out infinite;
 }
 @keyframes stkPulse { 0%, 100% { opacity: 0.4; transform: scale(0.8); } 50% { opacity: 1; transform: scale(1.1); } }
@@ -930,7 +932,7 @@ onUnmounted(() => {
   border: none; background: rgba(255, 255, 255, 0.14); color: #fff; cursor: pointer;
   transition: background var(--dur-fast), color var(--dur-fast);
 }
-.cell-ico:hover { background: rgba(255, 255, 255, 0.28); color: #2DD4BF; }
+.cell-ico:hover { background: rgba(255, 255, 255, 0.28); color: #4C8DFF; }
 .cell-ico.danger:hover { color: #FF6E6E; }
 /* 选择条 */
 .batch-bar {
@@ -982,9 +984,11 @@ onUnmounted(() => {
   border: 1px solid var(--line2); color: var(--text-2);
 }
 .q-pill.q-pending { color: var(--text-2); }
-.q-pill.q-running { color: #2DD4BF; border-color: #2DD4BF; }
+.q-pill.q-running { color: #4C8DFF; border-color: #4C8DFF; }
 .q-pill.q-failed { color: #FF6E6E; border-color: #FF6E6E; }
 .q-pill.q-done { color: #2ECC71; border-color: #2ECC71; }
+/* UI3k §3：skipped（gif 终态）中性色，归终态类展示；hover/title 带跳过原因 */
+.q-pill.q-skipped { color: var(--text-3); border-color: var(--line2); }
 .q-attempts { font-size: var(--font-11); color: var(--text-3); flex: none; }
 .q-err {
   font-size: var(--font-11); color: var(--danger); flex: none;
@@ -1040,7 +1044,7 @@ onUnmounted(() => {
   border: 1px solid var(--line2); color: var(--text-2);
 }
 .d-status.st-labeled { color: var(--ok); border-color: var(--ok); }
-.d-status.st-labeling { color: var(--acc-cyan, #22d3ee); border-color: var(--acc-cyan, #22d3ee); }
+.d-status.st-labeling { color: #4C8DFF; border-color: #4C8DFF; }
 .d-status.st-failed { color: var(--danger); border-color: var(--danger); }
 .d-queue-pos { font-size: var(--font-13); color: var(--acc-cyan, #22d3ee); }
 .d-textarea {

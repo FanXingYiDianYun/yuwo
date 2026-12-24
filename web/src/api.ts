@@ -280,7 +280,7 @@ export function describeSticker(hash: string): Promise<{ ok: boolean; descriptio
 export interface LabelTaskRow {
   id: number
   hash: string
-  status: 'pending' | 'running' | 'done' | 'failed'
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped'
   attempts: number
   error: string
   created_at: number
@@ -309,6 +309,7 @@ export function getLabelQueue(): Promise<{
   running: number
   failed: number
   done: number
+  skipped: number
   items: LabelTaskRow[]
 }> {
   return request('/stickers/label_queue')
@@ -951,6 +952,17 @@ export interface MetricsView {
 
 export function getMetrics(): Promise<MetricsView> {
   return request<MetricsView>('/metrics')
+}
+
+export interface VersionInfo {
+  version: string
+  sha: string
+  built_at: string
+}
+
+// UI3k §3：关于抽屉版本信息（build.rs 编译期注入 GIT_SHA / BUILD_DATE）
+export function getVersion(): Promise<VersionInfo> {
+  return request<VersionInfo>('/version')
 }
 
 export function getLogDates(): Promise<{ dates: string[] }> {

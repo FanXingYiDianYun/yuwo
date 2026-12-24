@@ -9,6 +9,7 @@ import {
   Plug, ScrollText, Shield, ShieldCheck, Type, Wrench,
 } from 'lucide-vue-next'
 import AppLogo from '../components/AppLogo.vue'
+import AboutDrawer from '../components/AboutDrawer.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import StatusDot from '../components/StatusDot.vue'
 import ToastHost from '../components/ToastHost.vue'
@@ -61,6 +62,9 @@ async function setFlag(key: 'master_enabled' | 'trial_mode', v: boolean) {
     switching.value = false
   }
 }
+
+// UI3k §3.4：侧栏底部常驻行（GitHub 图标 + 「关于」→ AboutDrawer；窄视口/折叠侧栏时仅图标）
+const aboutOpen = ref(false)
 
 // ---------- 侧栏折叠（localStorage 记忆） ----------
 const COLLAPSE_KEY = 'yuwo.sidebar.collapsed'
@@ -168,6 +172,22 @@ onUnmounted(() => {
             </RouterLink>
           </div>
         </nav>
+        <!-- UI3k §3.4 侧栏底部常驻行：GitHub 图标（16px 内联 SVG）+「关于」按钮；折叠/窄视口仅图标 -->
+        <div class="side-foot">
+          <a
+            class="gf-ico"
+            href="https://github.com/FanXingYiDianYun/yuwo"
+            target="_blank"
+            rel="noopener"
+            title="GitHub 仓库"
+            aria-label="GitHub 仓库"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+              <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.42 7.86 10.96.58.1.78-.25.78-.55 0-.27-.01-1.17-.02-2.15-3.2.7-3.88-1.54-3.88-1.54-.53-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.35.96.11-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18.92-.26 1.9-.38 2.88-.39.98 0 1.96.13 2.88.39 2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.4-5.26 5.68.41.36.78 1.06.78 2.15 0 1.56-.01 2.8-.01 3.18 0 .31.2.66.79.55C18.71 21.42 22 17.08 22 12c0-6.35-5.15-11.5-11.5-11.5z"/>
+            </svg>
+          </a>
+          <button class="about-btn" type="button" @click="aboutOpen = true">关于</button>
+        </div>
       </aside>
 
       <main class="content">
@@ -181,6 +201,7 @@ onUnmounted(() => {
 
     <ToastHost />
     <ConfirmDialog />
+    <AboutDrawer :open="aboutOpen" @close="aboutOpen = false" />
 
     <TickerBar class="global-ticker" :items="tickerItems" />
   </div>
@@ -297,6 +318,48 @@ onUnmounted(() => {
   background: var(--accent);
 }
 
+/* UI3k §3.4 侧栏底部常驻行：贴底（nav 之后 margin-top:auto 语义，侧栏为 flex column 时不可用 → 用 flex 容器） */
+.side { display: flex; flex-direction: column; }
+.nav { flex: 1; }
+.side-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 4px 0;
+  margin-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.side-foot .gf-ico {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-glass);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.side-foot .gf-ico:hover { color: var(--text-1); border-color: var(--border-strong); }
+.side-foot .about-btn {
+  height: 30px;
+  padding: 0 12px;
+  font-size: var(--font-12);
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-glass);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.side-foot .about-btn:hover { color: var(--text-1); border-color: var(--border-strong); }
+/* 折叠侧栏 / 窄视口：仅保留 GitHub 图标，隐藏「关于」文字按钮（图标即入口 = GitHub） */
+.side.collapsed .side-foot .about-btn { display: none; }
+@media (max-width: 980px) {
+  .side:not(.collapsed) .side-foot .about-btn { display: none; }
+}
 .content {
   min-width: 0;
   overflow: auto;
