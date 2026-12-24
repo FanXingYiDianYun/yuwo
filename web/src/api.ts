@@ -640,8 +640,16 @@ export function putProviderBindings(b: { llm?: string; image?: string; vision?: 
   })
 }
 
-export function testProvider(id: string): Promise<{ ok: boolean; latency_ms?: number; error?: string }> {
-  return request<{ ok: boolean; latency_ms?: number; error?: string }>(`/providers/${encodeURIComponent(id)}/test`, {
+// UI3l Q1：错误响应新增 timeout/connect 布尔（供前端区分「首字节超时」与「连接失败」）
+export interface ProviderTestResult {
+  ok: boolean
+  latency_ms?: number
+  error?: string
+  timeout?: boolean
+  connect?: boolean
+}
+export function testProvider(id: string): Promise<ProviderTestResult> {
+  return request<ProviderTestResult>(`/providers/${encodeURIComponent(id)}/test`, {
     method: 'POST',
   })
 }

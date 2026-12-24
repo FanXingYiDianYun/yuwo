@@ -264,7 +264,7 @@ const isCurrent = (id: string) => bindings.value.llm === id || bindings.value.im
 function hostOf(url: string): string {
   try { return new URL(url).hostname } catch { return url }
 }
-function interpretResult(ok: boolean, error: string | undefined): string {
+function interpretResult(ok: boolean, error: string | undefined, timeout?: boolean, connect?: boolean): string {
   if (ok) return '连通正常'
   const e = error || ''
   const m = e.match(/HTTP (\d{3})/)
@@ -275,7 +275,10 @@ function interpretResult(ok: boolean, error: string | undefined): string {
     if (code === 404) return 'base_url 路径错误'
     if (code >= 500) return '网关侧错误（5xx）'
   }
-  if (e.includes('error sending request') || e.includes('timed out')) return '网络或代理（端点 15s 超时）'
+  // UI3l Q1：区分首字节超时（模型排队/网关慢）与连接失败
+  if (timeout) return '首字节超过 60s（模型排队或网关慢）'
+  if (connect) return '连接失败（网络/代理/DNS）'
+  if (e.includes('error sending request') || e.includes('timed out')) return '首字节超过 60s（模型排队或网关慢）'
   return '见错误详情'
 }
 async function runProviderTest(p: Provider) {
@@ -291,7 +294,7 @@ async function runProviderTest(p: Provider) {
       : '未被任何绑定使用'
     testResult.value = r.ok
       ? { id: p.id, ok: true, text: `${host} · ${probeModel} · ${r.latency_ms}ms · 连通正常（${usageText}）` }
-      : { id: p.id, ok: false, text: `${host} · ${probeModel} · ${r.error || '失败'} → ${interpretResult(r.ok, r.error)}` }
+      : { id: p.id, ok: false, text: `${host} · ${probeModel} · ${r.error || '失败'} → ${interpretResult(r.ok, r.error, r.timeout, r.connect)}` }
   } catch { /* toast 已提示 */ } finally {
     testingId.value = ''
   }

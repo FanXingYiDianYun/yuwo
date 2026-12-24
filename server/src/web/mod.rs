@@ -1066,7 +1066,8 @@ async fn put_bindings(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// POST /api/providers/{id}/test：按供应商标注探测连通性（15s 超时；单 id 单次）。
+/// POST /api/providers/{id}/test：按供应商标注探测连通性（60s 超时，与聊天路径一致；单 id 单次）。
+/// UI3l Q1：原 15s 对冷启模型（如 siliconflow Qwen3.5-4B 实测首字节 44~87s）必然误判超时，抬到 60s。
 async fn test_provider(
     State(state): State<std::sync::Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1084,7 +1085,7 @@ async fn test_provider(
     let supports_image = p["supports_image_gen"].as_bool().unwrap_or(false);
     let started = std::time::Instant::now();
     let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
         .build()
         .expect("provider test client");
     if base.is_empty() {
@@ -1148,7 +1149,13 @@ async fn test_provider(
                 e.is_request(),
                 chain.join(" | ")
             );
-            Json(serde_json::json!({ "ok": false, "error": e.to_string() }))
+            // UI3l Q1：区分「超时（模型排队/网关慢）」与「连接失败」，供前端错误文案分流（不泄凭据）
+            Json(serde_json::json!({
+                "ok": false,
+                "error": e.to_string(),
+                "timeout": e.is_timeout(),
+                "connect": e.is_connect(),
+            }))
         }
     }
 }
