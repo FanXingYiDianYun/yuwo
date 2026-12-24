@@ -457,6 +457,42 @@ impl ConfigRepo {
         );
     }
 
+    /// GIF 动图跳过终态（§2：不耗配额、不计失败）：该 hash 的 pending 行 → status='skipped' + 逐字原因文案（截断 200）。
+    /// worker 永不取 skipped 行（label_pop_next 只认 pending）；幂等（已 skipped 行再调 = 原样改写）。
+    pub fn label_skip(&self, hash: &str, reason: &str, now: i64) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let msg: String = reason.chars().take(200).collect();
+        let _ = conn.execute(
+            "UPDATE label_queue SET status = 'skipped', error = ?2, updated_at = ?3
+             WHERE hash = ?1 AND status = 'pending'",
+            [hash, msg.as_str(), now.to_string().as_str()],
+        );
+    }
+
+    /// worker 兜底版跳过（按行 id）：出队后行已 running，hash 版只认 pending 改不动，故按 id 置 skipped。
+    /// 仅用于 worker 对 gif 行的兜底终态化（§2）。
+    pub fn label_skip_id(&self, id: i64, reason: &str, now: i64) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let msg: String = reason.chars().take(200).collect();
+        let _ = conn.execute(
+            "UPDATE label_queue SET status = 'skipped', error = ?2, updated_at = ?3 WHERE id = ?1",
+            [id.to_string().as_str(), msg.as_str(), now.to_string().as_str()],
+        );
+    }
+
+    /// 该 hash 是否已有 skipped 终态行（§2 gif 幂等判定：label_enqueue 的去重只看 pending/running，
+    /// gif 置 skipped 后重入队会另插一行，需据此显式挡）。
+    pub fn label_row_skipped(&self, hash: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.query_row(
+            "SELECT COUNT(*) FROM label_queue WHERE hash = ?1 AND status = 'skipped'",
+            [hash],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false)
+    }
+
     /// 退避重入队（status 回 pending + attempts+1 + error 记录）。
     pub fn label_requeue(&self, id: i64, error: &str, now: i64) {
         let Ok(conn) = self.conn.lock() else { return };
@@ -481,10 +517,10 @@ impl ConfigRepo {
         .unwrap_or(0)
     }
 
-    /// 队列计数 (pending, running, failed, done)。
-    pub fn label_stats(&self) -> (i64, i64, i64, i64) {
-        let Ok(conn) = self.conn.lock() else { return (0, 0, 0, 0) };
-        let (mut p, mut r, mut f, mut d) = (0i64, 0i64, 0i64, 0i64);
+    /// 队列计数 (pending, running, failed, done, skipped)。skipped = GIF 动图终态（§2，不计失败）。
+    pub fn label_stats(&self) -> (i64, i64, i64, i64, i64) {
+        let Ok(conn) = self.conn.lock() else { return (0, 0, 0, 0, 0) };
+        let (mut p, mut r, mut f, mut d, mut sk) = (0i64, 0i64, 0i64, 0i64, 0i64);
         if let Ok(mut stmt) = conn.prepare("SELECT status, COUNT(*) FROM label_queue GROUP BY status")
             && let Ok(rows) = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -496,11 +532,12 @@ impl ConfigRepo {
                     "running" => r = n,
                     "failed" => f = n,
                     "done" => d = n,
+                    "skipped" => sk = n,
                     _ => {}
                 }
             }
         }
-        (p, r, f, d)
+        (p, r, f, d, sk)
     }
 
     /// 最近队列行（updated_at DESC）。
@@ -2667,8 +2704,8 @@ mod tests {
 
         // finish → done（aaa 被 pop 后置 running，finish 后 done；bbb 仍 running——两次 pop 各占一行）
         repo.label_finish(t1.id, 120);
-        let (p, r, f, d) = repo.label_stats();
-        assert_eq!((p, r, f, d), (0, 1, 0, 1), "bbb running、aaa done、无 pending");
+        let (p, r, f, d, sk) = repo.label_stats();
+        assert_eq!((p, r, f, d, sk), (0, 1, 0, 1, 0), "bbb running、aaa done、无 pending、无 skipped");
 
         // requeue：attempts+1 + error 记录 + 回 pending
         repo.label_requeue(t2.id, "429 退避中", 130);

@@ -40,6 +40,13 @@ pub async fn describe_one_sticker(
         .store
         .sticker_get(hash)
         .ok_or((axum::http::StatusCode::NOT_FOUND, "表情不存在".into()))?;
+    // §2：GIF 动图不送视觉模型（同步单张端点兜底；worker 路径因队列 skipped 终态天然不可达）
+    if meta.ext == "gif" {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            GIF_SKIP_REASON.to_string(),
+        ));
+    }
     let data_dir = state.cfg.read().await.data_dir.clone();
     let p = std::path::Path::new(&data_dir)
         .join("stickers")
@@ -71,6 +78,31 @@ pub async fn describe_one_sticker(
     Ok(desc)
 }
 
+/// GIF 动图跳过原因（§2 逐字文案；队列行 error 列与 skip_stats 计数同源）。
+pub const GIF_SKIP_REASON: &str = "动图暂不支持自动打标";
+
+/// 入队即跳过（GIF §2）：ext 为 gif 的表情不消耗打标配额——插 pending 行后立即置终态
+/// skipped（error = GIF_SKIP_REASON），worker 永不取它（label_pop_next 只认 pending）；
+/// 不发起 vision 调用、不计失败。非 gif → 普通入队；幂等（已 skipped/pending 的 gif 不重复插行）。
+pub fn label_enqueue_or_skip_gif(store: &ConfigRepo, hash: &str, now: i64) -> bool {
+    let Some(meta) = store.sticker_get(hash) else {
+        return store.label_enqueue(hash, now);
+    };
+    if meta.ext != "gif" {
+        return store.label_enqueue(hash, now);
+    }
+    // 幂等：已存在 skipped 终态行 → 不重复插行（label_enqueue 的去重只看 pending/running，
+    // gif 置 skipped 后重入队会另插一行，需据此显式挡）
+    if store.label_row_skipped(hash) {
+        return true;
+    }
+    let enq = store.label_enqueue(hash, now);
+    if enq {
+        store.label_skip(hash, GIF_SKIP_REASON, now);
+    }
+    true
+}
+
 /// 二进制退避：min(base << attempts, CAP)（attempts 为本次失败后的尝试次数，从 1 起；2s,4s,8s,16s…封顶 60s）。
 pub fn backoff_ms(base: u64, attempts: u32) -> u64 {
     let shift = attempts.min(63);
@@ -96,6 +128,13 @@ pub async fn run_label_worker_with(state: std::sync::Arc<crate::state::AppState>
             tokio::time::sleep(std::time::Duration::from_millis(idle_ms)).await;
             continue;
         };
+        // §2 兜底：出队行若为 GIF 动图（旧数据/边界——正常路径入队即 skipped，worker 取不到）→
+        // 直接置 skipped 终态（按行 id——出队时行已置 running，hash 版 label_skip 只认 pending），
+        // 不发起 vision 调用、不计失败
+        if state.store.sticker_get(&task.hash).map(|m| m.ext == "gif").unwrap_or(false) {
+            state.store.label_skip_id(task.id, GIF_SKIP_REASON, now());
+            continue;
+        }
         // c) 逐张打标（单 worker 串行；429 二进制退避：2s,4s,8s,16s）
         match describe_one_sticker(&state, &task.hash).await {
             Ok(_desc) => {
@@ -125,5 +164,41 @@ pub async fn run_label_worker_with(state: std::sync::Arc<crate::state::AppState>
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enqueue_or_skip_gif_semantics() {
+        let dir = std::env::temp_dir().join(format!(
+            "yuwo-labeler-gif-test-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
+        ));
+        let store = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        let gif = "f".repeat(64);
+        let png = "e".repeat(64);
+        store.sticker_insert(&gif, "gif", 33, "c2c:U1", "U1", 100);
+        store.sticker_insert(&png, "png", 33, "c2c:U1", "U1", 100);
+        // gif → 插 pending 后立即置 skipped（逐字文案）
+        assert!(label_enqueue_or_skip_gif(&store, &gif, 101));
+        let (p, _r, _f, _d, sk) = store.label_stats();
+        assert_eq!((p, sk), (0, 1), "gif 行 skipped、无 pending");
+        let row = store.label_list_recent(10).into_iter().find(|x| x.hash == gif).unwrap();
+        assert_eq!(row.status, "skipped");
+        assert_eq!(row.error, GIF_SKIP_REASON, "逐字文案");
+        // worker 永不取 skipped 行
+        assert!(store.label_pop_next(102).is_none(), "worker 永不取 skipped 行");
+        // gif 重入队幂等（仍 skipped，不重复插行）
+        assert!(label_enqueue_or_skip_gif(&store, &gif, 103));
+        let (p, _r, _f, _d, sk) = store.label_stats();
+        assert_eq!((p, sk), (0, 1));
+        // 非 gif → 普通入队保持 pending
+        assert!(label_enqueue_or_skip_gif(&store, &png, 104));
+        let (p, _r, _f, _d, sk) = store.label_stats();
+        assert_eq!((p, sk), (1, 1), "png 行 pending、gif 行仍 skipped");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

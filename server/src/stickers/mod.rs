@@ -12,6 +12,25 @@ use crate::store::ConfigRepo;
 
 pub const MAX_STICKER_BYTES: usize = 5 * 1024 * 1024;
 
+/// §2 格式嗅探（magic bytes）：按头部判定扩展名。
+/// gif = GIF87a(47 49 46 38 37 61)/GIF89a(47 49 46 38 39 61)；png = 89 50 4E 47…；
+/// jpg = FF D8 FF；webp = RIFF????WEBP；其余 → None（未知字节不落盘）。
+pub fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("gif");
+    }
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("jpg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    None
+}
+
 pub struct Collector {
     store: Arc<ConfigRepo>,
     stickers_dir: PathBuf,
@@ -99,6 +118,10 @@ async fn collect_one(
     if bytes.is_empty() {
         return Err("图片为空".into());
     }
+    // §2 格式嗅探（magic bytes 兜底）：头部字节不匹配任一已知图片魔数 → 拒收（防 content-type 谎报落盘垃圾）
+    if sniff_image_ext(&bytes).is_none() {
+        return Err("格式嗅探失败（magic bytes 不匹配已知图片）".into());
+    }
     // sha256 指纹（hex 小写）
     let mut hasher = sha2::Sha256::new();
     hasher.update(&bytes);
@@ -122,8 +145,9 @@ async fn collect_one(
             bytes.len()
         );
         // V 轮：自动入队（每次 collect 读一次 flag；去重由队列自身保证；新插入行 description 恒空）
+        // §2：GIF 动图入队即终态 skipped（原因「动图暂不支持自动打标」，不耗配额不计失败）
         if store.get("sticker_autolabel_enabled").as_deref() == Some("true") {
-            store.label_enqueue(&hash, crate::chat::memory::now_secs());
+            crate::chat::labeler::label_enqueue_or_skip_gif(store, &hash, crate::chat::memory::now_secs());
         }
     } else {
         tracing::debug!("表情已存在（跳过）{}…", &hash[..12.min(hash.len())]);
@@ -150,6 +174,17 @@ mod tests {
         0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
         0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
+
+    /// §2：1×1 最小 GIF（GIF89a 魔数 47 49 46 38 39 61；图形控制扩展透明色 0；帧 1×1；终止块）。
+    const TINY_GIF: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // "GIF89a"
+        0x01, 0x00, 0x01, 0x00, // 宽 1 高 1
+        0x80, 0x00, 0x00, // GCT 标志 + 色表大小 0
+        0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x00, // 图形控制扩展
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x02, 0x4C, 0x01, 0x00,
+        0x3B, // 图像描述 + LZW 数据 + 终止
+    ];
+
 
     fn test_collector(tag: &str) -> (Arc<ConfigRepo>, Collector, PathBuf) {
         let data = std::env::temp_dir().join(format!("yuwo-coll-{tag}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()));
@@ -238,6 +273,98 @@ mod tests {
         coll.collect("c2c:U1", "U1", &atts);
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         assert_eq!(store.sticker_count(), 0, "未映射的 image/* 应跳过");
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// §2 格式嗅探单测：GIF89a/GIF87a/gif 正例；png/jpg/webp 正例；未知字节负例。
+    #[test]
+    fn sniff_magic_bytes_positive_and_negative() {
+        // gif 正例（GIF89a 完整头 / GIF87a）
+        assert_eq!(sniff_image_ext(b"GIF89a\x01\x00\x01\x00"), Some("gif"));
+        assert_eq!(sniff_image_ext(b"GIF87a\x01\x00\x01\x00"), Some("gif"));
+        // png / jpg / webp 正例
+        assert_eq!(sniff_image_ext(&TINY_PNG[..8]), Some("png"));
+        assert_eq!(sniff_image_ext(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]), Some("jpg"));
+        let webp: Vec<u8> = b"RIFF\x00\x00\x00\x00WEBP".to_vec();
+        assert_eq!(sniff_image_ext(&webp), Some("webp"));
+        // 负例：未知字节 / 短字节 / GIF8 非 7a9a
+        assert_eq!(sniff_image_ext(&[0x01, 0x02, 0x03, 0x04]), None);
+        assert_eq!(sniff_image_ext(b"GIF80a"), None, "GIF80 非 7a/9a → 未知");
+        assert_eq!(sniff_image_ext(b"RIFFxxxx"), None, "RIFF 但非 WEBP 魔数 → 未知");
+        assert_eq!(sniff_image_ext(&[]), None);
+    }
+
+    /// §2 GIF 收集入库单测：1×1 最小 GIF 字节跑 收集→落盘+入库→autolabel 入队即 skipped
+    /// （逐字原因「动图暂不支持自动打标」），worker 永不发起 vision（skipped 行非 pending，label_pop_next 取不到）。
+    #[tokio::test]
+    async fn gif_collect_stores_and_skips_autolabel() {
+        use crate::chat::labeler::GIF_SKIP_REASON;
+        let (store, coll, data) = test_collector("gif");
+        let app = axum::Router::new().route(
+            "/a.gif",
+            get(|| async {
+                ([(axum::http::header::CONTENT_TYPE, "image/gif")], TINY_GIF.to_vec())
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        store.set("sticker_autolabel_enabled", "true").unwrap();
+        let atts = vec![MessageAttachment {
+            url: Some(format!("http://{addr}/a.gif")),
+            content_type: Some("image/gif".into()),
+            voice_wav_url: None,
+            asr_refer_text: None,
+        }];
+        coll.collect("c2c:U1", "U1", &atts);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(store.sticker_count(), 1, "GIF 应入库");
+        let meta = store.sticker_list(10, 0).1[0].clone();
+        assert_eq!(meta.ext, "gif");
+        assert!(data.join("stickers").join(format!("{}.gif", meta.content_hash)).exists(), "GIF 文件应落盘");
+        // autolabel 入队即 skipped（终态），error 列逐字文案；worker 取不到（非 pending）
+        let (p, r, f, d, sk) = store.label_stats();
+        assert_eq!((p, r, f, d, sk), (0, 0, 0, 0, 1), "gif 行应 skipped、不 pending 不 failed");
+        let row = store.label_list_recent(10).into_iter().find(|x| x.hash == meta.content_hash).unwrap();
+        assert_eq!(row.status, "skipped");
+        assert_eq!(row.error, GIF_SKIP_REASON, "逐字文案「动图暂不支持自动打标」");
+        assert!(store.label_pop_next(crate::chat::memory::now_secs()).is_none(), "worker 不应取到 skipped 行");
+        assert_eq!(store.sticker_get(&meta.content_hash).unwrap().description, "", "gif 描述保持空");
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// §2 格式嗅探兜底：content-type 谎报 image/png 但字节未知 → 拒收不落盘不入库。
+    #[tokio::test]
+    async fn unknown_magic_bytes_rejected_even_with_image_content_type() {
+        let (store, coll, data) = test_collector("magic");
+        let unknown: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x05];
+        let app = axum::Router::new().route(
+            "/x.png",
+            get(move || {
+                let unknown = unknown.clone();
+                async move {
+                    let mut u = unknown.clone();
+                    u.extend_from_slice(&unknown);
+                    u.extend_from_slice(&unknown);
+                    u.extend_from_slice(&unknown);
+                    ([("content-type", "image/png")], u)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let atts = vec![MessageAttachment {
+            url: Some(format!("http://{addr}/x.png")),
+            content_type: Some("image/png".into()),
+            voice_wav_url: None,
+            asr_refer_text: None,
+        }];
+        coll.collect("c2c:U1", "U1", &atts);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(store.sticker_count(), 0, "magic bytes 不匹配应拒收");
+        assert!(!data.join("stickers").exists() || data.join("stickers").read_dir().unwrap().next().is_none(), "不得落盘垃圾文件");
         std::fs::remove_dir_all(&data).ok();
     }
 }

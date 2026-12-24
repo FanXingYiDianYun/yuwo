@@ -5875,7 +5875,7 @@ pub(crate) mod tests {
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
         assert_eq!(state.store.sticker_count(), 1, "同图去重收集 1 张");
-        let (p, r, f, d) = state.store.label_stats();
+        let (p, r, f, d, _sk) = state.store.label_stats();
         assert_eq!((p, r, f, d), (1, 0, 0, 0), "自动入队且去重后 pending=1");
         // 关（test_state 默认 false）：新数据目录收集 → 不入队
         let (state2, modules2) = test_state(Some("O"), false);
@@ -5888,7 +5888,11 @@ pub(crate) mod tests {
         drop(tx2);
         let _ = tokio::time::timeout(Duration::from_secs(3), h2).await;
         assert_eq!(state2.store.sticker_count(), 1, "对照组仍应收集");
-        assert_eq!(state2.store.label_stats(), (0, 0, 0, 0), "flag 关闭不应入队");
+        assert_eq!(
+            state2.store.label_stats(),
+            (0, 0, 0, 0, 0),
+            "flag 关闭不应入队"
+        );
     }
 
     #[tokio::test]

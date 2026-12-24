@@ -2556,10 +2556,11 @@ async fn stickers_import(
             let _ = std::fs::write(&path, &bytes);
         }
         // 仅"新插入"项触发自动入队（重复导入 skipped 零动作；去重由队列保证）
+        // §2：GIF 动图入队即终态 skipped（不耗配额不计失败）
         if state.store.sticker_insert(&hash, &ext, bytes.len() as i64, "import", "import", now) {
             imported += 1;
             if autolabel {
-                state.store.label_enqueue(&hash, now);
+                crate::chat::labeler::label_enqueue_or_skip_gif(&state.store, &hash, now);
             }
         } else {
             skipped += 1;
@@ -2589,19 +2590,20 @@ async fn sticker_label_queue_post(
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     let now = crate::chat::memory::now_secs();
-    // 模式 2：missing=true → 全部未标注入队（cap 500，防误触发全库天量账单）
+    // 模式 2：missing=true → 全部未标注入队（cap 500，防误触发全库天量账单；§2 过滤 gif 动图——
+    // 动图自动打标必跳过，入队徒增队列噪音，手动编辑描述路径不受影响）
     if body["missing"].as_bool() == Some(true) {
         let (_, all) = state.store.sticker_list(i64::MAX as usize, 0);
         let hashes: Vec<String> = all
             .iter()
-            .filter(|m| m.description.trim().is_empty())
+            .filter(|m| m.description.trim().is_empty() && m.ext != "gif")
             .take(500)
             .map(|m| m.content_hash.clone())
             .collect();
         let (queued, skipped) = state.store.label_enqueue_many(&hashes, now);
         return Ok(Json(serde_json::json!({ "ok": true, "queued": queued, "skipped": skipped })));
     }
-    // 模式 1：hashes 数组（1..=200 全 valid_hash）
+    // 模式 1：hashes 数组（1..=200 全 valid_hash）——gif 动图入队即置终态 skipped（§2，worker 不取）
     let hashes: Vec<String> = match body["hashes"].as_array() {
         Some(a) => a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
         None => return Err((axum::http::StatusCode::BAD_REQUEST, "缺少 hashes 数组".into())),
@@ -2612,21 +2614,27 @@ async fn sticker_label_queue_post(
     if hashes.iter().any(|h| !valid_hash(h)) {
         return Err((axum::http::StatusCode::BAD_REQUEST, "含非法 hash".into()));
     }
-    let (queued, skipped) = state.store.label_enqueue_many(&hashes, now);
-    Ok(Json(serde_json::json!({ "ok": true, "queued": queued, "skipped": skipped })))
+    let mut skipped = 0usize;
+    for h in &hashes {
+        if !crate::chat::labeler::label_enqueue_or_skip_gif(&state.store, h, now) {
+            skipped += 1;
+        }
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "queued": hashes.len() - skipped, "skipped": skipped })))
 }
 
 /// GET /api/stickers/label_queue：状态聚合 + 最近 50 条。
 async fn sticker_label_queue_get(
     State(state): State<std::sync::Arc<AppState>>,
 ) -> Json<serde_json::Value> {
-    let (pending, running, failed, done) = state.store.label_stats();
+    let (pending, running, failed, done, skipped) = state.store.label_stats();
     Json(serde_json::json!({
         "ok": true,
         "pending": pending,
         "running": running,
         "failed": failed,
         "done": done,
+        "skipped": skipped,
         "items": state.store.label_list_recent(50),
     }))
 }
@@ -4517,17 +4525,20 @@ mod tests {
             assert_eq!(b["max_tokens"], 100);
         }
         // 3) describe_missing 已移除（U-T-c1）：批量打标走 label_queue 队列（worker 测试覆盖）；
-        // 此处断言旧端点 405（路径在 bindings 语义下不再挂 POST handler），同步 describe 端点仍可用（对 h2 单张打标成功）
+        // 此处断言旧端点 405（路径在 bindings 语义下不再挂 POST handler）；
+        // §2：gif（h2）单张打标被拒 400「动图暂不支持自动打标」，vision 仍只被 png 调用 1 次
         let resp = client
             .post(format!("{base}/api/stickers/describe_missing"))
             .send().await.unwrap();
         assert_eq!(resp.status(), 405, "describe_missing 已移除（T-c1）");
-        let r: serde_json::Value = client
+        let resp = client
             .post(format!("{base}/api/stickers/{h2}/describe"))
-            .send().await.unwrap().json().await.unwrap();
-        assert_eq!(r["ok"], true);
-        assert_eq!(r["description"], "猫咪 卖萌1结尾");
-        assert_eq!(state.store.sticker_get(&h2).unwrap().description, "猫咪 卖萌1结尾");
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "§2 gif 单张打标应 400");
+        let t = resp.text().await.unwrap();
+        assert_eq!(t, "动图暂不支持自动打标", "§2 逐字文案: {t}");
+        assert_eq!(state.store.sticker_get(&h2).unwrap().description, "", "gif 不得写描述");
+        assert_eq!(seen.lock().unwrap().len(), 1, "vision 只应被 png 调用 1 次");
         // 4) 失败路径：vision 端点 500 → 500 错误串（含 HTTP 500）且不写库
         let state2 = test_state().await;
         let h3 = "c".repeat(64);
@@ -4654,7 +4665,8 @@ mod tests {
         let _ = state.store.set("providers.binding.vision", id);
     }
 
-    /// GATE-U2：enqueue 2 张未标注 → worker → 两行 done、description 落库、sticker_catalog 含新标注。
+    /// GATE-U2：enqueue 2 张未标注 → worker → png 行 done、description 落库、sticker_catalog 吸收；
+    /// §2：gif 行动图兜底 → skipped（原因「动图暂不支持自动打标」），不发 vision、不计失败。
     #[tokio::test]
     async fn worker_processes_queue() {
         let state = test_state().await;
@@ -4669,21 +4681,74 @@ mod tests {
         // worker 短参后台消费
         let st = Arc::clone(&state);
         tokio::spawn(async move { crate::chat::labeler::run_label_worker_with(st, 10, 10).await });
-        // 轮询 ≤5s 断言两行 done + 描述落库 + 目录吸收
+        // 轮询 ≤5s 断言 png 行 done + gif 行 skipped（worker 兜底不耗配额）
         let mut ok = false;
         for _ in 0..50 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            let (p, r, f, d) = state.store.label_stats();
-            if (p, r, f) == (0, 0, 0) && d == 2 {
+            let (p, r, f, d, sk) = state.store.label_stats();
+            if (p, r, f, d, sk) == (0, 0, 0, 1, 1) {
                 ok = true;
                 break;
             }
         }
-        assert!(ok, "5s 内两行应 done");
+        assert!(ok, "5s 内 png 应 done、gif 应 skipped: {:?}", state.store.label_stats());
         assert_eq!(state.store.sticker_get(&h1).unwrap().description, "描述甲");
-        assert_eq!(state.store.sticker_get(&h2).unwrap().description, "描述甲");
+        assert_eq!(state.store.sticker_get(&h2).unwrap().description, "", "gif 描述应保持空");
+        let g = state.store.label_list_recent(10).into_iter().find(|x| x.hash == h2).unwrap();
+        assert_eq!(g.status, "skipped", "gif 行应 skipped 终态");
+        assert_eq!(g.error, "动图暂不支持自动打标", "§2 逐字文案");
         let cat = state.store.sticker_catalog(10);
-        assert_eq!(cat.len(), 2, "目录应吸收新标注");
+        assert_eq!(cat.len(), 1, "目录应只吸收 png（gif 无描述不入目录）");
+    }
+
+    /// §2 证据（最小真实 GIF 字节走通 收集入库→入队→worker 不发起 vision→队列 GET 带出跳过文案）：
+    /// 1×1 GIF89a 经 import 入库 + API 入队 → worker 兜底置 skipped（bound vision mock 收 0 请求），
+    /// GET /api/stickers/label_queue 的 items[].error 即后端队列数据结构里的「动图暂不支持自动打标」。
+    #[tokio::test]
+    async fn gif_e2e_enqueue_worker_skip_no_vision() {
+        use base64::Engine as _;
+        // 1×1 最小 GIF（GIF89a 魔数 + 图形控制扩展 + 帧 + 终止块）
+        const TINY_GIF: &[u8] = &[
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+            0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x02, 0x02, 0x4C, 0x01, 0x00, 0x3B,
+        ];
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // 绑定 vision 并起 mock：若 worker 误对 gif 发起调用，mock 计数将 >0
+        let (vbase, seen) = spawn_vision_mock("不应被调用").await;
+        bind_vision(&state, &vbase, "pvis");
+        // import 最小 GIF（ext 白名单含 gif）→ 入库
+        let b64 = base64::engine::general_purpose::STANDARD.encode(TINY_GIF);
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/stickers/import"))
+            .json(&serde_json::json!({ "items": [{ "ext": "gif", "data_b64": b64 }] }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["imported"], 1, "最小 GIF 应入库");
+        // 取入库 hash（落盘文件断言：收集入库证据）
+        let data_dir = state.cfg.read().await.data_dir.clone();
+        let gif_file = std::path::Path::new(&data_dir).join("stickers").read_dir().unwrap().next().unwrap().unwrap();
+        let gif_name = gif_file.file_name().to_str().unwrap().to_string();
+        assert!(gif_name.ends_with(".gif"), "落盘扩展名应 .gif: {gif_name}");
+        let hash = gif_name.trim_end_matches(".gif").to_string();
+        // API 入队 → gif 行入队即终态 skipped（逐字文案）
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/stickers/label_queue"))
+            .json(&serde_json::json!({ "hashes": [hash] })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let q: serde_json::Value = reqwest::get(format!("{base}/api/stickers/label_queue"))
+            .await.unwrap().json().await.unwrap();
+        let row = q["items"].as_array().unwrap().iter().find(|x| x["hash"] == hash).unwrap();
+        assert_eq!(row["status"], "skipped", "gif 入队即 skipped 终态");
+        assert_eq!(row["error"], "动图暂不支持自动打标", "队列行数据结构里的跳过文案（前端既有渲染可带出）");
+        assert_eq!(q["skipped"], 1, "四格统计新增 skipped 桶");
+        // worker 启动兜底跑一轮：即使 gif 行仍在 pending（不可能），也只置 skipped 不发 vision
+        let st = Arc::clone(&state);
+        let wh = tokio::spawn(async move { crate::chat::labeler::run_label_worker_with(st, 5, 5).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wh.abort();
+        assert_eq!(seen.lock().unwrap().len(), 0, "worker 对 gif 行 0 次 vision 调用");
     }
 
     /// GATE-U2：mock 前 2 次 429 后成功 → 最终 done、attempts==2、error 含"429"。
@@ -5017,12 +5082,12 @@ mod tests {
         let body = serde_json::json!({ "items": [ { "ext": "png", "data_b64": b64 } ] });
         let r: serde_json::Value = client.post(format!("{base}/api/stickers/import")).json(&body).send().await.unwrap().json().await.unwrap();
         assert_eq!(r["imported"], 1);
-        let (p, _r, _f, _d) = state.store.label_stats();
+        let (p, _r, _f, _d, _sk) = state.store.label_stats();
         assert_eq!(p, 1, "自动入队 pending=1");
         // 重复导入 → skipped=1 → 不新增队列（去重双保险）
         let r: serde_json::Value = client.post(format!("{base}/api/stickers/import")).json(&body).send().await.unwrap().json().await.unwrap();
         assert_eq!(r["skipped"], 1);
-        let (p, _, _, _) = state.store.label_stats();
+        let (p, _, _, _, _) = state.store.label_stats();
         assert_eq!(p, 1, "skipped 项不应再入队");
     }
 
