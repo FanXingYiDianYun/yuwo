@@ -151,10 +151,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.pkg }}
-          # 用 env 精确名（避免 glob-in-glob 展开歧义：zip 包不会误匹配 tar.gz 通配）
+          # 打包步骤在 server/（job 默认 working-directory 只作用于 run: 步，不作用于 uses: 步），
+          # 故路径须加 server/ 前缀（否则相对仓库根找不到文件，artifact 为空）。
+          # env.ART 精确名避免 glob-in-glob 歧义（zip 不误匹配 tar.gz 通配）
           path: |
-            ${{ env.ART }}
-            SHA256SUMS
+            server/${{ env.ART }}
+            server/SHA256SUMS
           retention-days: 14
 
   # ---------- 3. linux 冒烟（仅 linux-x86_64 包）：解包 → 随机端口启动 → /api/state 与 / 均 200 → kill ----------
