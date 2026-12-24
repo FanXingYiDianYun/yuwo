@@ -214,4 +214,17 @@ impl AppState {
         }
         *self.cfg.write().await = cfg;
     }
+
+    /// UI-3k §1：运行时 LLM 路线重载（单一来源；put_bindings / save_providers 成功后共用）。
+    /// base：LLM 直连字段（llm_base_url/key/model）与其余非绑定字段取 base；
+    /// 绑定按 store 现值重算（apply_llm_binding：providers.binding.llm/llm_model 命中供应商 →
+    /// 覆盖 base/key/model；绑定空/供应商不存在 → 保持 base 直连——与 main.rs 启动语义同一来源）。
+    /// 重建 state.llm + 重算 access + 写回 cfg（经 apply_config；prev 仅供凭据热重启旗标作底）。
+    /// image/vision/tts 路线为每次调用现读 store（binding 是唯一真相），不经此重载。
+    /// 无跨 await 持锁：base/prev 均由调用方克隆传入（guard 不跨 .await 内联——本环境并发红线）。
+    pub async fn reload_routes(&self, base: &crate::config::Config, prev: &crate::config::Config) {
+        let mut next = base.clone();
+        crate::chat::imagegen::apply_llm_binding(&mut next, &self.store);
+        self.apply_config(next, prev).await;
+    }
 }

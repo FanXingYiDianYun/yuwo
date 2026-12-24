@@ -985,6 +985,10 @@ async fn save_providers(
         }));
     }
     state.store.providers_set(&out);
+    // UI-3k §1：供应商整表保存后热重载 LLM 路线（reload_routes 单一来源）——
+    // 已绑定供应商改 base/key/model、或供应商被删（绑定漂移 → apply_llm_binding 保持直连底）都不重启即生效。
+    let prev = state.cfg.read().await.clone();
+    state.reload_routes(&prev, &prev).await;
     Ok(Json(serde_json::json!({ "ok": true, "items": out.len() })))
 }
 
@@ -1043,18 +1047,17 @@ async fn put_bindings(
             let _ = state.store.set(&format!("providers.binding.{key}"), m.trim());
         }
     }
-    // 绑定即时生效（llm）：cfg 从绑定供应商解析（apply_llm_binding 单一来源）→ apply_config 重算 llm 客户端。
+    // 绑定即时生效（llm）：reload_routes 单一来源（UI-3k §1；apply_llm_binding + apply_config 重算 llm 客户端）。
     // image 绑定不写 cfg（运行时由 resolve_image_endpoint 每次按 binding kv 裁决；binding 是唯一真相）。
     // llm 解绑（空串）→ 以 effective() 为底重建（回落 env/上次保存值），binding 已清 → apply_llm_binding 不覆盖。
     let prev = state.cfg.read().await.clone();
-    let mut next = if body["llm"].as_str().map(|s| s.trim().is_empty()).unwrap_or(false) {
+    let base = if body["llm"].as_str().map(|s| s.trim().is_empty()).unwrap_or(false) {
         let env_cfg = crate::config::Config::from_env();
         crate::config::Config::effective(&state.store, &env_cfg)
     } else {
         prev.clone()
     };
-    crate::chat::imagegen::apply_llm_binding(&mut next, &state.store);
-    state.apply_config(next, &prev).await;
+    state.reload_routes(&base, &prev).await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -5514,6 +5517,152 @@ mod tests {
     async fn bind_llm(state: &Arc<AppState>, base: &str) {
         *state.llm.write().await =
             Some(Arc::new(crate::chat::llm::LlmClient::new(base, "K", "M")));
+    }
+
+    /// UI-3k §1 测试 mock：LlmClient 指向，记录 (Authorization 头, body)——路线指纹断言
+    /// （客户端缓存的 key/model 随 供应商保存/改绑 是否热重建；脱敏由断言串本身保证，不落盘不明文）。
+    async fn spawn_llm_mock_with_auth(content: &str) -> (String, Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>) {
+        use axum::routing::post;
+        let content = content.to_string();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let seen2 = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: axum::http::HeaderMap, Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen2);
+                let content = content.clone();
+                async move {
+                    let auth = headers.get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok()).map(|s| s.to_string()).unwrap_or_default();
+                    seen.lock().unwrap().push((auth, body));
+                    let json = serde_json::json!({
+                        "choices": [{ "message": { "content": content } }],
+                        "usage": { "prompt_tokens": 9, "completion_tokens": 5 }
+                    })
+                    .to_string();
+                    Json(serde_json::from_str::<serde_json::Value>(&json).unwrap()).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// UI-3k §1：改绑/改 key 不重启 → 下一调用命中新供应商（llm 走 reload_routes 重建；vision 现读现裁决）。
+    #[tokio::test]
+    async fn ui3k_rebind_no_restart_switches_provider() {
+        let state = test_state().await;
+        // 双 LLM mock（指纹：各自 base + 记录 auth/model）
+        let (a_base, a_seen) = spawn_llm_mock_with_auth("hi-a").await;
+        let (b_base, b_seen) = spawn_llm_mock_with_auth("hi-b").await;
+        state.store.providers_set(&[
+            serde_json::json!({"id":"prov-a","name":"A","base_url":a_base,"api_key":"KEY_A","context_window":0,"vision":false,"supports_image_gen":false,"models":["ma"]}),
+            serde_json::json!({"id":"prov-b","name":"B","base_url":b_base,"api_key":"KEY_B","context_window":0,"vision":false,"supports_image_gen":false,"models":["mb"]}),
+        ]);
+        let base = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+        // 绑定 llm=prov-a → llm_test 命中 A
+        let r: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "llm": "prov-a", "llm_model": "ma" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let r: serde_json::Value = client.post(format!("{base}/api/llm/test"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        {
+            let a = a_seen.lock().unwrap();
+            assert_eq!(a.len(), 1, "绑定后 llm_test 应命中 prov-a mock");
+            assert_eq!(a[0].0, "Bearer KEY_A", "指纹: prov-a key");
+            assert_eq!(a[0].1["model"], "ma");
+        }
+        assert_eq!(b_seen.lock().unwrap().len(), 0, "prov-b 未绑定不得命中");
+        // 改绑 llm=prov-b（不重启）→ 下一 llm_test 即命中 B（reload_routes 重建 state.llm）
+        let r: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "llm": "prov-b", "llm_model": "mb" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let r: serde_json::Value = client.post(format!("{base}/api/llm/test"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        {
+            let b = b_seen.lock().unwrap();
+            assert_eq!(b.len(), 1, "改绑后 llm_test 应命中 prov-b mock（不重启）");
+            assert_eq!(b[0].0, "Bearer KEY_B", "指纹: prov-b key");
+            assert_eq!(b[0].1["model"], "mb");
+        }
+        assert_eq!(a_seen.lock().unwrap().len(), 1, "改绑后 prov-a 不得再命中");
+        // vision 切换（现读现裁决线，回归守护）：打标命中随 binding 即时切换
+        let (va, va_seen) = spawn_vision_mock("desc-a").await;
+        let (vb, vb_seen) = spawn_vision_mock("desc-b").await;
+        let mut items = state.store.providers_get();
+        items.push(serde_json::json!({"id":"pvis-a","name":"VA","base_url":va,"api_key":"VK","context_window":0,"vision":true,"supports_image_gen":false,"models":["vm"]}));
+        items.push(serde_json::json!({"id":"pvis-b","name":"VB","base_url":vb,"api_key":"VK","context_window":0,"vision":true,"supports_image_gen":false,"models":["vm"]}));
+        state.store.providers_set(&items);
+        let h = "f".repeat(64);
+        seed_sticker(&state, &h, "png", b"imgF").await;
+        let r: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "vision": "pvis-a" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let r: serde_json::Value = client.post(format!("{base}/api/stickers/{h}/describe"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(va_seen.lock().unwrap().len(), 1, "vision 绑 A 应命中 A mock");
+        let r: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "vision": "pvis-b" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let r: serde_json::Value = client.post(format!("{base}/api/stickers/{h}/describe"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(vb_seen.lock().unwrap().len(), 1, "vision 改绑 B 后打标应命中 B mock（不重启）");
+        assert_eq!(va_seen.lock().unwrap().len(), 1, "vision 改绑后 A 不得再命中");
+    }
+
+    /// UI-3k §1（stale 修复线）：改绑定供应商的 api_key 并整表保存（不重启）→
+    /// LLM 路线指纹（auth 头 key）随保存热更新；修前该线 stale（缓存客户端仍携旧 key）。
+    #[tokio::test]
+    async fn ui3k_providers_save_hot_applies_llm_key() {
+        let state = test_state().await;
+        let (a_base, a_seen) = spawn_llm_mock_with_auth("hi-key").await;
+        state.store.providers_set(&[
+            serde_json::json!({"id":"prov-a","name":"A","base_url":a_base,"api_key":"KEY_A","context_window":0,"vision":false,"supports_image_gen":false,"models":["ma"]}),
+        ]);
+        let base = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+        // 绑定 llm=prov-a → 指纹 KEY_A
+        let r: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "llm": "prov-a", "llm_model": "ma" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let r: serde_json::Value = client.post(format!("{base}/api/llm/test"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(a_seen.lock().unwrap()[0].0, "Bearer KEY_A", "绑定后指纹应为 KEY_A");
+        // 改该供应商 api_key 并整表保存（GET 现表 → 改键 → POST；不重启）
+        let mut items = state.store.providers_get();
+        let row = items.iter_mut().find(|p| p["id"] == "prov-a").unwrap();
+        row["api_key"] = serde_json::json!("KEY_A_NEW");
+        let r: serde_json::Value = client.post(format!("{base}/api/providers"))
+            .json(&serde_json::json!({ "items": items }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        // 下一 llm_test 的路线指纹（auth 头）应为新 key（reload_routes 已重建客户端）
+        let r: serde_json::Value = client.post(format!("{base}/api/llm/test"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        {
+            let calls = a_seen.lock().unwrap();
+            assert_eq!(calls.len(), 2, "两次 llm_test 均应到达 mock");
+            assert_eq!(calls[1].0, "Bearer KEY_A_NEW", "改 key 保存后指纹应热更新为新 key（修前此处 stale 为 KEY_A）");
+            assert_eq!(calls[1].1["model"], "ma");
+        }
+        // cfg 指纹同步：绑定命中 → llm_base_url 维持供应商 base，key 非空
+        let cfg: serde_json::Value = reqwest::get(format!("{base}/api/config")).await.unwrap().json().await.unwrap();
+        assert_eq!(cfg["llm_base_url"], a_base, "绑定优先序不变：命中供应商 base");
+        assert_eq!(cfg["has_llm_api_key"], true);
     }
 
     /// 解析 SSE 响应全文为事件序列 [(event, data)]（axum 帧格式：event:name\ndata:...\n\n）。
