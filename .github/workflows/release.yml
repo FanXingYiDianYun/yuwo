@@ -1,0 +1,258 @@
+# UI3k §5 Release 工作流（dispatch 仅验证；发布由 tag 触发）
+#
+# 发版（owner 执行，版本号占位 vX.Y.Z）：
+#   git tag vX.Y.Z && git push origin vX.Y.Z
+#   → 触发本 workflow（push: tags 'v*'）→ web 构建 + 6 目标矩阵 + linux 冒烟
+#     → 自动创建 draft Release（全部包 + SHA256SUMS），owner 到 Releases 页确认发布。
+# 演练（无 tag，本轮使用方式）：GitHub Actions 页手动 Run workflow（workflow_dispatch）
+#   → 版本名取短 SHA（sha-<7位sha>），只产出 artifacts（各平台包 + 各包内 SHA256SUMS），不创建 Release。
+#   验证命令（lead push 后执行）：
+#     gh run list --workflow release.yml --limit 1
+#     gh run watch <run-id>                       # 或 gh run view <run-id> --log
+#     gh run view <run-id>                        # artifacts: 6 个 <pkg>（各含包 + SHA256SUMS）
+#
+# 包结构：yuwo-<版本>-<目标>/{yuwo-server[.exe], web/dist/, README.md, README.en.md, LICENSE, SECURITY.md}
+#   Windows 目标 .zip，其余 .tar.gz。解包后 cd 包根 && ./yuwo-server 即可（dist 运行时定位
+#   server/src/web/mod.rs resolve_web_dir：env YUWO_WEB_DIR > 二进制上溯 3 级祖先 ../web/dist >
+#   cwd 相对 web/dist——包内布局命中 cwd 通道；亦可 YUWO_WEB_DIR 显式指定）。
+#   数据目录 YUWO_DATA_DIR（默认 ./data）；随机端口 YUWO_PORT=0。
+#
+# 交叉编译（零新 crate；CI 系统工具链不计依赖）：
+#   - linux-aarch64 / windows-aarch64 / 两个 darwin：均用原生 runner 直编（ubuntu-24.04-arm /
+#     windows-11-arm / macos-13 / macos-14），只需 rustup target add，无需系统交叉链接器。
+#   - windows-aarch64 依赖 windows-11-arm 标签：若不可用，该条带 continue-on-error 仅跳过自身，
+#     其余 5 目标照常出包；降级方案 = owner 侧从矩阵剔除该条并手动为 Windows ARM 补出该包。
+#   - 若日后改为「单 x86_64 runner 交叉编 aarch64-linux-gnu」，追加 rust-lld：
+#     export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=rust-lld
+#     export RUSTFLAGS='-Clink-arg=--flavor gnu -Clink-arg=--target=aarch64-linux-gnu'
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  # tag 触发按 tag 名去重（重复 push 同 tag 取消旧运行）；dispatch 按 branch+sha 去重
+  group: release-${{ github.ref_name || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------- 1. web：pnpm 构建前端，dist 作为 artifact 供各目标下载 ----------
+  build-web:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v5
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          version: 11
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Build
+        run: pnpm build
+      - name: Upload web dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+  # ---------- 2. 6 目标矩阵：rustup target + cargo build --release --locked + 打包 + SHA256 ----------
+  build:
+    needs: build-web
+    runs-on: ${{ matrix.runner }}
+    # windows-11-arm 标签不可用时仅跳过该条，其余 5 目标照常出包（见文件头降级说明）
+    continue-on-error: ${{ matrix.continue-on-error == true }}
+    defaults:
+      run:
+        working-directory: server
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # linux-x86_64（smoke 目标）
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, pkg: linux-x86_64 }
+          # linux-aarch64（ARM 原生 runner 直编）
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, pkg: linux-aarch64 }
+          # windows-x86_64
+          - { runner: windows-2022, target: x86_64-pc-windows-msvc, pkg: windows-x86_64 }
+          # windows-aarch64：依赖 windows-11-arm 标签；不可用时 continue-on-error 仅跳过本条
+          - { runner: windows-11-arm, target: aarch64-pc-windows-msvc, pkg: windows-aarch64, continue-on-error: true }
+          # macos-x86_64（Intel）
+          - { runner: macos-13, target: x86_64-apple-darwin, pkg: macos-x86_64 }
+          # macos-aarch64（Apple Silicon）
+          - { runner: macos-14, target: aarch64-apple-macosx, pkg: macos-aarch64 }
+    env:
+      # 版本名：tag 触发=tag 名（vX.Y.Z）；dispatch=sha-<7位短SHA>
+      VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('sha-{0}', github.sha) }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Download web dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Rust target
+        shell: bash
+        run: |
+          rustup target add "${{ matrix.target }}"
+          # 本矩阵全用原生 runner 直编（无需交叉链接器）；
+          # 如需跨机交叉，见文件头「交叉编译」注释（rust-lld / MSVC arm64）。
+          # YUWO_GIT_SHA / YUWO_BUILD_DATE 由 build.rs 从真实 git/UTC 注入
+          #（rerun-if-env-changed 已挂 override 入口，可注入 YUWO_GIT_SHA_OVERRIDE /
+          # YUWO_BUILD_DATE_OVERRIDE 固定编译指纹，默认零配置）。
+      - name: Build (release, --locked 零依赖漂移)
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: 组装包 + 压缩 + SHA256SUMS
+        shell: bash
+        run: |
+          PKG="yuwo-$VERSION-${{ matrix.pkg }}"
+          rm -rf "$PKG" && mkdir -p "$PKG/web"
+          BIN="target/${{ matrix.target }}/release"
+          if [[ "${{ matrix.pkg }}" == windows-* ]]; then
+            cp "$BIN/yuwo-server.exe" "$PKG/yuwo-server.exe"
+          else
+            cp "$BIN/yuwo-server" "$PKG/yuwo-server" && chmod +x "$PKG/yuwo-server"
+          fi
+          cp -r ../web/dist "$PKG/web/dist"
+          cp ../README.md ../README.en.md ../LICENSE ../SECURITY.md "$PKG/"
+          echo "=== package contents ==="
+          find "$PKG" -maxdepth 2 -not -path '*/dist/assets/*' | sort | head -30
+          if [[ "${{ matrix.pkg }}" == windows-* ]]; then
+            powershell -NoProfile -Command "Compress-Archive -LiteralPath '$PKG' -DestinationPath '${PKG}.zip'"
+            ART="${PKG}.zip"
+            SHA=$(powershell -NoProfile -Command "(Get-FileHash '$ART' -Algorithm SHA256).Hash.ToLower()")
+          else
+            tar -czf "${PKG}.tar.gz" "$PKG"
+            ART="${PKG}.tar.gz"
+            # ubuntu 无 shasum（cpio 包）；macOS 无 sha256sum（coreutils）——双兜底
+            if command -v sha256sum >/dev/null 2>&1; then
+              SHA=$(sha256sum "$ART" | awk '{print $1}')
+            else
+              SHA=$(shasum -a 256 "$ART" | awk '{print $1}')
+            fi
+          fi
+          echo "$SHA  $ART" > SHA256SUMS
+          echo "ART=$ART" >> "$GITHUB_ENV"
+          echo "SHA256SUMS: $(cat SHA256SUMS)"
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.pkg }}
+          # 用 env 精确名（避免 glob-in-glob 展开歧义：zip 包不会误匹配 tar.gz 通配）
+          path: |
+            ${{ env.ART }}
+            SHA256SUMS
+          retention-days: 14
+
+  # ---------- 3. linux 冒烟（仅 linux-x86_64 包）：解包 → 随机端口启动 → /api/state 与 / 均 200 → kill ----------
+  smoke:
+    needs: [build, build-web]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Download linux-x86_64 package
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+          path: pkg
+      - name: 解包 + 冒烟（YUWO_DATA_DIR=临时目录，YUWO_PORT=0 随机端口，30s 内 200 则过）
+        working-directory: pkg
+        shell: bash
+        run: |
+          ARCHIVE=$(ls yuwo-*-linux-x86_64.tar.gz | head -1)
+          # SHA256SUMS 自证（发布包完整性）
+          EXPECT=$(awk -v f="$ARCHIVE" '$2==f {print $1}' SHA256SUMS)
+          ACTUAL=$(sha256sum "$ARCHIVE" | awk '{print $1}')
+          [ -n "$EXPECT" ] && [ "$EXPECT" = "$ACTUAL" ] || { echo "ERR: SHA256SUMS 校验失败 ($EXPECT vs $ACTUAL)"; exit 1; }
+          tar -xzf "$ARCHIVE"
+          PKGDIR=$(ls -d yuwo-*-linux-x86_64 | head -1)
+          test -x "$PKGDIR/yuwo-server"
+          test -f "$PKGDIR/web/dist/index.html" || { echo "ERR: 包内缺 web/dist/index.html"; exit 1; }
+          cd "$PKGDIR"
+          DATADIR=$(mktemp -d)
+          # 包根运行：cwd 相对 web/dist 命中包内 dist；YUWO_WEB_DIR 显式钉同路径排除环境差异
+          YUWO_DATA_DIR="$DATADIR" YUWO_PORT=0 YUWO_WEB_DIR="web/dist" ./yuwo-server > server.log 2>&1 &
+          PID=$!
+          PORT=""
+          for i in $(seq 1 60); do
+            # 实际端口行：tracing info "面板监听 http://{addr}"（addr=127.0.0.1:<port>）
+            PORT=$(grep -Eo 'http://([0-9.]+|localhost):[0-9]+' server.log | tail -1 | awk -F: '{print $NF}')
+            if [ -n "$PORT" ] && curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/state" | grep -q '^200$'; then
+              break
+            fi
+            kill -0 "$PID" 2>/dev/null || { echo "ERR: 进程提前退出"; cat server.log; exit 1; }
+            sleep 0.5
+          done
+          [ -n "$PORT" ] || { echo "ERR: 30s 内未取得监听端口"; cat server.log; exit 1; }
+          STATE_CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/state")
+          ROOT_CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")
+          [ "$STATE_CODE" = "200" ] || { echo "ERR: /api/state => $STATE_CODE"; cat server.log; exit 1; }
+          [ "$ROOT_CODE" = "200" ] || { echo "ERR: GET / => $ROOT_CODE（dist 未定位到）"; cat server.log; exit 1; }
+          echo "SMOKE OK: port=$PORT /api/state=200 /=200"
+          kill "$PID" 2>/dev/null || true
+          rm -rf "$DATADIR"
+
+  # ---------- 4. 发布：仅 tag 触发（dispatch 只留 artifacts 不发布） ----------
+  publish:
+    needs: [build, smoke]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      # 与 build job 同一表达式（矩阵 job 的 outputs 不可靠，直接重算）
+      VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('sha-{0}', github.sha) }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: 汇集全部包 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: out
+      - name: 汇总 SHA256SUMS + 生成 Release 说明
+        run: |
+          mkdir -p out/flat
+          MISSING=""
+          for P in linux-x86_64 linux-aarch64 windows-x86_64 windows-aarch64 macos-x86_64 macos-aarch64; do
+            if [ -f "out/$P/yuwo-$VERSION-$P.tar.gz" ]; then cp "out/$P/yuwo-$VERSION-$P.tar.gz" out/flat/
+            elif [ -f "out/$P/yuwo-$VERSION-$P.zip" ]; then cp "out/$P/yuwo-$VERSION-$P.zip" out/flat/
+          else MISSING="$MISSING $P"; fi
+          done
+          cd out/flat
+          # 汇总 SHA256SUMS（相对 CWD 的 basename，用户下载后 sha256sum -c SHA256SUMS 可校验）
+          sha256sum yuwo-* > SHA256SUMS
+          echo "=== SHA256SUMS ==="
+          cat SHA256SUMS
+          # draft Release 说明（缺包如实标注）；多行 body 经 GITHUB_ENV 分隔符传给 softprops
+          {
+            echo "## yuwo $VERSION"
+            echo ""
+            echo "解包后在包根目录运行可执行文件（Windows 为 yuwo-server.exe）。"
+            echo "- 前端 dist：包内 \`web/dist/\`（cd 包根启动时经 cwd 相对定位；亦可 \`YUWO_WEB_DIR\` 显式指定）"
+            echo "- 数据目录 \`YUWO_DATA_DIR\`（默认 ./data）；随机端口 \`YUWO_PORT=0\`"
+            echo "- 完整性校验：\`sha256sum -c SHA256SUMS\`（Windows: Get-FileHash -Algorithm SHA256）"
+            if [ -n "$MISSING" ]; then echo ""; echo "> 注：本次缺失包（对应构建被跳过/失败）：$MISSING"; fi
+          } > notes.md
+          { echo 'BODY<<YUWO_BODY_EOF'; cat notes.md; echo 'YUWO_BODY_EOF'; } >> "$GITHUB_ENV"
+          echo "files: $(ls yuwo-* SHA256SUMS)"
+      - name: 创建 draft Release（owner 到 Releases 页确认发布）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.VERSION }}
+          draft: true
+          body: ${{ env.BODY }}
+          files: |
+            out/flat/yuwo-*
+            out/flat/SHA256SUMS

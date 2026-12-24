@@ -82,6 +82,25 @@ cd server && cargo build && ./target/debug/yuwo-server   # 面板默认 127.0.0.
 
 上线说明（TODO(owner)：真实 QQ 凭据首配、试运行观察期与关闭试运行的判定，需 owner 在真实凭据环境执行，本轮演练以占位符止步于「需真实 QQ 凭据」屏，见执行报告 §5）。
 
+## 从 Releases 下载对应平台包（免构建安装）
+
+不想本地构建时，可直接从 [Releases](https://github.com/FanXingYiDianYun/yuwo/releases) 下载对应平台的发布包（每版含 6 目标：linux-x86_64 / linux-aarch64 / windows-x86_64 / windows-aarch64 / macos-x86_64 / macos-aarch64，Windows 为 .zip、其余 .tar.gz，均附 SHA256SUMS）：
+
+```bash
+# 1. 下载对应平台包并解包（Windows 用 .zip）
+curl -LO <release-url>/yuwo-<版本>-linux-x86_64.tar.gz && tar -xzf yuwo-<版本>-linux-x86_64.tar.gz
+cd yuwo-<版本>-linux-x86_64
+
+# 2. 完整性校验（可选；同目录的 SHA256SUMS）
+sha256sum -c SHA256SUMS   # Windows: Get-FileHash -Algorithm SHA256
+
+# 3. 直接在包根启动（前端 dist 已内置于包内 web/dist/）
+YUWO_DATA_DIR=./data ./yuwo-server          # 面板默认 127.0.0.1:8787；随机端口可加 YUWO_PORT=0
+```
+
+- 包内 `yuwo-server`（Windows 为 `yuwo-server.exe`）与 `web/dist/`、`README.md`、`README.en.md`、`LICENSE`、`SECURITY.md` 齐备；解包后在包根目录启动即可命中内置 dist（定位优先级 env `YUWO_WEB_DIR` > 二进制上溯 > cwd，见「配置」节）。
+- 发版命令（owner 侧，版本号占位 vX.Y.Z）：`git tag vX.Y.Z && git push origin vX.Y.Z` 即触发 Release 工作流（[.github/workflows/release.yml](.github/workflows/release.yml)）构建全部平台包并生成 draft Release；无 tag 的演练在 Actions 页手动 Run workflow（只产 artifacts 不发布）。
+
 ## 配置
 
 环境变量（完整定义见 `server/src/config.rs`，优先级：SQLite kv > 环境变量 > 默认值）：

@@ -82,6 +82,25 @@ First-time setup (panel): fill and save AppID/AppSecret on the Connection page �
 
 Rollout notes (TODO(owner): first-time setup with real QQ credentials, the trial-observation period, and the decision to leave trial mode must be executed by the owner in a real-credential environment; this round's dry run used placeholders and stopped at the "requires real QQ credentials" screen — see execution report §5).
 
+## Downloading a Prebuilt Package from Releases (no local build)
+
+Instead of building locally, you can download the prebuilt package for your platform from [Releases](https://github.com/FanXingYiDianYun/yuwo/releases) (each release ships 6 targets: linux-x86_64 / linux-aarch64 / windows-x86_64 / windows-aarch64 / macos-x86_64 / macos-aarch64; Windows is .zip, the rest .tar.gz, all with SHA256SUMS):
+
+```bash
+# 1. Download the package for your platform and extract it (Windows uses .zip)
+curl -LO <release-url>/yuwo-<version>-linux-x86_64.tar.gz && tar -xzf yuwo-<version>-linux-x86_64.tar.gz
+cd yuwo-<version>-linux-x86_64
+
+# 2. Verify integrity (optional; SHA256SUMS ships alongside)
+sha256sum -c SHA256SUMS   # Windows: Get-FileHash -Algorithm SHA256
+
+# 3. Run directly from the package root (the frontend dist is bundled in web/dist/)
+YUWO_DATA_DIR=./data ./yuwo-server   # panel defaults to 127.0.0.1:8787; add YUWO_PORT=0 for a random port
+```
+
+- The package bundles `yuwo-server` (Windows: `yuwo-server.exe`), `web/dist/`, `README.md`, `README.en.md`, `LICENSE` and `SECURITY.md`; running the binary from the package root automatically picks up the bundled dist (resolution order: env `YUWO_WEB_DIR` > binary ancestry > cwd — see the Configuration section).
+- Release command (owner-side, version placeholder vX.Y.Z): `git tag vX.Y.Z && git push origin vX.Y.Z` triggers the release workflow ([.github/workflows/release.yml](.github/workflows/release.yml)) to build all platform packages and open a draft Release; without a tag, a manual Run workflow in the Actions page verifies the pipeline and only produces artifacts (no release).
+
 ## Configuration
 
 Environment variables (full definitions in `server/src/config.rs`; precedence: SQLite kv > environment variables > defaults):
