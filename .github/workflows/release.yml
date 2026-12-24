@@ -19,7 +19,7 @@
 #
 # 交叉编译（零新 crate；CI 系统工具链不计依赖）：
 #   - linux-aarch64 / windows-aarch64 / 两个 darwin：均用原生 runner 直编（ubuntu-24.04-arm /
-#     windows-11-arm / macos-13 / macos-14），只需 rustup target add，无需系统交叉链接器。
+#     windows-11-arm / macos-15-intel / macos-15），只需 rustup target add，无需系统交叉链接器。
 #   - windows-aarch64 依赖 windows-11-arm 标签：若不可用，该条带 continue-on-error 仅跳过自身，
 #     其余 5 目标照常出包；降级方案 = owner 侧从矩阵剔除该条并手动为 Windows ARM 补出该包。
 #   - 若日后改为「单 x86_64 runner 交叉编 aarch64-linux-gnu」，追加 rust-lld：
@@ -89,13 +89,15 @@ jobs:
           - { runner: windows-2022, target: x86_64-pc-windows-msvc, pkg: windows-x86_64 }
           # windows-aarch64：依赖 windows-11-arm 标签；不可用时 continue-on-error 仅跳过本条
           - { runner: windows-11-arm, target: aarch64-pc-windows-msvc, pkg: windows-aarch64, continue-on-error: true }
-          # macos-x86_64（Intel）
-          - { runner: macos-13, target: x86_64-apple-darwin, pkg: macos-x86_64 }
-          # macos-aarch64（Apple Silicon）
-          - { runner: macos-14, target: aarch64-apple-macosx, pkg: macos-aarch64 }
+          # macos-x86_64（Intel）：macos-13 已退役 → macos-15-intel；固定最低系统 10.12
+          - { runner: macos-15-intel, target: x86_64-apple-darwin, pkg: macos-x86_64, deploy_target: "10.12" }
+          # macos-aarch64（Apple Silicon）：macos-14 → macos-15；固定最低系统 11.0
+          - { runner: macos-15, target: aarch64-apple-darwin, pkg: macos-aarch64, deploy_target: "11.0" }
     env:
       # 版本名：tag 触发=tag 名（vX.Y.Z）；dispatch=sha-<7位短SHA>
       VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('sha-{0}', github.sha) }}
+      # macOS 固定二进制最低系统版本（防 C 依赖跟随 SDK 抬高）；非 macOS 条目 deploy_target 为空 → 该 env 为空无副作用
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deploy_target }}
     steps:
       - uses: actions/checkout@v5
       - name: Download web dist
