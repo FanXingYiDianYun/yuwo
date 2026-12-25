@@ -198,7 +198,9 @@ jobs:
           PORT=""
           for i in $(seq 1 60); do
             # 实际端口行：tracing info "面板监听 http://{addr}"（addr=127.0.0.1:<port>）
-            PORT=$(grep -Eo 'http://([0-9.]+|localhost):[0-9]+' server.log | tail -1 | awk -F: '{print $NF}')
+            # 注意：set -e + pipefail 下 grep 无匹配会 exit 1 → 首轮日志未落盘时静默中止整个脚本
+            #（UI3l R1 两次 smoke 失败真因）；必须 || true 让空结果继续循环
+            PORT=$(grep -Eo 'http://([0-9.]+|localhost):[0-9]+' server.log 2>/dev/null | tail -1 | awk -F: '{print $NF}' || true)
             if [ -n "$PORT" ] && curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/state" | grep -q '^200$'; then
               break
             fi
