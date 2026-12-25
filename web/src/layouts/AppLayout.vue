@@ -260,11 +260,16 @@ onUnmounted(() => {
   width: var(--sidebar-w);
   position: sticky;
   top: var(--topbar-h);
-  max-height: calc(100dvh - var(--topbar-h));
-  overflow-y: auto;
+  /* UI3l A1：侧栏底边抬到固定 global-ticker（bottom:0，实高 35px = 34+1 边框）之上——
+     原 max-height=calc(100dvh - topbar-h) 伸到视口底（947），与状态栏（top=912）重叠，
+     遮挡 .side-foot（GitHub/关于行）：修前实测 aboutRow.bottom=931 vs ticker.top=912（overlap 19px @ 视口 1100）；
+     减 ticker 高 40px（34+边框+缓冲）后底边止于 913 → 配合 nav 内滚 side-foot 贴容器底，aboutRow.bottom ≤ ticker.top；
+     基础类生效 → 折叠态与 ≤980px 窄视口同样适用 */
+  max-height: calc(100dvh - var(--topbar-h) - 40px);
+  overflow: hidden;
   border-right: 1px solid var(--border);
   background: color-mix(in srgb, var(--bg-1) 60%, transparent);
-  padding: 10px 10px 16px;
+  padding: 10px 10px 12px;
   box-sizing: border-box;
   transition: width var(--dur-slow) var(--ease);
 }
@@ -320,7 +325,9 @@ onUnmounted(() => {
 
 /* UI3k §3.4 侧栏底部常驻行：贴底（nav 之后 margin-top:auto 语义，侧栏为 flex column 时不可用 → 用 flex 容器） */
 .side { display: flex; flex-direction: column; }
-.nav { flex: 1; }
+/* UI3l A1：nav 内部滚动（min-height:0 破 flex 项 min-height:auto 溢出），side-foot 贴容器底；
+   容器底边已由 .side max-height 抬到 global-ticker 之上 */
+.nav { flex: 1 0 0; min-height: 0; overflow-y: auto; }
 .side-foot {
   display: flex;
   align-items: center;

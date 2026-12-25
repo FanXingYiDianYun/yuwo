@@ -5015,6 +5015,103 @@ mod tests {
         assert_eq!(cat.len(), 1, "目录应只吸收 png（gif 无描述不入目录）");
     }
 
+    /// V1（UI3l）：视觉路线运行时热切——vision 端点「binding 现读现裁决」，无运行时缓存（对照 §1 LLM 需
+    /// reload_routes）：绑定 A 的 worker 命中 A；不重启改绑 B → 下一个任务即时命中 B（同一 worker 进程）。
+    /// 追加：绑定到无 models 的视觉供应商 → resolve_vision_endpoint 回退链第 1 层「供应商 models 首项」
+    /// 落空为模型空串（vision.rs:30-40），describe 400 判失败；retry_failed 重解析路线（worker 每任务
+    /// 现读 binding，labeler.rs:56-63）后成功。
+    #[tokio::test]
+    async fn vision_binding_hot_switch_no_restart() {
+        let state = test_state().await;
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        let h3 = "c".repeat(64);
+        seed_sticker(&state, &h1, "png", b"imgA").await;
+        seed_sticker(&state, &h2, "png", b"imgB").await;
+        seed_sticker(&state, &h3, "png", b"imgC").await;
+        // A / B 两个独立 vision mock（各收请求计数）+ 一个恒 500 mock（供无模型供应商指认回退层落点）
+        let (vbase_a, seen_a) = spawn_vision_mock("来自A").await;
+        let (vbase_b, _seen_b) = spawn_vision_mock("来自B").await;
+        let five_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let five_seen2 = Arc::clone(&five_seen);
+        let five_app = Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let fs = Arc::clone(&five_seen2);
+                async move {
+                    fs.lock().unwrap().push(body);
+                    (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "no vision model" })))
+                }
+            }),
+        );
+        let fl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let faddr = fl.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(fl, five_app).await.unwrap() });
+        let fbase = format!("http://{faddr}");
+        // 1) 绑 A → worker 命中 A
+        state.store.providers_set(&[
+            serde_json::json!({"id":"pA","name":"A","base_url":vbase_a,"api_key":"VK","context_window":0,"vision":true,"supports_image_gen":false,"models":["vm1"]}),
+            serde_json::json!({"id":"pB","name":"B","base_url":vbase_b,"api_key":"VK","context_window":0,"vision":true,"supports_image_gen":false,"models":["vm1"]}),
+            // pNV：有 vision 标志但 models 空 → resolve 回退链第 1 层命中（供应商 base/key 生效、模型空串，
+            // vision.rs:30-40，resolve_vision_matrix 用例3 钉住）；指向 500 mock 使其实际判失败
+            serde_json::json!({"id":"pNV","name":"NV","base_url":fbase,"api_key":"VK","context_window":0,"vision":true,"supports_image_gen":false,"models":[]}),
+        ]);
+        let _ = state.store.set("providers.binding.vision", "pA");
+        state.store.label_enqueue(&h1, crate::chat::memory::now_secs());
+        let st = Arc::clone(&state);
+        tokio::spawn(async move { crate::chat::labeler::run_label_worker_with(st, 20, 20).await });
+        let mut ok = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if state.store.sticker_get(&h1).map(|s| s.description == "来自A").unwrap_or(false) {
+                ok = true;
+                break;
+            }
+        }
+        assert!(ok, "绑 A 时 worker 应命中 A：{:?}", state.store.label_stats());
+        assert_eq!(seen_a.lock().unwrap().len(), 1, "vision 命中 A");
+        // 2) 不重启改绑 B → 下一任务即时命中 B（describe 现读 binding，labeler.rs:56-63）
+        let _ = state.store.set("providers.binding.vision", "pB");
+        state.store.label_enqueue(&h2, crate::chat::memory::now_secs());
+        let mut ok2 = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if state.store.sticker_get(&h2).map(|s| s.description == "来自B").unwrap_or(false) {
+                ok2 = true;
+                break;
+            }
+        }
+        assert!(ok2, "切 B 后同 worker 应即时命中 B（无运行时缓存）");
+        // 3) 绑定指向无 vision 模型供应商 pNV → 回退链第 1 层落空模型空串 → 400 判失败（不回落 llm——
+        //    resolve_vision_endpoint 仅 binding 空/id 未命中才回落 cfg.llm_*，vision.rs:50-54）
+        let _ = state.store.set("providers.binding.vision", "pNV");
+        state.store.label_enqueue(&h3, crate::chat::memory::now_secs());
+        let mut failed = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let row = state.store.label_list_recent(10).into_iter().find(|x| x.hash == h3);
+            let st2 = row.map(|r| r.status.clone()).unwrap_or_default();
+            if st2 == "failed" {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "空模型供应商应判 failed: {:?}", state.store.label_stats());
+        let n = state.store.label_requeue_failed(crate::chat::memory::now_secs());
+        assert_eq!(n, 1, "failed 应可重入队");
+        // 4) 重试时重新解析路线：切回 pB → 重入队即成功
+        let _ = state.store.set("providers.binding.vision", "pB");
+        let mut ok4 = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if state.store.sticker_get(&h3).map(|s| s.description == "来自B").unwrap_or(false) {
+                ok4 = true;
+                break;
+            }
+        }
+        assert!(ok4, "retry_failed 后重新解析路线（现读 binding）应成功");
+    }
+
     /// §2 证据（最小真实 GIF 字节走通 收集入库→入队→worker 不发起 vision→队列 GET 带出跳过文案）：
     /// 1×1 GIF89a 经 import 入库 + API 入队 → worker 兜底置 skipped（bound vision mock 收 0 请求），
     /// GET /api/stickers/label_queue 的 items[].error 即后端队列数据结构里的「动图暂不支持自动打标」。

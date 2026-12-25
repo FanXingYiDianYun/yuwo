@@ -91,8 +91,9 @@ jobs:
           - { runner: windows-11-arm, target: aarch64-pc-windows-msvc, pkg: windows-aarch64, continue-on-error: true }
           # macos-x86_64（Intel）：macos-13 已退役 → macos-15-intel；固定最低系统 10.12
           - { runner: macos-15-intel, target: x86_64-apple-darwin, pkg: macos-x86_64, deploy_target: "10.12" }
-          # macos-aarch64（Apple Silicon）：macos-14 → macos-15；固定最低系统 11.0
-          - { runner: macos-15, target: aarch64-apple-darwin, pkg: macos-aarch64, deploy_target: "11.0" }
+          # macos-aarch64（Apple Silicon）：macos-14 → macos-15；固定最低系统 11.0；
+          # ARM runner 池偶发不可用 → continue-on-error 仅跳过自身，不拖累 smoke 门（同 windows-aarch64）
+          - { runner: macos-15, target: aarch64-apple-darwin, pkg: macos-aarch64, deploy_target: "11.0", continue-on-error: true }
     env:
       # 版本名：tag 触发=tag 名（vX.Y.Z）；dispatch=sha-<7位短SHA>
       VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('sha-{0}', github.sha) }}
@@ -120,16 +121,20 @@ jobs:
       - name: 组装包 + 压缩 + SHA256SUMS
         shell: bash
         run: |
+          # 移仓库根执行：包产物扁平放 artifact 根（不保留 server/ 目录结构）——
+          # CI 的 download-artifact 会还原上传时的相对路径，若产物在 server/ 下，
+          # 下游 smoke/publish 在 pkg/ 下找不到 yuwo-*.tar.gz（UI3l R1 smoke 实测根因）。
+          cd ..
           PKG="yuwo-$VERSION-${{ matrix.pkg }}"
           rm -rf "$PKG" && mkdir -p "$PKG/web"
-          BIN="target/${{ matrix.target }}/release"
+          BIN="server/target/${{ matrix.target }}/release"
           if [[ "${{ matrix.pkg }}" == windows-* ]]; then
             cp "$BIN/yuwo-server.exe" "$PKG/yuwo-server.exe"
           else
             cp "$BIN/yuwo-server" "$PKG/yuwo-server" && chmod +x "$PKG/yuwo-server"
           fi
-          cp -r ../web/dist "$PKG/web/dist"
-          cp ../README.md ../README.en.md ../LICENSE ../SECURITY.md "$PKG/"
+          cp -r web/dist "$PKG/web/dist"
+          cp README.md README.en.md LICENSE SECURITY.md "$PKG/"
           echo "=== package contents ==="
           find "$PKG" -maxdepth 2 -not -path '*/dist/assets/*' | sort | head -30
           if [[ "${{ matrix.pkg }}" == windows-* ]]; then
@@ -153,12 +158,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.pkg }}
-          # 打包步骤在 server/（job 默认 working-directory 只作用于 run: 步，不作用于 uses: 步），
-          # 故路径须加 server/ 前缀（否则相对仓库根找不到文件，artifact 为空）。
+          # 打包步已 cd 到仓库根（见上步），产物扁平于仓库根 → artifact 顶层即包文件，
+          # download-artifact 还原后 pkg/ 下直接可 ls 命中（smoke/publish 依赖此结构）。
           # env.ART 精确名避免 glob-in-glob 歧义（zip 不误匹配 tar.gz 通配）
           path: |
-            server/${{ env.ART }}
-            server/SHA256SUMS
+            ${{ env.ART }}
+            SHA256SUMS
           retention-days: 14
 
   # ---------- 3. linux 冒烟（仅 linux-x86_64 包）：解包 → 随机端口启动 → /api/state 与 / 均 200 → kill ----------
