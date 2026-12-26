@@ -28,4 +28,15 @@ fn main() {
     });
     println!("cargo:rustc-env=YUWO_GIT_SHA={sha}");
     println!("cargo:rustc-env=YUWO_BUILD_DATE={date}");
+
+    // UI-3m §2.7：embed-web 时内嵌 ../web/dist（crate 根相对）——编译期确认其存在，缺失即编译失败并提示先构建前端。
+    if std::env::var_os("CARGO_FEATURE_EMBED_WEB").is_some() {
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").map(std::path::PathBuf::from).unwrap_or_default();
+        let dist = manifest_dir.parent().map(|p| p.join("web").join("dist")).unwrap_or_default();
+        if !dist.join("index.html").exists() {
+            eprintln!("error: --features embed-web 需要 {dist:?}/index.html（先 cd web && pnpm build）");
+            std::process::exit(1);
+        }
+        println!("cargo:rerun-if-changed={}", dist.display());
+    }
 }

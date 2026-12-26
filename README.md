@@ -59,6 +59,38 @@ flowchart LR
 
 ## 快速开始
 
+### 方式一：下载发行包（免构建）
+
+从 [Releases](https://github.com/FanXingYiDianYun/yuwo/releases) 下载对应平台的发行包（每版 16 包：Linux 每架构 4 形态，Windows / macOS 每架构 2 形态；Windows 为 .zip、其余 .tar.gz，均附 SHA256SUMS）。
+
+**三种形态的适用场景**：
+
+| 形态 | 适用场景 | 包名后缀 |
+| --- | --- | --- |
+| 磁盘版（默认） | 常规部署：可执行文件与 `web/dist/` 同目录（发行包已按此布局） | 无 |
+| 内置版 | 单文件部署：前端已内嵌进可执行文件，不需要 `web/dist/` | `-embedded` |
+| 静态版 | 旧版 Linux（glibc 较老）无法运行常规 Linux 包时；musl 静态链接（仅 Linux 提供） | `-static` |
+| 静态内置版 | 旧版 Linux + 单文件（仅 Linux） | `-static-embedded` |
+
+**三平台启动命令**：
+
+```bash
+# Linux（.tar.gz）
+tar -xzf yuwo-v0.1.0-linux-x86_64.tar.gz && cd yuwo-v0.1.0-linux-x86_64
+./yuwo                                   # 面板默认 http://127.0.0.1:8787
+
+# macOS（.tar.gz；首次运行需移除隔离属性）
+tar -xzf yuwo-v0.1.0-macos-aarch64.tar.gz && cd yuwo-v0.1.0-macos-aarch64
+xattr -d com.apple.quarantine ./yuwo
+./yuwo
+
+# Windows（.zip）：解压后双击 yuwo.exe
+```
+
+数据目录默认 `./data`（`YUWO_DATA_DIR` 可改）。16 包清单与运行要求见 [notes-v0.1.0.md](notes-v0.1.0.md)。
+
+### 方式二：从源码构建
+
 环境要求：Rust stable（CI 工具链 `dtolnay/rust-toolchain@stable`）、Node 22、pnpm（`web/package.json` 的 `packageManager`）。QQ 开放平台机器人凭据（AppID / AppSecret）。
 
 ```bash
@@ -72,8 +104,10 @@ cd web && pnpm install --frozen-lockfile && pnpm build && cd ..
 cd server && cp .env.example .env   # 填入 YUWO_APP_ID / YUWO_APP_SECRET
 cd ..
 
-# 4. 构建并启动后端
-cd server && cargo build && ./target/debug/yuwo-server   # 面板默认 127.0.0.1:8787
+# 4. 构建并启动后端（磁盘版要求可执行文件同目录下有 web/dist/；或加 --features embed-web 内嵌前端单文件）
+cd server && cargo build
+mkdir -p target/debug/web && ln -sfn "$(pwd)/../web/dist" target/debug/web/dist
+./target/debug/yuwo-server   # 面板默认 127.0.0.1:8787
 ```
 
 启动日志会打印实际监听地址。面板「连接」页可改 AppID/AppSecret（保存即写 kv，无需改 .env 重启；配置优先级 kv > 环境变量 > 默认值）。
@@ -81,25 +115,6 @@ cd server && cargo build && ./target/debug/yuwo-server   # 面板默认 127.0.0.
 首次配置（面板）：连接页填 AppID/AppSecret 并保存 → 总开关开启（试运行默认开，回复只落日志不实际发送）→ 模型接入页配置 LLM 供应商/直连并「测试连通」→ 访问权限页填主人 openid → 试运行验证后关闭试运行即正式回复。
 
 上线说明（TODO(owner)：真实 QQ 凭据首配、试运行观察期与关闭试运行的判定，需 owner 在真实凭据环境执行，本轮演练以占位符止步于「需真实 QQ 凭据」屏，见执行报告 §5）。
-
-## 从 Releases 下载对应平台包（免构建安装）
-
-不想本地构建时，可直接从 [Releases](https://github.com/FanXingYiDianYun/yuwo/releases) 下载对应平台的发布包（每版含 6 目标：linux-x86_64 / linux-aarch64 / windows-x86_64 / windows-aarch64 / macos-x86_64 / macos-aarch64，Windows 为 .zip、其余 .tar.gz，均附 SHA256SUMS）：
-
-```bash
-# 1. 下载对应平台包并解包（Windows 用 .zip）
-curl -LO <release-url>/yuwo-<版本>-linux-x86_64.tar.gz && tar -xzf yuwo-<版本>-linux-x86_64.tar.gz
-cd yuwo-<版本>-linux-x86_64
-
-# 2. 完整性校验（可选；同目录的 SHA256SUMS）
-sha256sum -c SHA256SUMS   # Windows: Get-FileHash -Algorithm SHA256
-
-# 3. 直接在包根启动（前端 dist 已内置于包内 web/dist/）
-YUWO_DATA_DIR=./data ./yuwo-server          # 面板默认 127.0.0.1:8787；随机端口可加 YUWO_PORT=0
-```
-
-- 包内 `yuwo-server`（Windows 为 `yuwo-server.exe`）与 `web/dist/`、`README.md`、`README.en.md`、`LICENSE`、`SECURITY.md` 齐备；解包后在包根目录启动即可命中内置 dist（定位优先级 env `YUWO_WEB_DIR` > 二进制上溯 > cwd，见「配置」节）。
-- 发版命令（owner 侧，版本号占位 vX.Y.Z）：`git tag vX.Y.Z && git push origin vX.Y.Z` 即触发 Release 工作流（[.github/workflows/release.yml](.github/workflows/release.yml)）构建全部平台包并生成 draft Release；无 tag 的演练在 Actions 页手动 Run workflow（只产 artifacts 不发布）。
 
 ## 配置
 
@@ -114,8 +129,9 @@ YUWO_DATA_DIR=./data ./yuwo-server          # 面板默认 127.0.0.1:8787；随�
 | `YUWO_LLM_BASE_URL` / `YUWO_LLM_API_KEY` / `YUWO_LLM_MODEL` | `https://api.deepseek.com` / 空 / `deepseek-chat` | 直连 LLM（供应商绑定时被覆盖） |
 | `YUWO_OWNER_OPENID` / `YUWO_ALLOW_GROUPS` / `YUWO_ALLOW_PRIVATE` | 空 | 权限闸（空 = 全拒） |
 | `YUWO_TOKIO_WORKERS` | 逻辑核数 | tokio worker 线程（1..=64） |
-| `YUWO_WEB_DIR` | 自动解析 | 前端静态目录（env > 二进制上溯 > cwd） |
 | `VITE_API_TARGET`（仅 dev） | `http://127.0.0.1:8788` | vite 开发代理目标（`web/vite.config.ts`） |
+
+前端静态文件：磁盘版固定读取可执行文件同目录下的 `web/dist/`（缺失则启动失败并打印路径；不再支持环境变量指定）；内置版（`--features embed-web`）读编译期内嵌前端。
 
 面板配置简介：几乎所有运行时开关（表情收集、记忆提取、语音、生图、群管、工具总线等）均可在面板保存，写入 SQLite kv 并在下次读取生效；凭据类（AppSecret、LLM key、供应商表）由面板写入 kv / providers 表，**本机明文落盘于 `data/yuwo.db`（SQLite），日志与 Debug 输出脱敏（仅长度）**。
 

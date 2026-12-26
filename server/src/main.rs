@@ -153,8 +153,33 @@ async fn async_main(env_cfg: config::Config, store: Arc<store::ConfigRepo>) {
         });
     }
 
-    // HTTP 面板（静态目录锚定：env 优先，其次 current_exe 上溯，最后相对 cwd）
-    let web_dist = web::resolve_web_dir(std::env::var("YUWO_WEB_DIR").ok().as_deref());
+    // HTTP 面板（UI-3m A2 §2.6 静态目录锚定）：
+    //   内置版（--features embed-web）：前端资产编译期内嵌，运行时不碰文件系统（§2.7 build.rs 已校验 dist 存在），传占位路径。
+    //   磁盘版：只读「可执行文件所在目录/web/dist」；缺失则启动失败并打印明确路径（无 env/上溯/cwd 兜底）。
+    let web_dist = {
+        let p = web::resolve_web_dir();
+        #[cfg(feature = "embed-web")]
+        {
+            let _ = &p; // 内置版不读磁盘；保持单一来源函数，仅不用其结果
+            PathBuf::from("embedded")
+        }
+        #[cfg(not(feature = "embed-web"))]
+        {
+            let d = p.unwrap_or_else(|| PathBuf::from("web/dist"));
+            if !d.join("index.html").exists() {
+                tracing::error!(
+                    "磁盘版需要可执行文件同目录下的 web/dist（未找到: {}）——发行包应含 web/dist/；单文件部署请用 --features embed-web 构建",
+                    d.to_string_lossy()
+                );
+                eprintln!(
+                    "启动失败：未找到可执行文件同目录下的 web/dist（需要 {}）",
+                    d.join("index.html").to_string_lossy()
+                );
+                std::process::exit(1);
+            }
+            d
+        }
+    };
     let app = web::router(Arc::clone(&state), web_dist);
     // UI3k §4 启动监听优先级（面板 kv listen_cfg > env YUWO_BIND/YUWO_PORT > 默认 127.0.0.1:8787）：
     //   kv 层：面板「监听地址与端口」卡 PUT 写入 raw kv `listen_cfg`={"bind","port"}（铁律 16 对称读）

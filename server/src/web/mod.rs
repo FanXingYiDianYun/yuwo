@@ -183,24 +183,14 @@ pub struct ConfigPatch {
     pub order_tools_enabled: Option<bool>,
 }
 
-/// 静态目录锚定（F-G4）：
-/// 1) env YUWO_WEB_DIR（显式指定）；2) current_exe 上溯三级（target/debug/yuwo-server → server/）取 server/web/dist；
-/// 3) 回退 "web/dist"（cwd 相对，开发期）。
-pub fn resolve_web_dir(env_override: Option<&str>) -> PathBuf {
-    if let Some(d) = env_override.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        return PathBuf::from(d);
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(server_dir) = exe.ancestors().nth(3)
-        && let Some(project_dir) = server_dir.parent()
-    {
-        // server/../web/dist = 项目根下的 web/dist
-        let candidate = project_dir.join("web").join("dist");
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    PathBuf::from("web/dist")
+/// 静态目录锚定（UI-3m A2 §2.6）：磁盘版**只**读「可执行文件所在目录/web/dist」（发行包布局：
+/// 可执行文件与 web/dist 同级）。无 env 选择项（原 YUWO_WEB_DIR 已移除，见 UI-3m 报告 §1.1/§2.6
+/// 被移除变量清单）、无 exe 上溯、无 cwd 兜底——缺失由 main 在启动阶段判定并打印明确路径（启动失败）。
+/// 内置版（--features embed-web）不使用本函数，读编译期内嵌的 WebAssets（§2.7）。
+/// 返回 Option：current_exe 取不到（极罕见）时 = None，main 据此报明确路径并退出。
+pub fn resolve_web_dir() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    Some(dir.join("web").join("dist"))
 }
 
 #[cfg(test)]
@@ -208,26 +198,20 @@ mod web_dir_tests {
     use super::*;
 
     #[test]
-    fn env_override_wins() {
-        let d = resolve_web_dir(Some("/tmp/xyz"));
-        assert_eq!(d, PathBuf::from("/tmp/xyz"));
+    fn exe_dir_web_dist() {
+        // 磁盘版唯一来源：current_exe 所在目录/web/dist（发行包布局）
+        let d = resolve_web_dir().expect("测试环境 current_exe 必可得");
+        let exe = std::env::current_exe().unwrap();
+        let exe_dir = exe.parent().unwrap();
+        assert_eq!(d, exe_dir.join("web").join("dist"), "只认 exe 同目录 web/dist，无 env/上溯/cwd");
     }
 
     #[test]
-    fn empty_env_falls_through() {
-        // 空串 env 视为未设置（回退分支；结果取决于运行环境，仅验证不 panic 且非空）
-        let d = resolve_web_dir(Some("  "));
-        assert!(!d.as_os_str().is_empty());
-    }
-
-    #[test]
-    fn exe_ancestor_logic() {
-        // 三级 parent = server/，取 server/../web/dist = 项目根 web/dist（F-G4 实测修正）
-        let exe = PathBuf::from("/x/yuwo/server/target/debug/yuwo-server");
-        let server_dir = exe.ancestors().nth(3).unwrap();
-        assert_eq!(server_dir, PathBuf::from("/x/yuwo/server"));
-        let project = server_dir.parent().unwrap();
-        assert_eq!(project.join("web").join("dist"), PathBuf::from("/x/yuwo/web/dist"));
+    fn no_cwd_fallback() {
+        // 反证：解析结果不再是 cwd 相对 "web/dist"（测试进程 exe 在 target/ 下）
+        let d = resolve_web_dir().unwrap();
+        assert!(d.to_string_lossy().contains("target"), "exe 同目录应含 target/：{}", d.display());
+        assert_ne!(d, PathBuf::from("web/dist"), "不再是 cwd 相对兜底");
     }
 }
 
@@ -335,7 +319,8 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
     let static_router = {
         #[cfg(feature = "embed-web")]
         {
-            // 模式 A：编译期嵌入 web/dist（rust-embed），运行时不碰文件系统。
+            // 模式 A：编译期嵌入 web/dist（rust-embed），运行时不碰文件系统（web_dist 参数不使用）。
+            let _ = &web_dist;
             Router::new().fallback(embed_fallback)
         }
         #[cfg(not(feature = "embed-web"))]
@@ -382,12 +367,8 @@ async fn embed_fallback(req: axum::extract::Request) -> axum::response::Response
     use axum::http::{header, Response, StatusCode};
 
     let uri = req.uri();
-    let path = {
-        let raw = uri.path();
-        // 规范化：剥 query 已含于 path()（path 不含 query）；防 .. 穿越（嵌入键集白名单天然免疫，仍做收敛）
-        let normalized = normalize_embed_path(raw);
-        normalized
-    };
+    // 规范化：剥 query 已含于 path()（path 不含 query）；防 .. 穿越（嵌入键集白名单天然免疫，仍做收敛）
+    let path = normalize_embed_path(uri.path());
 
     // 优先精确命中嵌入资产
     if let Some(bytes) = WebAssets::get(&path) {
@@ -407,15 +388,13 @@ async fn embed_fallback(req: axum::extract::Request) -> axum::response::Response
     // SPA 兜底：非 /assets 深路径且路径无扩展名（前端路由）→ index.html；其余未命中 → 404
     let is_asset_path = path.starts_with("assets/") || path.starts_with("/assets/");
     let has_ext = path.rsplit('/').next().unwrap_or("").contains('.');
-    if !is_asset_path && !has_ext {
-        if let Some(index) = WebAssets::get("index.html") {
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                .header(header::CACHE_CONTROL, "no-cache")
-                .body(Body::from(index.data.to_vec()))
-                .expect("index.html 嵌入必然存在");
-        }
+    if !is_asset_path && !has_ext && let Some(index) = WebAssets::get("index.html") {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::from(index.data.to_vec()))
+            .expect("index.html 嵌入必然存在");
     }
     (StatusCode::NOT_FOUND, "嵌入资源缺失").into_response()
 }
@@ -4115,6 +4094,55 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// UI-3m §2.6/§2.7：磁盘版静态路径单测——router 只从传入的 dist 目录供 index.html 与 assets。
+    #[cfg(not(feature = "embed-web"))]
+    #[tokio::test]
+    async fn disk_router_serves_dist_dir() {
+        let state = test_state().await;
+        let dir = std::env::temp_dir().join(format!(
+            "yuwo-dist-test-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("index.html"), "<html>disk-dist-ok</html>").unwrap();
+        std::fs::write(dir.join("assets/app.js"), "console.log('disk-asset-ok')").unwrap();
+        let app = router(state, dir.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+        // SPA 深链接回落 index.html
+        let resp = reqwest::get(format!("{base}/expression/stickers")).await.unwrap();
+        assert!(resp.status().is_success());
+        let html = resp.text().await.unwrap();
+        assert!(html.contains("disk-dist-ok"), "SPA fallback 应返回 index.html: {html}");
+        // 静态资产 ServeDir
+        let resp = reqwest::get(format!("{base}/assets/app.js")).await.unwrap();
+        assert!(resp.status().is_success());
+        let js = resp.text().await.unwrap();
+        assert!(js.contains("disk-asset-ok"), "assets 应由 ServeDir 提供: {js}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// UI-3m §2.7：内置版（--features embed-web）静态路径单测——router 不读磁盘（传占位路径），
+    /// GET / 返回编译期嵌入的 index.html，未知资产 404。
+    #[cfg(feature = "embed-web")]
+    #[tokio::test]
+    async fn embed_router_serves_index() {
+        let state = test_state().await;
+        let app = router(state, PathBuf::from("/nonexistent-dist"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+        let resp = reqwest::get(format!("{base}/")).await.unwrap();
+        assert!(resp.status().is_success(), "内置版 GET / 应 200");
+        let html = resp.text().await.unwrap();
+        assert!(html.to_ascii_lowercase().contains("<html"), "应返回嵌入 index.html: {html}");
+        let resp = reqwest::get(format!("{base}/assets/definitely-missing-file.js")).await.unwrap();
+        assert_eq!(resp.status(), 404, "未知资产应 404（内嵌键集命中失败）");
+    }
+
     const VALID_C2C: &str = "c2c:013386213FAF6A9A";
 
     #[tokio::test]
@@ -6582,7 +6610,8 @@ mod tests {
         assert!(r["rss_kb"].as_i64().unwrap() > 0, "rss_kb 应 >0（/proc/self/status）");
         assert!(r["workers"].as_u64().unwrap() >= 1);
         assert!(r["available_parallelism"].as_u64().unwrap() >= 1);
-        assert_eq!(r["build_mode"], "disk", "默认无 embed-web feature");
+        let expect_mode = if cfg!(feature = "embed-web") { "embed" } else { "disk" };
+        assert_eq!(r["build_mode"], expect_mode, "build_mode 随 embed-web 特性切换");
         assert_eq!(r["version"], env!("CARGO_PKG_VERSION"));
         assert!(r["uptime_secs"].as_u64().is_some());
     }
@@ -7002,21 +7031,8 @@ mod tests {
 mod embed_tests {
     use super::*;
 
-    /// 取真实 dist 下 assets/ 内任一 .js 文件名（动态 glob，免硬编码哈希名）。
+    /// 取嵌入键集中任一 .js 文件名（动态查找，免硬编码哈希名）；内置版只读内嵌内容，不碰磁盘。
     fn assets_js_name() -> String {
-        // 编译期嵌入键集中找第一个 .js；用 resolve_web_dir 锚定 dist 目录读文件名
-        let dist = resolve_web_dir(None);
-        let dir = dist.join("assets");
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                if let Some(n) = e.file_name().to_str() {
-                    if n.ends_with(".js") {
-                        return format!("assets/{n}");
-                    }
-                }
-            }
-        }
-        // 兜底：嵌入键集内查找
         match WebAssets::iter().find(|k| k.ends_with(".js")) {
             Some(k) => k.to_string(),
             None => "assets/none.js".to_string(),

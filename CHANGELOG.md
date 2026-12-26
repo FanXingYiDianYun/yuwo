@@ -20,6 +20,16 @@
 - 预设文案注册表补齐 29 项：Y 轮工具两段式 phase2 失败文案（tpl.tool.phase2fail）入注册表，面板/后端断言同步 28→29
 - 语音出站剥离幻觉工具标记：概率语音气泡文本在语气剥离后追加 strip_all_tool_markers，兜住 LLM 在语音内容里误写的 [[tool:…]]/[[表情:…]] 标记不读进 TTS
 
+## [0.1.0] - 2026-12-26
+
+### Added
+
+- 首次正式发布：发行包矩阵定稿——Linux 每架构 4 形态（glibc 磁盘 / glibc 内置 / musl 静态 磁盘 / musl 静态 内置）、Windows 与 macOS 每架构磁盘 / 内置（共 16 包，附 SHA256SUMS）；内置版 `--features embed-web` 单文件部署（First official release: final release matrix — Linux 4 forms per arch (glibc disk/embedded + musl static disk/embedded), Windows & macOS disk/embedded per arch (16 packages, SHA256SUMS); embedded builds `--features embed-web` are single-file）
+- 发行包可执行文件统一命名 `yuwo`（Windows `yuwo.exe`）；包内布局：顶层目录 = 包名（去扩展名），磁盘版含 `web/dist/`、内置版不含（Packaged executable renamed `yuwo` / `yuwo.exe`; package layout: top-level dir == package name without extension, disk includes `web/dist/`, embedded does not）
+- 磁盘版前端 dist 定位改为仅可执行文件同目录 `web/dist`（缺失启动失败并打印路径）；移除环境变量 `YUWO_WEB_DIR` 与上溯/cwd 兜底（Disk builds read only `web/dist` next to the executable; missing → startup failure with path printed; `YUWO_WEB_DIR` and ancestor/cwd fallbacks removed）
+- Actions 升级至 Node 24 运行时：upload-artifact v7、download-artifact v7、action-gh-release v3（zero Node 20 deprecation warnings）
+- Release 工作流：dispatch 只产目录 artifact 验收；tag v* 触发正式 Release（非 draft，正文 = notes-v0.1.0.md，16 包 + SHA256SUMS）（Release workflow: dispatch only produces artifacts; tag v* creates a formal Release）
+
 ## [0.2.0-beta.1] - 2026-12-02
 
 ### Added

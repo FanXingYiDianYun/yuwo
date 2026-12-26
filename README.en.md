@@ -59,6 +59,38 @@ flowchart LR
 
 ## Quick start
 
+### Option 1: Download a prebuilt release (no build)
+
+Download the package for your platform from [Releases](https://github.com/FanXingYiDianYun/yuwo/releases). Each release ships 16 packages: Linux has 4 forms per architecture; Windows / macOS have 2 forms per architecture (Windows .zip, the rest .tar.gz, all with SHA256SUMS).
+
+**When to use each form**:
+
+| Form | When to use | Name suffix |
+| --- | --- | --- |
+| Disk (default) | Standard deployment: executable with `web/dist/` beside it (the package is laid out this way) | none |
+| Embedded | Single-file deployment: frontend baked into the executable, no `web/dist/` needed | `-embedded` |
+| Static | Old Linux (older glibc) that cannot run the regular Linux build; musl static link (Linux only) | `-static` |
+| Static embedded | Old Linux + single file (Linux only) | `-static-embedded` |
+
+**Launch commands for the three platforms**:
+
+```bash
+# Linux (.tar.gz)
+tar -xzf yuwo-v0.1.0-linux-x86_64.tar.gz && cd yuwo-v0.1.0-linux-x86_64
+./yuwo                                   # panel defaults to http://127.0.0.1:8787
+
+# macOS (.tar.gz; remove the quarantine attribute on first run)
+tar -xzf yuwo-v0.1.0-macos-aarch64.tar.gz && cd yuwo-v0.1.0-macos-aarch64
+xattr -d com.apple.quarantine ./yuwo
+./yuwo
+
+# Windows (.zip): extract and double-click yuwo.exe
+```
+
+Data directory defaults to `./data` (override with `YUWO_DATA_DIR`). See [notes-v0.1.0.md](notes-v0.1.0.md) for the full 16-package list and requirements.
+
+### Option 2: Build from source
+
 Requirements: Rust stable (CI toolchain `dtolnay/rust-toolchain@stable`), Node 22, pnpm (see `packageManager` in `web/package.json`), and QQ Open Platform bot credentials (AppID / AppSecret).
 
 ```bash
@@ -72,8 +104,10 @@ cd web && pnpm install --frozen-lockfile && pnpm build && cd ..
 cd server && cp .env.example .env   # fill in YUWO_APP_ID / YUWO_APP_SECRET
 cd ..
 
-# 4. Build and start the backend
-cd server && cargo build && ./target/debug/yuwo-server   # panel defaults to 127.0.0.1:8787
+# 4. Build and start the backend (disk mode reads web/dist next to the executable; or add --features embed-web for a single embedded file)
+cd server && cargo build
+mkdir -p target/debug/web && ln -sfn "$(pwd)/../web/dist" target/debug/web/dist
+./target/debug/yuwo-server   # panel defaults to 127.0.0.1:8787
 ```
 
 The startup log prints the actual listening address. The panel's Connection page can edit AppID/AppSecret (saving writes to the kv store, no `.env` edit or restart needed; config precedence: kv > environment variables > defaults).
@@ -81,25 +115,6 @@ The startup log prints the actual listening address. The panel's Connection page
 First-time setup (panel): fill and save AppID/AppSecret on the Connection page → turn on the master switch (trial mode is on by default; replies are only logged, not actually sent) → configure the LLM provider/direct endpoint and "Test connectivity" on the Model page → fill the owner openid on the Access page → after validating in trial mode, turn off trial mode to reply for real.
 
 Rollout notes (TODO(owner): first-time setup with real QQ credentials, the trial-observation period, and the decision to leave trial mode must be executed by the owner in a real-credential environment; this round's dry run used placeholders and stopped at the "requires real QQ credentials" screen — see execution report §5).
-
-## Downloading a Prebuilt Package from Releases (no local build)
-
-Instead of building locally, you can download the prebuilt package for your platform from [Releases](https://github.com/FanXingYiDianYun/yuwo/releases) (each release ships 6 targets: linux-x86_64 / linux-aarch64 / windows-x86_64 / windows-aarch64 / macos-x86_64 / macos-aarch64; Windows is .zip, the rest .tar.gz, all with SHA256SUMS):
-
-```bash
-# 1. Download the package for your platform and extract it (Windows uses .zip)
-curl -LO <release-url>/yuwo-<version>-linux-x86_64.tar.gz && tar -xzf yuwo-<version>-linux-x86_64.tar.gz
-cd yuwo-<version>-linux-x86_64
-
-# 2. Verify integrity (optional; SHA256SUMS ships alongside)
-sha256sum -c SHA256SUMS   # Windows: Get-FileHash -Algorithm SHA256
-
-# 3. Run directly from the package root (the frontend dist is bundled in web/dist/)
-YUWO_DATA_DIR=./data ./yuwo-server   # panel defaults to 127.0.0.1:8787; add YUWO_PORT=0 for a random port
-```
-
-- The package bundles `yuwo-server` (Windows: `yuwo-server.exe`), `web/dist/`, `README.md`, `README.en.md`, `LICENSE` and `SECURITY.md`; running the binary from the package root automatically picks up the bundled dist (resolution order: env `YUWO_WEB_DIR` > binary ancestry > cwd — see the Configuration section).
-- Release command (owner-side, version placeholder vX.Y.Z): `git tag vX.Y.Z && git push origin vX.Y.Z` triggers the release workflow ([.github/workflows/release.yml](.github/workflows/release.yml)) to build all platform packages and open a draft Release; without a tag, a manual Run workflow in the Actions page verifies the pipeline and only produces artifacts (no release).
 
 ## Configuration
 
@@ -114,8 +129,9 @@ Environment variables (full definitions in `server/src/config.rs`; precedence: S
 | `YUWO_LLM_BASE_URL` / `YUWO_LLM_API_KEY` / `YUWO_LLM_MODEL` | `https://api.deepseek.com` / empty / `deepseek-chat` | direct LLM (overridden when a provider is bound) |
 | `YUWO_OWNER_OPENID` / `YUWO_ALLOW_GROUPS` / `YUWO_ALLOW_PRIVATE` | empty | permission gate (empty = deny all) |
 | `YUWO_TOKIO_WORKERS` | logical cores | tokio worker threads (1..=64) |
-| `YUWO_WEB_DIR` | auto-resolved | frontend static directory (env > binary ancestry > cwd) |
 | `VITE_API_TARGET` (dev only) | `http://127.0.0.1:8788` | vite dev proxy target (`web/vite.config.ts`) |
+
+Frontend static files: disk builds read `web/dist/` next to the executable only (missing → startup fails with the path; no environment-variable override); embedded builds (`--features embed-web`) serve the frontend baked into the binary.
 
 Panel configuration overview: nearly all runtime switches (sticker collection, memory extraction, voice, image gen, group admin, tool bus, etc.) can be saved from the panel, written to the SQLite kv store, and take effect on the next read. Credentials (AppSecret, LLM key, provider table) are written by the panel to the kv / providers tables and are **stored in plaintext locally in `data/yuwo.db` (SQLite); logs and Debug output are redacted (length only)**.
 

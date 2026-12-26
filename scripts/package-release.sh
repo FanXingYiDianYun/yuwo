@@ -12,14 +12,14 @@
 # 前置（cwd 为仓库根）:
 #   server/target/<triple>/release/yuwo-server[.exe]  已构建
 #   web/dist/  已存在
-# 包内结构:
+# 包内结构（UI-3m A2 定稿）:
 #   yuwo-<version>-<pkg-name>/
-#     yuwo-server[.exe]
-#     web/dist/...
+#     yuwo[.exe]            （cargo 构建产物 yuwo-server 复制改名）
+#     web/dist/...          （仅磁盘版；-embedded 后缀的内置版不含）
 #     README.md README.en.md LICENSE SECURITY.md
-# dist 定位说明: yuwo-server 经 二进制上溯(3 级祖先)/cwd 定位 web/dist；
-#   解包后在包根目录运行 ./yuwo-server（或 yuwo-server.exe）即可命中同包内 web/dist；
-#   也可用 env YUWO_WEB_DIR 显式指定。
+# dist 定位说明: 磁盘版只读可执行文件同目录 web/dist（缺失启动失败并打印路径，无 env 选择项）；
+#   pkg-name 以 -embedded 结尾 = 内置版（--features embed-web 构建，前端内嵌，无 web/dist）。
+# 注：CI 的 release.yml 已内联打包逻辑（publish job 从目录 artifact 打 tar.gz/zip）；本脚本为本地辅助。
 
 set -euo pipefail
 
@@ -38,11 +38,11 @@ BIN_DIR="$ROOT/server/target/$TRIPLE/release"
 
 if [[ $PKG_NAME == windows-* ]]; then
   BIN_SRC="$BIN_DIR/yuwo-server.exe"
-  BIN_NAME="yuwo-server.exe"
+  BIN_NAME="yuwo.exe"
   ARCHIVE_EXT="zip"
 else
   BIN_SRC="$BIN_DIR/yuwo-server"
-  BIN_NAME="yuwo-server"
+  BIN_NAME="yuwo"
   ARCHIVE_EXT="tar.gz"
 fi
 
@@ -51,11 +51,14 @@ fi
 
 PKG_ROOT="$ROOT/yuwo-$VERSION-$PKG_NAME"
 rm -rf "$PKG_ROOT"
-mkdir -p "$PKG_ROOT/web"
+mkdir -p "$PKG_ROOT"
 
 cp "$BIN_SRC" "$PKG_ROOT/$BIN_NAME"
-[ "$BIN_NAME" = "yuwo-server" ] && chmod +x "$PKG_ROOT/$BIN_NAME"
-cp -r "$ROOT/web/dist" "$PKG_ROOT/web/dist"
+[ "$BIN_NAME" = "yuwo" ] && chmod +x "$PKG_ROOT/$BIN_NAME"
+if [[ "$PKG_NAME" != *-embedded ]]; then
+  mkdir -p "$PKG_ROOT/web"
+  cp -r "$ROOT/web/dist" "$PKG_ROOT/web/dist"
+fi
 cp "$ROOT/README.md" "$ROOT/README.en.md" "$ROOT/LICENSE" "$ROOT/SECURITY.md" "$PKG_ROOT/"
 
 ARCHIVE="$OUT_DIR/yuwo-$VERSION-$PKG_NAME.$ARCHIVE_EXT"
