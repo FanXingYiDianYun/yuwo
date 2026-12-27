@@ -212,6 +212,12 @@ impl Hub {
             return;
         }
 
+        // 6.565) UI3n B3 §9.4：owner QQ 停用口令——sudo 提权开启时 owner 发固定口令立即停用
+        // （与面板「停用」按钮双通道；停用=内存关 + 清槽，kv 密文保留）。
+        if self.handle_sudo_disable_phrase(&chat, &sender_openid, &text).await {
+            return;
+        }
+
         // 6.6) 链接自动解析（内置模块专属；触发面白名单见 docs/policies.md）
         // BI 轮：调用点读 store kv 现值注入可选 Cookie（binding-is-truth；未配置 → with_cookie(None) 零漂移）
         // 凭据 kv 由 web 端 set_raw 无前缀写入，此处必须 get_raw 对称读取（get 带 cfg. 前缀将读不到）。
@@ -557,6 +563,38 @@ impl Hub {
             .await;
         let trial = self.state.trial_enabled();
         self.state.chatlog.record_trial(&chat.to_string(), "yuwo", "assistant", "[keyword]", trial).await;
+        true
+    }
+
+    /// UI3n B3 §9.4：owner 在私聊发送停用口令 → 立即停用 sudo 提权（内存关 + 清槽，kv 密文保留）。
+    /// 命中返回 true（回复即本次处置，不走 LLM）；口令逐字匹配、仅 owner、仅私聊（群聊永不提权故永不在此命中）。
+    async fn handle_sudo_disable_phrase(&self, chat: &ChatId, sender_openid: &str, text: &str) -> bool {
+        let is_group = matches!(chat, ChatId::Group(_));
+        if is_group {
+            return false;
+        }
+        let s = &self.state.sudo;
+        if !s.enabled.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        let owner = self.state.cfg.read().await.owner_openid.clone();
+        if sender_openid != owner {
+            return false;
+        }
+        if text.trim() != crate::sudo::SUDO_DISABLE_PHRASE {
+            return false;
+        }
+        s.enabled.store(false, std::sync::atomic::Ordering::SeqCst);
+        s.clear_secrets();
+        let _ = self
+            .execute_action(chat, &CommandAction::Text("sudo 提权已停用（白名单模式恢复；重启后默认关闭）".into()))
+            .await;
+        let trial = self.state.trial_enabled();
+        self.state
+            .chatlog
+            .record_trial(&chat.to_string(), "yuwo", "assistant", "[sudo停用]", trial)
+            .await;
+        tracing::warn!("sudo 提权已被 owner QQ 口令停用");
         true
     }
 
@@ -919,6 +957,10 @@ impl Hub {
         }
 
         // 权限判定
+        // UI3n B3：bash 双模式——sudo 提权开启（can_run = 内存开关 + 密码在内存 + Linux）时
+        // owner/白名单用户私聊走「完全授权」（任意命令免白名单逐字匹配；红线 redline_check 不可绕过，§9.4）；
+        // 未开启回落白名单 + deny_check（原语义零漂移）。群聊永不提权（is_group 先行拒绝，§9.4）。
+        let sudo_mode = self.state.sudo.can_run();
         let (allowed, perm_reason) = match req {
             ToolRequest::Bash(cmd) => {
                 if !cfg.bush_enabled {
@@ -934,12 +976,20 @@ impl Hub {
                         .filter(|s| !s.is_empty())
                         .collect();
                     if owner.as_str() == sender_openid || allowed_users.iter().any(|u| u.as_str() == sender_openid) {
-                        // 白名单逐字相等 + deny_check 双保险
-                        let whitelist = self.state.store.bush_all();
-                        if whitelist.iter().any(|w| w == cmd) && crate::chat::tools::deny_check(cmd).is_ok() {
-                            (true, String::new())
+                        if sudo_mode {
+                            // 完全授权：免白名单逐字匹配；红线仍硬拒（防误伤，非安全边界）
+                            match crate::chat::tools::redline_check(cmd) {
+                                Ok(()) => (true, String::new()),
+                                Err(e) => (false, e),
+                            }
                         } else {
-                            (false, format!("不在白名单内: {cmd}"))
+                            // 白名单逐字相等 + deny_check 双保险（原路径）
+                            let whitelist = self.state.store.bush_all();
+                            if whitelist.iter().any(|w| w == cmd) && crate::chat::tools::deny_check(cmd).is_ok() {
+                                (true, String::new())
+                            } else {
+                                (false, format!("不在白名单内: {cmd}"))
+                            }
                         }
                     } else {
                         (false, "无 bash 权限".into())
@@ -956,16 +1006,54 @@ impl Hub {
         };
 
         if !allowed {
-            self.state.store.tool_insert(&chat_str, sender_openid, tool_name, &target, false, None, &perm_reason, now);
+            // UI3n B3：sudo 模式下的 bash 拒绝（含红线拒）记 mode=sudo 审计；其余路径记 whitelist
+            if sudo_mode && matches!(req, ToolRequest::Bash(_)) {
+                self.state.store.tool_insert_sudo(&chat_str, sender_openid, tool_name, &target, false, None, &perm_reason, now);
+            } else {
+                self.state.store.tool_insert(&chat_str, sender_openid, tool_name, &target, false, None, &perm_reason, now);
+            }
             return ("该工具未开启或无权限".to_string(), Vec::new(), false);
         }
 
         // 执行（allowed=true）
+        // UI3n B3：sudo 分支自行写 mode=sudo 审计（sudo_audited=true），尾部统一审计点跳过防双写
+        let mut sudo_audited = false;
         let (result, pendings, exit_code) = match req {
-            ToolRequest::Bash(cmd) => match crate::chat::tools::exec_bash(cmd).await {
-                Ok((code, out)) => (format!("bash 执行完成：\n{out}"), Vec::new(), Some(code)),
-                Err(e) => (format!("工具执行失败: {e}"), Vec::new(), Some(-1)),
-            },
+            ToolRequest::Bash(cmd) => {
+                if sudo_mode {
+                    // UI3n B3：sudo -S -k -- <argv>（密码经 stdin；argv 零泄露；-k 清空凭据缓存）
+                    let tokens: Vec<String> = cmd.split_whitespace().map(|s| s.to_string()).collect();
+                    let pw = self
+                        .state
+                        .sudo
+                        .sudo_pw
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|v| String::from_utf8_lossy(v).into_owned())
+                        .unwrap_or_default();
+                    let (result, pendings, exit_code, sudo_ok) = match crate::sudo::exec_sudo(&tokens, &pw).await {
+                        Ok((code, out, auth_fail)) => {
+                            if auth_fail {
+                                self.state.sudo.note_failure(&self.state.store);
+                            }
+                            (format!("sudo 执行完成：\n{out}"), Vec::new(), Some(code), true)
+                        }
+                        Err(e) => (format!("工具执行失败: {e}"), Vec::new(), Some(-1), false),
+                    };
+                    let out_brief: String = result.chars().take(500).collect();
+                    self.state
+                        .store
+                        .tool_insert_sudo(&chat_str, sender_openid, tool_name, &target, sudo_ok, exit_code, &out_brief, now);
+                    sudo_audited = true;
+                    (result, pendings, exit_code)
+                } else {
+                    match crate::chat::tools::exec_bash(cmd).await {
+                        Ok((code, out)) => (format!("bash 执行完成：\n{out}"), Vec::new(), Some(code)),
+                        Err(e) => (format!("工具执行失败: {e}"), Vec::new(), Some(-1)),
+                    }
+                }
+            }
             ToolRequest::Draw(desc) => {
                 let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
                 let prompt = self.state.policies.read_cleaning().apply(desc, &secrets);
@@ -1068,10 +1156,12 @@ impl Hub {
             }
         };
 
-        let out_brief: String = result.chars().take(500).collect();
-        self.state
-            .store
-            .tool_insert(&chat_str, sender_openid, tool_name, &target, true, exit_code, &out_brief, now);
+        if !sudo_audited {
+            let out_brief: String = result.chars().take(500).collect();
+            self.state
+                .store
+                .tool_insert(&chat_str, sender_openid, tool_name, &target, true, exit_code, &out_brief, now);
+        }
         (result, pendings, true)
     }
 
@@ -5444,6 +5534,62 @@ pub(crate) mod tests {
         assert!(!log[0].allowed, "白名单外 allowed=0");
         assert!(log[0].exit_code.is_none(), "拒绝无 exit_code");
         assert!(log[0].output.contains("白名单"), "output 说明原因: {:?}", log[0].output);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_sudo_mode_decision_paths() {
+        // UI3n B3：sudo 提权模式决策层（直调 run_tool，不 spawn 真实 sudo，CI 确定性）：
+        // ① sudo 模式 + 红线命令（rm -rf /）→ 早拒「红线」，审计 mode=sudo；
+        // ② sudo 模式 + 群聊 → 群聊禁令，审计 mode=sudo（sudo_mode 拒绝路径归属提权审计）；
+        // ③ 白名单模式（sudo 关）+ 白名单外 → 原语义「不在白名单内」，审计 mode=whitelist。
+        crate::logging::init();
+        let dir = std::env::temp_dir().join(format!("yuwo-sudo-deny-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (state, modules) =
+            test_state_full(dir.clone(), "http://127.0.0.1:1".into(), "http://127.0.0.1:1".into(), false, None).await;
+        {
+            let mut c = state.cfg.write().await;
+            c.bush_enabled = true;
+        }
+        let llm = LlmClient::new("http://127.0.0.1:1", "k", "m"); // 决策早拒，llm 不被调用
+        let hub = Hub::new(Arc::clone(&state), Arc::clone(&modules));
+        let chat_c2c = ChatId::C2c("O".into()); // owner = O（test_state_full 固定）
+        let chat_group = ChatId::Group("G1".into());
+
+        // 开启 sudo 模式（内存开关 + 密码槽；密码内容无关——拒绝路径不执行）
+        *state.sudo.sudo_pw.lock().unwrap() = Some(b"unused".to_vec());
+        state.sudo.enabled.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(state.sudo.can_run() || !crate::sudo::SudoState::platform_supported(), "平台支持时 can_run 应为真");
+
+        // ① 红线早拒
+        let (_r, _p, executed) = hub
+            .run_tool(&chat_c2c, &ToolRequest::Bash("rm -rf /".into()), &llm, "O", false, false)
+            .await;
+        assert!(!executed, "红线早拒不进入执行");
+        let log = state.store.tool_list_recent(10);
+        assert_eq!(log[0].mode, "sudo", "sudo 模式拒绝记 mode=sudo");
+        assert!(!log[0].allowed);
+        assert!(log[0].output.contains("红线"), "{:?}", log[0].output);
+
+        // ② 群聊禁令（群内永不提权，§9.4）
+        let (_r, _p, executed) = hub
+            .run_tool(&chat_group, &ToolRequest::Bash("ls -la /".into()), &llm, "O", false, true)
+            .await;
+        assert!(!executed);
+        let log = state.store.tool_list_recent(10);
+        assert_eq!(log[0].mode, "sudo");
+        assert!(log[0].output.contains("群聊"), "{:?}", log[0].output);
+
+        // ③ 关闭 sudo → 白名单原语义（ls -la 未放行）
+        state.sudo.enabled.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (_r, _p, executed) = hub
+            .run_tool(&chat_c2c, &ToolRequest::Bash("ls -la /".into()), &llm, "O", false, false)
+            .await;
+        assert!(!executed);
+        let log = state.store.tool_list_recent(10);
+        assert_eq!(log[0].mode, "whitelist", "白名单路径审计回落 whitelist");
+        assert!(log[0].output.contains("白名单"), "{:?}", log[0].output);
         std::fs::remove_dir_all(&dir).ok();
     }
 

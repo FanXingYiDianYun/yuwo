@@ -29,6 +29,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tracing-appender = "0.2"
 # RES 轮预授权（唯一依赖面变更）：前端嵌入构建（默认关闭；--features embed-web 启用）
 rust-embed = { version = "8", optional = true }
+argon2 = "0.6.0"
+chacha20poly1305 = "0.11.0"
+rand = "0.10.5"
+zeroize = "1.9.2"
 
 [features]
 embed-web = ["dep:rust-embed"]

@@ -647,9 +647,13 @@ export interface ProviderTestResult {
   error?: string
   timeout?: boolean
   connect?: boolean
+  /** UI3n B7：本次实际使用的探针模型（空 = 无 model 探测 / voices / 根路径） */
+  probe_model?: string
 }
-export function testProvider(id: string): Promise<ProviderTestResult> {
-  return request<ProviderTestResult>(`/providers/${encodeURIComponent(id)}/test`, {
+// UI3n B7：可选探针模型；缺省 = 该供应商绑定模型（llm/image/vision slot）→ models[0]
+export function testProvider(id: string, model?: string): Promise<ProviderTestResult> {
+  const qs = model ? `?model=${encodeURIComponent(model)}` : ''
+  return request<ProviderTestResult>(`/providers/${encodeURIComponent(id)}/test${qs}`, {
     method: 'POST',
   })
 }
@@ -727,6 +731,33 @@ export interface ToolLogRow {
   exit_code: number | null
   output: string
   created_at: number
+  /** UI3n B3：whitelist（白名单逐字匹配）/ sudo（提权执行）；旧库缺省 whitelist */
+  mode?: string
+}
+
+// UI3n B3：sudo 完全授权模式（高危；§9 设计——内存开关 + 加密落盘密码 + 确认口令 + 完整审计）
+export interface SudoStatus {
+  platform_supported: boolean
+  enabled: boolean
+  secret_stored: boolean
+  pw_cached: boolean
+  auth_failed: boolean
+  enable_phrase: string
+  disable_phrase: string
+  fail_limit: number
+}
+export function getSudoStatus(): Promise<SudoStatus> {
+  return request<SudoStatus>('/sudo')
+}
+export function sudoAction(
+  action: 'enable' | 'unlock' | 'disable' | 'clear_secret',
+  extra?: { master_password?: string; sudo_password?: string; phrase?: string },
+): Promise<{ ok: boolean; enabled?: boolean; error?: string }> {
+  return request<{ ok: boolean; enabled?: boolean; error?: string }>('/sudo', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, ...extra }),
+  })
 }
 
 export function getBushRules(): Promise<{ items: BushRule[] }> {

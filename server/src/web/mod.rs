@@ -269,6 +269,8 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/tools/bush", get(list_bush).post(add_bush))
         .route("/api/tools/bush/{id}", axum::routing::delete(delete_bush))
         .route("/api/tools/log", get(tool_log))
+        // UI3n B3：sudo 完全授权模式（高危；§9 设计——内存开关 + 加密落盘密码 + 确认口令 + 完整审计）
+        .route("/api/sudo", get(get_sudo).put(put_sudo))
         // BI 轮：B 站凭据托管与健康检查（脱敏；GET 永不回显 cookie）
         .route("/api/bili/credential", get(get_bili_credential).put(put_bili_credential))
         .route("/api/bili/credential/check", post(check_bili_credential))
@@ -1047,8 +1049,16 @@ async fn put_bindings(
 
 /// POST /api/providers/{id}/test：按供应商标注探测连通性（60s 超时，与聊天路径一致；单 id 单次）。
 /// UI3l Q1：原 15s 对冷启模型（如 siliconflow Qwen3.5-4B 实测首字节 44~87s）必然误判超时，抬到 60s。
+/// UI3n B7：可选 `?model=` 指定探针模型；优先级 = 显式 model > 该供应商绑定模型（llm/image/vision slot
+/// 绑定且对应 binding model 非空）> models[0]；显式值任意字符串直传。响应回 `probe_model` 供前端展示实际探针。
+#[derive(serde::Deserialize)]
+struct ProviderTestQuery {
+    model: Option<String>,
+}
+
 async fn test_provider(
     State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<ProviderTestQuery>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Json<serde_json::Value> {
     let providers = state.store.providers_get();
@@ -1062,6 +1072,23 @@ async fn test_provider(
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
     let supports_image = p["supports_image_gen"].as_bool().unwrap_or(false);
+    // 探针模型解析（B7）
+    let explicit = q.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mut probe = explicit.map(|s| s.to_string());
+    if probe.is_none() {
+        for (slot, mk) in [("llm", "llm_model"), ("image", "image_model"), ("vision", "vision_model")] {
+            if state.store.get(&format!("providers.binding.{slot}")).as_deref() == Some(id.as_str()) {
+                let bm = state.store.get(&format!("providers.binding.{mk}")).unwrap_or_default();
+                if !bm.is_empty() {
+                    probe = Some(bm);
+                    break;
+                }
+            }
+        }
+    }
+    if probe.is_none() {
+        probe = models.first().cloned();
+    }
     let started = std::time::Instant::now();
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
@@ -1071,9 +1098,9 @@ async fn test_provider(
         return Json(serde_json::json!({ "ok": false, "error": "base_url 为空（内置供应商无需测试）" }));
     }
     let result: Result<axum::http::StatusCode, reqwest::Error> = if supports_image {
-        // images 探测
+        // images 探测（B7：探针模型；无探针则不带 model 字段）
         let mut body = serde_json::json!({ "prompt": "ping", "n": 1, "size": "1024x1024", "response_format": "url" });
-        if let Some(m) = models.first() {
+        if let Some(m) = &probe {
             body["model"] = serde_json::Value::String(m.clone());
         }
         let mut req = http.post(format!("{base}/v1/images/generations")).json(&body);
@@ -1081,12 +1108,13 @@ async fn test_provider(
             req = req.header("Authorization", format!("Bearer {key}"));
         }
         req.send().await.map(|r| r.status())
-    } else if !models.is_empty() {
-        // chat completions 探测（model 取 models 第一个）
+    } else if probe.is_some() || !models.is_empty() {
+        // chat completions 探测（B7：探针模型；无模型供应商显式传 model 时也可探测 chat 端点）
+        let m = probe.clone().or_else(|| models.first().cloned()).unwrap_or_default();
         let mut req = http
             .post(format!("{base}/v1/chat/completions"))
             .json(&serde_json::json!({
-                "model": models[0],
+                "model": m,
                 "messages": [{ "role": "user", "content": "ping" }],
                 "stream": false,
             }));
@@ -1106,11 +1134,12 @@ async fn test_provider(
         http.get(&base).send().await.map(|r| r.status())
     };
     let latency = started.elapsed().as_millis() as u64;
+    let probe_reported = probe.clone().unwrap_or_default();
     match result {
-        Ok(st) if st.is_success() => Json(serde_json::json!({ "ok": true, "latency_ms": latency })),
+        Ok(st) if st.is_success() => Json(serde_json::json!({ "ok": true, "latency_ms": latency, "probe_model": probe_reported })),
         Ok(st) => {
             let brief = format!("HTTP {st}");
-            Json(serde_json::json!({ "ok": false, "error": brief }))
+            Json(serde_json::json!({ "ok": false, "error": brief, "probe_model": probe_reported }))
         }
         Err(e) => {
             // UI-3j Z1 §1.5：DEBUG 级错误链（is_connect/is_timeout/is_request + source 链；不含凭据）
@@ -1134,6 +1163,7 @@ async fn test_provider(
                 "error": e.to_string(),
                 "timeout": e.is_timeout(),
                 "connect": e.is_connect(),
+                "probe_model": probe_reported,
             }))
         }
     }
@@ -1249,6 +1279,115 @@ async fn tool_log(
 ) -> Json<serde_json::Value> {
     let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).min(500);
     Json(serde_json::json!({ "items": state.store.tool_list_recent(limit) }))
+}
+
+/// UI3n B3：GET /api/sudo → 提权状态（enabled 为内存标志，每次重启默认关闭；kv 仅存加密密码 blob）。
+async fn get_sudo(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let s = &state.sudo;
+    Json(serde_json::json!({
+        "platform_supported": crate::sudo::SudoState::platform_supported(),
+        "enabled": s.enabled.load(std::sync::atomic::Ordering::SeqCst),
+        "secret_stored": state.store.get_raw(crate::sudo::SUDO_SECRET_KEY).is_some(),
+        "pw_cached": s.sudo_pw.lock().unwrap().is_some(),
+        "auth_failed": s.auth_failed.load(std::sync::atomic::Ordering::SeqCst),
+        "enable_phrase": crate::sudo::SUDO_ENABLE_PHRASE,
+        "disable_phrase": crate::sudo::SUDO_DISABLE_PHRASE,
+        "fail_limit": crate::sudo::SUDO_FAIL_LIMIT,
+    }))
+}
+
+/// UI3n B3：PUT /api/sudo：
+/// - {action:"enable", master_password, sudo_password, phrase}：phrase 必须逐字等于确认口令（§9.3 后端同校验）；
+///   平台支持 + sudo 密码经 `sudo -S -k -v` 真验证通过后 → argon2id→XChaCha20 加密落盘 kv + 内存启用。
+/// - {action:"disable"}：内存停用 + 清槽（zeroize）；kv 密文保留（§9.4 重启默认关、停用不删数据）。
+/// - {action:"clear_secret"}：删 kv 密文 + 停用 + 清槽（连续失效达限自动触发；面板手动兜底）。
+#[derive(serde::Deserialize)]
+struct SudoBody {
+    action: String,
+    master_password: Option<String>,
+    sudo_password: Option<String>,
+    phrase: Option<String>,
+}
+
+async fn put_sudo(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<SudoBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    use std::sync::atomic::Ordering;
+    let s = &state.sudo;
+    match body.action.as_str() {
+        "enable" => {
+            if !crate::sudo::SudoState::platform_supported() {
+                return Err((
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "平台不支持：仅 Linux 有 sudo -S -k 语义（Windows/macOS 无等价通道，§9.5）".into(),
+                ));
+            }
+            // §9.3：确认口令逐字校验（不只前端）
+            if body.phrase.as_deref() != Some(crate::sudo::SUDO_ENABLE_PHRASE) {
+                return Err((axum::http::StatusCode::BAD_REQUEST, "需先输入风险确认口令".into()));
+            }
+            let master = body.master_password.filter(|v| !v.trim().is_empty()).ok_or_else(|| {
+                (axum::http::StatusCode::BAD_REQUEST, "主口令必填（用于加密 sudo 密码）".to_string())
+            })?;
+            let spw = body.sudo_password.filter(|v| !v.trim().is_empty()).ok_or_else(|| {
+                (axum::http::StatusCode::BAD_REQUEST, "sudo 密码必填".to_string())
+            })?;
+            // §9.2：启用前真验证 sudo 密码（sudo -S -k -v；失败拒绝写入）
+            let ok = crate::sudo::verify_sudo_password(spw.as_str()).await;
+            if !ok {
+                return Err((
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "sudo 密码验证失败（密码错误或该用户无 sudo 权限/NOPASSWD 未配置）".into(),
+                ));
+            }
+            // 加密落盘（KEK 不落盘；blob 含 salt/nonce/ct/kdf 参数）
+            let blob = crate::sudo::seal_sudo_secret(master.as_bytes(), spw.as_bytes())
+                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            crate::sudo::store_set_secret(&state.store, &blob)
+                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            // 内存槽：明文 sudo 密码（zeroize 槽位；进程退出即失；主口令不缓存 §9.2）
+            *s.sudo_pw.lock().unwrap() = Some(spw.into_bytes());
+            s.fails.store(0, Ordering::SeqCst);
+            s.auth_failed.store(false, Ordering::SeqCst);
+            s.enabled.store(true, Ordering::SeqCst);
+            tracing::warn!("sudo 完全授权模式已启用（内存开关；重启默认关闭）");
+            Ok(Json(serde_json::json!({ "ok": true, "enabled": true })))
+        }
+        "unlock" => {
+            // §9.2：重启后凭主口令解出已存 kv 密文再启用（不开启时不落任何明文）
+            let master = body.master_password.filter(|v| !v.trim().is_empty()).ok_or_else(|| {
+                (axum::http::StatusCode::BAD_REQUEST, "主口令必填（解出已存加密的 sudo 密码）".to_string())
+            })?;
+            match s.unlock(master.as_str(), &state.store) {
+                Ok(()) => {
+                    tracing::warn!("sudo 提权已解锁（主口令解出 kv 密文；重启默认关闭仍生效）");
+                    Ok(Json(serde_json::json!({ "ok": true, "enabled": true })))
+                }
+                Err(e) => {
+                    s.auth_failed.store(true, Ordering::SeqCst);
+                    Err((axum::http::StatusCode::BAD_REQUEST, e))
+                }
+            }
+        }
+        "disable" => {
+            s.enabled.store(false, Ordering::SeqCst);
+            s.clear_secrets();
+            Ok(Json(serde_json::json!({ "ok": true, "enabled": false })))
+        }
+        "clear_secret" => {
+            crate::sudo::store_clear_secret(&state.store);
+            s.enabled.store(false, Ordering::SeqCst);
+            s.clear_secrets();
+            s.fails.store(0, Ordering::SeqCst);
+            s.auth_failed.store(false, Ordering::SeqCst);
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        other => Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            format!("未知 action: {other}（支持 enable/unlock/disable/clear_secret）"),
+        )),
+    }
 }
 
 /// GET /api/violations?limit=&offset=：违规记录列表。
@@ -4766,6 +4905,51 @@ mod tests {
         assert_eq!(r["ok"], false);
     }
 
+    /// B7（UI3n）：test 探针模型优先级 = 显式 ?model > 该供应商绑定模型（llm/image/vision slot 且 binding model 非空）> models[0]；响应回 probe_model。
+    #[tokio::test]
+    async fn providers_test_probe_model_precedence() {
+        let state = test_state().await;
+        let (base_url, seen) = spawn_vision_mock("ok").await;
+        state.store.providers_set(&[
+            serde_json::json!({"id":"pmod","name":"MOD","base_url":base_url,"api_key":"k","context_window":0,"vision":false,"supports_image_gen":false,"models":["slow1","fast2"]}),
+        ]);
+        let state = Arc::clone(&state);
+        let base = serve(state).await;
+        let client = reqwest::Client::new();
+        // 1) 未绑定无显式：探针 = models[0]
+        let r: serde_json::Value = client.post(format!("{base}/api/providers/pmod/test"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["probe_model"], "slow1");
+        {
+            let bodies = seen.lock().unwrap();
+            assert_eq!(bodies[0]["model"], "slow1");
+        }
+        // 2) 显式 ?model=fast2：显式优先于 models[0]
+        let r: serde_json::Value = client.post(format!("{base}/api/providers/pmod/test?model=fast2"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["probe_model"], "fast2");
+        {
+            let bodies = seen.lock().unwrap();
+            assert_eq!(bodies[1]["model"], "fast2");
+        }
+        // 3) 绑定 llm=pmod 且 llm_model=fast2：绑定模型优先于 models[0]
+        let _: serde_json::Value = client.put(format!("{base}/api/providers/bindings"))
+            .json(&serde_json::json!({ "llm": "pmod", "llm_model": "fast2" }))
+            .send().await.unwrap().json().await.unwrap();
+        let r: serde_json::Value = client.post(format!("{base}/api/providers/pmod/test"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["probe_model"], "fast2", "绑定模型应优先于 models[0]");
+        {
+            let bodies = seen.lock().unwrap();
+            assert_eq!(bodies[2]["model"], "fast2");
+        }
+        // 4) 显式 > 绑定：绑定 fast2 时传 ?model=slow1 → slow1
+        let r: serde_json::Value = client.post(format!("{base}/api/providers/pmod/test?model=slow1"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["probe_model"], "slow1");
+    }
+
     #[tokio::test]
     async fn providers_import_export_roundtrip() {
         // 4.1 导入（合法/非法）+ 导出（含明文 key，Content-Disposition）
@@ -5679,6 +5863,69 @@ mod tests {
         assert_eq!(items[0]["tool"], "draw", "倒序最新在前");
         assert!(items[0]["exit_code"].is_null(), "Order 工具 exit_code null");
         assert_eq!(items[1]["exit_code"], 0);
+    }
+
+    #[tokio::test]
+    async fn sudo_endpoint_semantics() {
+        // UI3n B3 §9：GET 状态字段 + PUT 口令校验（phrase 错 → 400，不触 sudo 验证）+ 停用 + 清密文。
+        // 成功路径需真 sudo 密码（环境相关，不在此断言；sudo::tests::exec_sudo_ls_safe 覆盖）。
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // GET：开关字段齐 + 默认关
+        let g: serde_json::Value = client.get(format!("{base}/api/sudo")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(g["enabled"], false, "重启默认关（§9.4）");
+        assert!(g["platform_supported"].as_bool().is_some());
+        assert_eq!(g["secret_stored"], false);
+        assert_eq!(g["enable_phrase"], crate::sudo::SUDO_ENABLE_PHRASE);
+        assert_eq!(g["disable_phrase"], crate::sudo::SUDO_DISABLE_PHRASE);
+        // PUT enable：phrase 错 → 400（口令校验先于一切副作用）
+        let resp = client.put(format!("{base}/api/sudo"))
+            .json(&serde_json::json!({ "action": "enable", "phrase": "错口令", "master_password": "m", "sudo_password": "s" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "确认口令错必须 400");
+        // PUT enable：phrase 对但缺主口令 → 400（不触 sudo）
+        let resp = client.put(format!("{base}/api/sudo"))
+            .json(&serde_json::json!({ "action": "enable", "phrase": crate::sudo::SUDO_ENABLE_PHRASE, "sudo_password": "s" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "缺主口令 400");
+        // PUT disable（未启用也幂等成功）
+        let r: serde_json::Value = client.put(format!("{base}/api/sudo"))
+            .json(&serde_json::json!({ "action": "disable" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["enabled"], false);
+        // PUT clear_secret：删 kv（未存过也幂等）
+        let r: serde_json::Value = client.put(format!("{base}/api/sudo"))
+            .json(&serde_json::json!({ "action": "clear_secret" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        // 未知 action → 400
+        let resp = client.put(format!("{base}/api/sudo"))
+            .json(&serde_json::json!({ "action": "bogus" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // unlock：无已存密文 → 400（不触 sudo）
+        let resp = client.put(format!("{base}/api/sudo"))
+            .json(&serde_json::json!({ "action": "unlock", "master_password": "m" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "无密文时 unlock 必须 400");
+    }
+
+    #[tokio::test]
+    async fn tool_log_mode_column_sudo() {
+        // UI3n B3 §9.2：tool_log.mode —— sudo 行 mode=sudo，白名单行缺省 whitelist（COALESCE 回读）。
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        state.store.tool_insert("c2c:O", "O", "bash", "echo hi", true, Some(0), "hi", 1000);
+        state.store.tool_insert_sudo("c2c:O", "O", "bash", "ls -la /", true, Some(0), "out", 1001);
+        let client = reqwest::Client::new();
+        let l: serde_json::Value = client.get(format!("{base}/api/tools/log?limit=5")).send().await.unwrap().json().await.unwrap();
+        let items = l["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["target"], "ls -la /", "倒序最新在前");
+        assert_eq!(items[0]["mode"], "sudo");
+        assert_eq!(items[1]["mode"], "whitelist", "旧路径缺省 whitelist");
     }
 
     #[tokio::test]

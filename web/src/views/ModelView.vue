@@ -16,6 +16,7 @@ import {
   testLlm,
   testProvider,
   type Provider,
+  type ProviderTestResult,
 } from '../api'
 import { toast } from '../components/toast'
 import AppDrawer from '../components/AppDrawer.vue'
@@ -281,20 +282,41 @@ function interpretResult(ok: boolean, error: string | undefined, timeout?: boole
   if (e.includes('error sending request') || e.includes('timed out')) return '首字节超过 60s（模型排队或网关慢）'
   return '见错误详情'
 }
+// UI3n B7：该供应商的「默认探针模型」= 该 slot 的绑定模型（llm/image/vision 绑定且 model 非空）→ 否则 models[0]。
+// 与后端 test_provider 的缺省解析一致；前端显式传参使结果行可如实展示实际探针。
+function probeModelFor(p: Provider): string {
+  if (bindings.value.llm === p.id && bindings.value.llm_model) return bindings.value.llm_model
+  if (bindings.value.image === p.id && bindings.value.image_model) return bindings.value.image_model
+  if (bindings.value.vision === p.id && bindings.value.vision_model) return bindings.value.vision_model
+  return p.models?.[0] ?? ''
+}
+// 测试模型选择框：默认=绑定模型/当前选中，其次 models[0]；''=（自动）交后端解析。可手动改选任一模型。
+const testModelOverride = ref<Record<string, string>>({})
+function testModelValue(p: Provider): string {
+  return testModelOverride.value[p.id] !== undefined ? testModelOverride.value[p.id] : probeModelFor(p)
+}
+function testModelOptions(p: Provider): { label: string; value: string }[] {
+  const opts = [{ label: '（自动：绑定或首个模型）', value: '' }]
+  for (const m of p.models ?? []) opts.push({ label: m, value: m })
+  const bound = probeModelFor(p)
+  if (bound && !(p.models ?? []).includes(bound)) opts.push({ label: `${bound}（绑定）`, value: bound })
+  return opts
+}
 async function runProviderTest(p: Provider) {
   testingId.value = p.id
   testResult.value = null
   try {
-    const r = await testProvider(p.id)
+    const chosen = testModelValue(p)
+    const r: ProviderTestResult = await testProvider(p.id, chosen || undefined)
     const host = hostOf(p.base_url)
-    const probeModel = p.supports_tts && !p.supports_image_gen && !(p.models?.length) ? '（TTS voices）' : (p.models?.[0] || '—')
+    const probeLabel = p.supports_tts && !p.supports_image_gen && !(p.models?.length) ? '（TTS voices）' : (r.probe_model || chosen || '—')
     const usage = badgesOf(p.id)
     const usageText = usage.length
       ? `当前 ${usage.join(' / ')} 走此供应商`
       : '未被任何绑定使用'
     testResult.value = r.ok
-      ? { id: p.id, ok: true, text: `${host} · ${probeModel} · ${r.latency_ms}ms · 连通正常（${usageText}）` }
-      : { id: p.id, ok: false, text: `${host} · ${probeModel} · ${r.error || '失败'} → ${interpretResult(r.ok, r.error, r.timeout, r.connect)}` }
+      ? { id: p.id, ok: true, text: `${host} · ${probeLabel} · ${r.latency_ms}ms · 连通正常（${usageText}）` }
+      : { id: p.id, ok: false, text: `${host} · ${probeLabel} · ${r.error || '失败'} → ${interpretResult(r.ok, r.error, r.timeout, r.connect)}` }
   } catch { /* toast 已提示 */ } finally {
     testingId.value = ''
   }
@@ -378,6 +400,14 @@ onMounted(load)
           </div>
         </div>
         <div class="p-ops">
+          <UiSelect
+            v-if="(p.models?.length || probeModelFor(p))"
+            :model-value="testModelOverride[p.id] !== undefined ? testModelOverride[p.id] : probeModelFor(p)"
+            :items="testModelOptions(p)"
+            class="probe-sel"
+            placeholder="测试模型"
+            @update:model-value="(v: string | number) => (testModelOverride[p.id] = String(v))"
+          />
           <button class="icon-btn" :disabled="testingId === p.id" title="测试连通" @click="runProviderTest(p)">
             <Plug :size="14" />{{ testingId === p.id ? '…' : '' }}
           </button>
@@ -568,7 +598,8 @@ onMounted(load)
 .p-id { font: var(--font-11) var(--font-mono); color: var(--t3); }
 .p-line2 { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 5px; }
 .p-url { font: var(--font-11) var(--font-mono); color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
-.p-ops { display: flex; gap: 4px; }
+.p-ops { display: flex; gap: 4px; align-items: center; }
+.probe-sel { width: 190px; max-width: 34vw; font-size: 12px; }
 .icon-btn {
   display: inline-flex; align-items: center; gap: 3px;
   height: 26px; padding: 0 8px;

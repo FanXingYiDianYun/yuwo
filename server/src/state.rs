@@ -74,6 +74,8 @@ pub struct AppState {
     pub started_at: std::time::Instant,
     /// UI-1 轮：启动时解析的日志目录（kv log_dir 或默认 data_dir/logs；/api/logs* 端点据此读取）
     pub log_dir: std::path::PathBuf,
+    /// UI3n B3：sudo 完全授权模式（内存标志 + 零化密码槽；每次重启默认关闭）
+    pub sudo: Arc<crate::sudo::SudoState>,
 }
 
 impl AppState {
@@ -131,6 +133,8 @@ impl AppState {
             started_at: std::time::Instant::now(),
             // 默认值（kv log_dir 未设 = data_dir/logs）；main.rs 启动时按 resolve_log_dir 现值覆写
             log_dir: std::path::Path::new(&cfg.data_dir).join("logs"),
+            // UI3n B3：sudo 槽每次进程启动全新（重启默认关闭；不读 kv 恢复开关）
+            sudo: Arc::new(crate::sudo::SudoState::new()),
         }
     }
 

@@ -122,6 +122,53 @@ pub async fn exec_bash(tokens_str: &str) -> Result<(i32, String), String> {
     Ok((code, final_out))
 }
 
+/// UI3n B3（§9.4）：sudo 完全授权模式红线——即便提权开启也**不可绕过**（防误伤，非安全边界）。
+/// 纯函数：命中任一线 → Err(原因)。白名单逐字匹配模式不走此路径（deny_check 已拒特权名）。
+/// 说明：sudo 提权下命令可含空格参数/引号（不走白名单逐字匹配），但红线与 fork 炸弹仍硬拒。
+pub fn redline_check(raw: &str) -> Result<(), String> {
+    let lower = raw.to_lowercase();
+    let tokens: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
+    if tokens.is_empty() {
+        return Err("空命令".to_string());
+    }
+    // fork 炸弹 / 子 shell 括号（`:`、`(`、`|`、`&` 等组合）
+    if raw.contains('(') || raw.contains(')') {
+        return Err("红线：fork 炸弹 / 子 shell 括号".to_string());
+    }
+    // 关机 / 重启 / 磁盘格式化 / 块设备写入 / 清根——按 token 名精确匹配（首 token 或任一 token）
+    const REDLINE_CMDS: &[&str] = &["mkfs", "shutdown", "reboot", "halt", "poweroff", "init"];
+    for t in &tokens {
+        let name = t.rsplit('/').next().unwrap_or(t);
+        // 精确名或带子型前缀（mkfs.ext4 等）
+        if REDLINE_CMDS.iter().any(|r| name == *r || name.starts_with(&format!("{r}."))) {
+            return Err(format!("红线：禁止 {t}（关机/重启/格式化）"));
+        }
+    }
+    // dd 写块设备（of=/dev/*）
+    if tokens.first().map(|s| s.rsplit('/').next().unwrap_or(s)) == Some("dd")
+        && tokens.iter().any(|x| x.starts_with("of=/dev/"))
+    {
+        return Err("红线：禁止 dd 写块设备".to_string());
+    }
+    // rm 递归删根 / 家目录（含 -fr/-Rf 等 flag 顺序变体：任一 - 旗标 token 含 r/R）
+    if tokens.first().map(|s| s.rsplit('/').next().unwrap_or(s)) == Some("rm") {
+        let has_recursive = tokens.iter().any(|t| t.starts_with('-') && (t.contains('r') || t.contains('R')));
+        let targets_root = tokens.iter().any(|t| matches!(t.as_str(), "/" | "/*" | "~" | "$HOME" | "/root"));
+        if has_recursive && targets_root {
+            return Err("红线：禁止递归删根/家目录".to_string());
+        }
+    }
+    // chmod / chown 递归改根
+    let first_name = tokens.first().map(|s| s.rsplit('/').next().unwrap_or(s)).unwrap_or("");
+    if (first_name == "chmod" || first_name == "chown")
+        && (lower.contains("-r") || lower.contains("-R"))
+        && tokens.iter().any(|t| t == "/")
+    {
+        return Err("红线：禁止递归改根权限/属主".to_string());
+    }
+    Ok(())
+}
+
 /// 工具请求（phase1 解析出的首个标记）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolRequest {
@@ -373,5 +420,42 @@ mod tests {
         // 不存在的可执行文件 → Err（结构上仍经 deny_check 通过，spawn 失败）
         let out = exec_bash("yuwo-no-such-cmd-xyz").await;
         assert!(out.is_err(), "不可执行文件应 Err: {out:?}");
+    }
+
+    /// UI3n B3 §9.4：红线矩阵（sudo 提权下不可绕过——即便完全授权也硬拒）。
+    #[test]
+    fn redline_matrix() {
+        // 放行（常见运维安全命令，owner 验证用）
+        assert!(redline_check("ls -la /").is_ok(), "ls 应放行");
+        assert!(redline_check("ls").is_ok(), "owner 指定：验证 sudo 用 ls 类安全命令");
+        assert!(redline_check("systemctl status nginx").is_ok());
+        assert!(redline_check("journalctl -n 100").is_ok());
+        assert!(redline_check("apt update").is_ok());
+        // 关机 / 重启 / 格式化
+        assert!(redline_check("shutdown now").is_err(), "shutdown");
+        assert!(redline_check("reboot").is_err(), "reboot");
+        assert!(redline_check("/sbin/halt").is_err(), "halt 全路径");
+        assert!(redline_check("mkfs.ext4 /dev/sda1").is_err(), "mkfs");
+        // 块设备写入
+        assert!(redline_check("dd if=/dev/zero of=/dev/sda bs=1M").is_err(), "dd of=/dev/*");
+        // fork 炸弹（括号）
+        assert!(redline_check(":(){ :|:& };:").is_err(), "fork 炸弹");
+        assert!(redline_check("echo (a)").is_err(), "子 shell 括号");
+        // rm 递归删根 / 家目录（含 flag 顺序变体）
+        assert!(redline_check("rm -rf /").is_err(), "rm -rf /");
+        assert!(redline_check("rm -rf /*").is_err(), "rm -rf /*");
+        assert!(redline_check("rm -rf ~").is_err(), "rm -rf ~");
+        assert!(redline_check("rm -rf $HOME").is_err(), "rm -rf $HOME");
+        assert!(redline_check("rm -fr /").is_err(), "-fr flag 顺序变体");
+        assert!(redline_check("rm -R /root").is_err(), "-R 大写 + /root");
+        // rm 非根路径放行（完全授权语义）
+        assert!(redline_check("rm -rf /tmp/foo").is_ok(), "rm -rf 子路径应放行（红线只拦根）");
+        assert!(redline_check("rm file.txt").is_ok(), "普通 rm 应放行");
+        // 递归改根
+        assert!(redline_check("chmod -R 777 /").is_err(), "chmod -R /");
+        assert!(redline_check("chown -R user /").is_err(), "chown -R /");
+        // 空
+        assert!(redline_check("").is_err(), "空命令");
+        assert!(redline_check("   ").is_err(), "纯空白");
     }
 }

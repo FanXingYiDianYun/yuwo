@@ -7,10 +7,12 @@
 import { computed, onMounted, ref } from 'vue'
 import {
   getConfig, putConfig, getBushRules, addBushRule, deleteBushRule, getToolLog,
-  type BushRule, type ToolLogRow,
+  getSudoStatus, sudoAction,
+  type BushRule, type ToolLogRow, type SudoStatus,
 } from '../api'
 import { toast } from '../components/toast'
 import { useConfirm } from '../components/useConfirm'
+import FormField from '../components/FormField.vue'
 import RecordPanel from '../components/RecordPanel.vue'
 import type { RPColumn, RPFilter } from '../components/RecordPanel.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
@@ -285,6 +287,8 @@ const toolColumns: RPColumn[] = [
   { key: 'chat_id', label: '会话', mono: true, fmt: (_r, v) => chatName(String(v)) },
   { key: 'sender', label: '成员', mono: true },
   { key: 'tool', label: '工具' },
+  // UI3n B3：执行模式（whitelist 白名单逐字匹配 / sudo 提权；旧记录缺省 whitelist）
+  { key: 'mode', label: '模式', mono: true, fmt: (_r, v) => (v ? String(v) : 'whitelist') },
   { key: 'allowed', label: '结果', fmt: (_r, v) => (v ? '放行' : '拒绝'), dangerWhen: (r) => !r.allowed },
   { key: 'exit_code', label: 'exit', mono: true, fmt: (_r, v) => (v == null ? '—' : String(v)) },
   { key: 'target', label: '目标', mono: true, table: false },
@@ -315,11 +319,96 @@ async function loadLog() {
 // ---------- 标签页（命令 | 审计） ----------
 const tab = ref<'cmds' | 'audit'>('cmds')
 
+// ---------- UI3n B3：sudo 提权卡（§9.4 解释 A：独立卡 + 风险文案 + 口令确认 + 密码录入 + 状态/停用） ----------
+const sudo = ref<SudoStatus | null>(null)
+const sudoBusy = ref(false)
+const sudoMaster = ref('')
+const sudoPw = ref('')
+const sudoPhrase = ref('')
+async function loadSudo() {
+  try {
+    sudo.value = await getSudoStatus()
+  } catch { /* 后端旧版本无 /api/sudo，卡隐藏 */ }
+}
+function phraseOk(): boolean {
+  return !!sudo.value && sudoPhrase.value === sudo.value.enable_phrase
+}
+async function sudoEnable() {
+  if (!sudo.value || sudoBusy.value) return
+  if (!sudoMaster.value || !sudoPw.value) {
+    toast('主口令与 sudo 密码均必填', false)
+    return
+  }
+  const ok = await useConfirm({
+    title: '开启 sudo 完全授权',
+    message: '开启后 owner/白名单用户在私聊可执行任意本机命令（红线仍拒绝）。密码将加密落盘；每次重启默认关闭。确认继续？',
+  })
+  if (!ok) return
+  sudoBusy.value = true
+  try {
+    const r = await sudoAction('enable', {
+      master_password: sudoMaster.value,
+      sudo_password: sudoPw.value,
+      phrase: sudoPhrase.value,
+    })
+    if (!r.ok) toast(r.error || '开启失败', false)
+    else toast('sudo 提权已开启（重启默认关闭）')
+    sudoMaster.value = ''
+    sudoPw.value = ''
+    sudoPhrase.value = ''
+    await loadSudo()
+  } finally {
+    sudoBusy.value = false
+  }
+}
+// UI3n B3 §9.2：重启后解锁（kv 存加密密文；主口令现输入现派生 KEK，不落盘不缓存）
+async function sudoUnlock() {
+  if (sudoBusy.value || !sudoMaster.value) return
+  sudoBusy.value = true
+  try {
+    const r = await sudoAction('unlock', { master_password: sudoMaster.value })
+    if (r.ok) toast('sudo 提权已解锁并启用（重启默认关闭仍生效）')
+    else toast(r.error || '解锁失败（主口令错误或密文损坏）', false)
+    sudoMaster.value = ''
+    await loadSudo()
+  } finally {
+    sudoBusy.value = false
+  }
+}
+async function sudoDisable() {
+  if (sudoBusy.value) return
+  sudoBusy.value = true
+  try {
+    const r = await sudoAction('disable')
+    if (r.ok) toast('sudo 提权已停用（恢复白名单模式）')
+    await loadSudo()
+  } finally {
+    sudoBusy.value = false
+  }
+}
+async function sudoClearSecret() {
+  if (sudoBusy.value) return
+  const ok = await useConfirm({
+    title: '清除加密密码',
+    message: '删除落盘的 sudo 密码密文并停用提权（面板重新录入前不可再启用）。继续？',
+  })
+  if (!ok) return
+  sudoBusy.value = true
+  try {
+    const r = await sudoAction('clear_secret')
+    if (r.ok) toast('已清除加密密码')
+    await loadSudo()
+  } finally {
+    sudoBusy.value = false
+  }
+}
+
 onMounted(() => {
   load()
   loadRules()
   loadLog()
   refreshChats()
+  loadSudo()
 })
 </script>
 
@@ -345,6 +434,78 @@ onMounted(() => {
         已放行 {{ releasedCount }} 条 · {{ execKeyCount }} 个命令 · 不会执行 {{ notRunCount }} · 近期调用 {{ recentOkCount }} 次
       </div>
       <div class="danger-note">bash 可执行任意命令；仅放行你确认安全的命令；模型只能逐字执行已放行的命令。</div>
+    </div>
+
+    <!-- UI3n B3：卡「sudo 提权」（§9.4 解释 A：独立卡 + 风险文案 + 口令确认 + 密码录入 + 状态/停用） -->
+    <div v-if="sudo" class="card reveal d1 sudo-card">
+      <div class="card-title-row">
+        <div class="card-title">sudo 提权<span v-if="sudo.enabled" class="badge-on">运行中</span></div>
+        <div class="sudo-actions">
+          <template v-if="!sudo.enabled">
+            <button class="btn btn-primary" :disabled="sudoBusy || !sudo.platform_supported" @click="sudoEnable">
+              {{ sudoBusy ? '…' : '开启提权' }}
+            </button>
+          </template>
+          <template v-else>
+            <button class="btn btn-danger" :disabled="sudoBusy" @click="sudoDisable">
+              {{ sudoBusy ? '…' : '停用' }}
+            </button>
+            <button class="btn btn-secondary" :disabled="sudoBusy" @click="sudoClearSecret">清除密码</button>
+          </template>
+        </div>
+      </div>
+
+      <!-- 平台不支持（Win/mac 无 sudo -S 语义，§9.5） -->
+      <div v-if="!sudo.platform_supported" class="danger-note">
+        当前平台不支持 sudo 提权（仅 Linux；Windows / macOS 请以管理员/权限身份启动进程代替）。
+      </div>
+
+      <template v-else>
+        <!-- 风险说明（§9.7 文案） -->
+        <div class="sudo-risk">
+          <div class="risk-line"><b>「sudo 完全授权模式」</b>一旦开启，owner/白名单用户在私聊里的命令可获本机管理员权限。</div>
+          <ul>
+            <li>密码加密落盘：防误看、防误提交（git/截图/日志），但防不了拥有本机管理员权限的人。</li>
+            <li>每次重启后默认关闭；可随时在面板「停用」或在 QQ 发送口令 <code>{{ sudo.disable_phrase }}</code> 立即关闭。</li>
+            <li>红线（rm -rf /、mkfs、dd 写块设备、fork 炸弹等）仍被拒绝——这只是防误伤，不是安全边界。</li>
+            <li>完全授权 = 把本机交给对话模型；请确认只有你自己能触发。</li>
+          </ul>
+        </div>
+
+        <!-- 运行中状态 -->
+        <div v-if="sudo.enabled" class="sudo-status">
+          状态：已启用（owner/白名单私聊免白名单逐字匹配，红线仍硬拒）
+          <span v-if="sudo.auth_failed" class="tc bad"> · 密码失效：请重新录入或「清除密码」</span>
+          <span v-if="!sudo.pw_cached" class="tc bad"> · 内存无密码（需重新开启）</span>
+        </div>
+
+        <!-- 未启用：新录入区（无已存密文）/ 解锁区（有已存密文，重启后） -->
+        <div v-else class="sudo-form">
+          <template v-if="sudo.secret_stored">
+            <div class="hint">已存加密 sudo 密码（重启后默认关闭；用主口令解出并重新启用，密码不落任何日志）。</div>
+            <FormField label="主口令（解出已存加密的 sudo 密码）">
+              <input v-model="sudoMaster" type="password" class="input" placeholder="与首次开启时一致" />
+            </FormField>
+            <button class="btn btn-primary" :disabled="sudoBusy || !sudoMaster" @click="sudoUnlock">
+              {{ sudoBusy ? '…' : '解锁并启用' }}
+            </button>
+          </template>
+          <template v-else>
+            <div class="form-grid">
+              <FormField label="主口令（用于加密 sudo 密码，仅你本人掌握）">
+                <input v-model="sudoMaster" type="password" class="input" placeholder="不保存、仅用于本进程加密" />
+              </FormField>
+              <FormField label="sudo 密码（本机管理员账户）">
+                <input v-model="sudoPw" type="password" class="input" placeholder="将经 sudo -S -k 验证后加密落盘" />
+              </FormField>
+            </div>
+            <FormField label="风险确认口令（须逐字输入上方口令才可开启）">
+              <input v-model="sudoPhrase" class="input" :placeholder="sudo.enable_phrase" />
+            </FormField>
+            <div v-if="!phraseOk()" class="hint">确认口令未输入正确，无法开启。</div>
+          </template>
+        </div>
+      </template>
     </div>
 
     <!-- 标签页「命令 | 审计」 -->
@@ -455,4 +616,47 @@ onMounted(() => {
   .md-grid { grid-template-columns: 320px 1fr; }
 }
 .audit-pane { display: flex; flex-direction: column; gap: 6px; }
+
+/* UI3n B3：sudo 提权卡 */
+.sudo-card { border-color: rgba(248, 113, 113, 0.25); }
+.sudo-card .badge-on {
+  font-size: 10px; font-weight: 600; color: var(--ok, #34d399);
+  background: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.4);
+  border-radius: var(--r-pill);
+  padding: 1px 8px; letter-spacing: 0.06em; margin-left: 8px;
+}
+.sudo-actions { display: flex; gap: 6px; }
+.sudo-risk {
+  font-size: 12.5px; color: var(--text-2); line-height: 1.7;
+  background: rgba(248, 113, 113, 0.06);
+  border: 1px solid rgba(248, 113, 113, 0.2);
+  border-radius: var(--r-md);
+  padding: 10px 12px; margin-bottom: 12px;
+}
+.sudo-risk b { color: var(--er, #f87171); }
+.sudo-risk ul { margin: 6px 0 0; padding-left: 18px; }
+.sudo-risk li { margin: 2px 0; }
+.sudo-risk code {
+  font-family: var(--font-mono, monospace); font-size: 12px;
+  background: var(--bg-2); padding: 0 4px; border-radius: 3px;
+}
+.sudo-status {
+  font-size: 13px; color: var(--text-1);
+  background: rgba(52, 211, 153, 0.08);
+  border: 1px solid rgba(52, 211, 153, 0.25);
+  border-radius: var(--r-md);
+  padding: 10px 12px;
+}
+.sudo-status .bad { color: var(--er, #f87171); }
+.sudo-form { display: flex; flex-direction: column; gap: 10px; }
+.sudo-form .form-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
+@media (min-width: 900px) {
+  .sudo-form .form-grid { grid-template-columns: 1fr 1fr; }
+}
+.sudo-form .input {
+  width: 100%; background: var(--bg-2);
+  border: 1px solid var(--line); border-radius: var(--r-md);
+  padding: 8px 10px; font-size: 13px; color: var(--text-1);
+}
 </style>

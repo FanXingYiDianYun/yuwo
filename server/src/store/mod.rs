@@ -206,6 +206,15 @@ fn migrate(conn: &Connection) -> Result<(), anyhow::Error> {
              COMMIT;",
         )?;
     }
+    if version < 12 {
+        // UI3n B3：sudo 提权审计——tool_log 增加 mode 列（whitelist/sudo，默认 whitelist 兼容旧库）
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE tool_log ADD COLUMN mode TEXT NOT NULL DEFAULT 'whitelist';
+             PRAGMA user_version = 12;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -252,7 +261,8 @@ pub struct BushRule {
     pub created_at: i64,
 }
 
-/// Y 轮：工具审计日志行（面板列表；exit_code 仅 bash 有值，Order 工具为 None）。
+/// Y 轮：工具审计日志行（面板列表；exit_code 仅 bash 有值，Order 工具为 None；
+/// UI3n B3：mode = whitelist（白名单逐字匹配）/ sudo（提权执行）；旧库 DEFAULT 'whitelist'）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ToolLogRow {
     pub id: i64,
@@ -264,6 +274,7 @@ pub struct ToolLogRow {
     pub exit_code: Option<i32>,
     pub output: String,
     pub created_at: i64,
+    pub mode: String,
 }
 
 impl ConfigRepo {
@@ -661,11 +672,42 @@ impl ConfigRepo {
         );
     }
 
-    /// 最近工具审计日志（created_at 倒序，同刻 id 倒序；面板列表）。
+    /// UI3n B3：sudo 提权执行专用审计写入（mode=sudo；其余字段语义同 tool_insert）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_insert_sudo(
+        &self,
+        chat_id: &str,
+        sender: &str,
+        tool: &str,
+        target: &str,
+        allowed: bool,
+        exit_code: Option<i32>,
+        output: &str,
+        now: i64,
+    ) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "INSERT INTO tool_log(chat_id, sender, tool, target, allowed, exit_code, output, created_at, mode)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'sudo')",
+            rusqlite::params![
+                chat_id,
+                sender,
+                tool,
+                target,
+                if allowed { 1i64 } else { 0 },
+                exit_code.map(|c| c as i64),
+                output,
+                now,
+            ],
+        );
+    }
+
+    /// 最近工具审计日志（created_at 倒序，同刻 id 倒序；面板列表；含 mode 列）。
     pub fn tool_list_recent(&self, limit: usize) -> Vec<ToolLogRow> {
         let Ok(conn) = self.conn.lock() else { return Vec::new() };
         let mut stmt = match conn.prepare(
-            "SELECT id, chat_id, sender, tool, target, allowed, exit_code, output, created_at
+            "SELECT id, chat_id, sender, tool, target, allowed, exit_code, output, created_at,
+                    COALESCE(mode, 'whitelist')
              FROM tool_log ORDER BY created_at DESC, id DESC LIMIT ?1",
         ) {
             Ok(s) => s,
@@ -682,6 +724,7 @@ impl ConfigRepo {
                 exit_code: r.get::<_, Option<i64>>(6)?.map(|v| v as i32),
                 output: r.get(7)?,
                 created_at: r.get(8)?,
+                mode: r.get(9)?,
             })
         });
         rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
@@ -1950,7 +1993,7 @@ mod tests {
         // 幂等迁移
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 11);
+        assert_eq!(v, 12);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1987,7 +2030,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 11, "open 后应迁移至 v11");
+        assert_eq!(v, 12, "open 后应迁移至 v12");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2136,7 +2179,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 11, "open 后应迁移至 v11");
+        assert_eq!(v, 12, "open 后应迁移至 v12");
         // memories 表可写
         assert!(repo.memory_insert("x", "c2c:U", 1.0, 1, 3000));
         std::fs::remove_dir_all(&dir).ok();
@@ -2226,7 +2269,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 11, "v3 旧库应升级到 v11");
+        assert_eq!(v, 12, "v3 旧库应升级到 v12");
         // proactive_log 可写可查
         repo.proactive_insert("c2c:U1", "hello", "sent", 123);
         assert_eq!(repo.proactive_count("c2c:U1", 0, 1000), 1);
@@ -2252,7 +2295,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 11, "v4 旧库应升级到 v11");
+        assert_eq!(v, 12, "v4 旧库应升级到 v12");
         // person_memories 可写
         assert!(repo.person_insert("自称测试", "U1", 1.0, 123));
         assert_eq!(repo.person_count(), 1);
@@ -2351,7 +2394,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 11, "v5 旧库应升级到 v11");
+        assert_eq!(v, 12, "v5 旧库应升级到 v12");
         // 两张新表可写
         assert!(repo.keyword_insert("", "p", "r", 1) > 0);
         repo.violation_insert("c2c:U1", "U1", "w", "remind", 1);
@@ -2379,7 +2422,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 11, "v6 旧库应升级到 v11");
+            assert_eq!(v, 12, "v6 旧库应升级到 v12");
         }
         // 旧行 description 默认空串
         repo.sticker_insert("h1", "png", 10, "c2c:U1", "U1", 1);
@@ -2476,7 +2519,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 11, "v7 旧库应升级到 v11");
+            assert_eq!(v, 12, "v7 旧库应升级到 v12");
         }
         // 队列表可写
         assert!(repo.label_enqueue("h1", 100));
@@ -2506,7 +2549,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 11, "v8 旧库应升级到 v11");
+            assert_eq!(v, 12, "v8 旧库应升级到 v12");
         }
         // bush_allowlist 可写
         let id = repo.bush_add("echo hi", "note", 1000);
@@ -2546,7 +2589,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 11, "v9 旧库应升级到 v11");
+            assert_eq!(v, 12, "v9 旧库应升级到 v12");
         }
         // dream_log 可写可查（倒序）
         repo.dream_insert("c2c:U1", "done", 3, 1, 2, "ok", 1000);
@@ -2582,7 +2625,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 11, "v10 旧库应升级到 v11");
+            assert_eq!(v, 12, "v10 旧库应升级到 v12");
         }
         // token_usage 可写可查（插入两天多 caller → 聚合正确）
         let day = 86400i64 * 200;
@@ -2613,6 +2656,50 @@ mod tests {
         let recent = repo.token_recent(50);
         assert_eq!(recent.len(), 4);
         assert_eq!(recent[0].caller, "extract", "倒序：ts 最大的在前");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// UI3n B3：v11→v12 迁移——tool_log 增加 mode 列（NOT NULL DEFAULT 'whitelist'，旧库零回填）。
+    #[test]
+    fn migration_v11_to_v12_adds_tool_log_mode() {
+        let dir = std::env::temp_dir().join(format!("yuwo-mig1112-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("yuwo.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE tool_log(
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     chat_id TEXT NOT NULL, sender TEXT NOT NULL, tool TEXT NOT NULL,
+                     target TEXT NOT NULL DEFAULT '', allowed INTEGER NOT NULL,
+                     exit_code INTEGER, output TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO tool_log(chat_id, sender, tool, target, allowed, exit_code, output, created_at)
+                     VALUES('c2c:O','O','bash','echo old',1,0,'old',1000);
+                 PRAGMA user_version = 11;",
+            )
+            .unwrap();
+        }
+        let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
+        {
+            let conn = open(dir.to_str().unwrap()).unwrap();
+            let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(v, 12, "v11 旧库应升级到 v12");
+            // 旧行 mode 缺省 whitelist（NOT NULL DEFAULT）
+            let m: String = conn
+                .query_row("SELECT mode FROM tool_log WHERE target = 'echo old'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(m, "whitelist", "旧行应回填默认 whitelist");
+        }
+        // 新写：sudo 行 mode=sudo / 普通行缺省 whitelist（经 tool_list_recent COALESCE 回读）
+        repo.tool_insert("c2c:O", "O", "bash", "echo hi", true, Some(0), "hi", 1001);
+        repo.tool_insert_sudo("c2c:O", "O", "bash", "ls -la /", true, Some(0), "out", 1002);
+        let rows = repo.tool_list_recent(10);
+        let sudo_row = rows.iter().find(|r| r.target == "ls -la /").unwrap();
+        assert_eq!(sudo_row.mode, "sudo");
+        let wl_row = rows.iter().find(|r| r.target == "echo hi").unwrap();
+        assert_eq!(wl_row.mode, "whitelist");
         std::fs::remove_dir_all(&dir).ok();
     }
 

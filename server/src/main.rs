@@ -9,6 +9,7 @@ mod policies;
 mod state;
 mod stickers;
 mod store;
+mod sudo;
 mod web;
 
 use std::path::{Path, PathBuf};
