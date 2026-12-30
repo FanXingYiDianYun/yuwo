@@ -4,26 +4,28 @@
 // 切换 tab 时才加载对应标签的数据（向导/心情标签各自 onMounted 首挂加载，v-if 保证不需要的标签不请求）。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { FileText, MoonStar, Sparkles } from 'lucide-vue-next'
-import { getPersona, putPersona } from '../api'
+import { FileText, MoonStar, Sparkles, Users } from 'lucide-vue-next'
+import { getPersona, putPersona, getPersonas, createPersona, activatePersona, deletePersona, systemRestart, type PersonaItem } from '../api'
 import { toast } from '../components/toast'
+import { useConfirm } from '../components/useConfirm'
 import FormField from '../components/FormField.vue'
 import PersonaWizardView from './PersonaWizardView.vue'
 
 const route = useRoute()
 const router = useRouter()
 
-// ---------- D4 三标签（tab = route.query.tab，缺省 profile） ----------
-type Tab = 'profile' | 'wizard' | 'mood'
+// ---------- D4 标签（tab = route.query.tab，缺省 profile）；UI3o B2 加「实例」 ----------
+type Tab = 'profile' | 'wizard' | 'mood' | 'instances'
 const TABS: Array<{ key: Tab; label: string; icon: typeof Sparkles }> = [
   { key: 'profile', label: '档案', icon: FileText },
   { key: 'wizard', label: '向导', icon: Sparkles },
   { key: 'mood', label: '心情', icon: MoonStar },
+  { key: 'instances', label: '实例', icon: Users },
 ]
 function tabFromQuery(): Tab {
   const t = route.query.tab
   const v = Array.isArray(t) ? t[0] : t
-  return v === 'wizard' || v === 'mood' ? v : 'profile'
+  return v === 'wizard' || v === 'mood' || v === 'instances' ? v : 'profile'
 }
 const tab = ref<Tab>(tabFromQuery())
 watch(() => route.query.tab, () => { tab.value = tabFromQuery() })
@@ -187,11 +189,90 @@ async function pollMood() {
 }
 const moodPoller = usePolling(pollMood, 15000)
 
+// ---------- 实例 tab（UI3o B2 人格多实例：数据根物理隔离 + 激活指针 + 切换重启） ----------
+const instLoading = ref(false)
+const personas = ref<PersonaItem[]>([])
+const activePersona = ref('')
+const newId = ref('')
+const newMode = ref<'fresh' | 'fork'>('fresh')
+const forkFrom = ref('')
+const busyInst = ref(false)
+const pendingSwitch = ref('') // 已写指针、待重启的人格 id（顶部 banner 提示）
+
+async function loadPersonas() {
+  instLoading.value = true
+  try {
+    const r = await getPersonas()
+    activePersona.value = r.active
+    personas.value = r.items
+    forkFrom.value = r.active
+  } catch { /* toast 已提示 */ } finally {
+    instLoading.value = false
+  }
+}
+
+async function onCreate() {
+  const id = newId.value.trim().toLowerCase()
+  if (!id || busyInst.value) return
+  if (!/^[a-z0-9_-]{1,32}$/.test(id)) {
+    toast('id 仅小写字母/数字/_/-，1..=32 位', false)
+    return
+  }
+  busyInst.value = true
+  try {
+    const r = await createPersona(id, newMode.value, newMode.value === 'fork' ? forkFrom.value : undefined)
+    if (!r.ok) toast(r.error || '创建失败', false)
+    else {
+      toast(`人格 ${id} 已创建（${newMode.value === 'fork' ? `复制自 ${forkFrom.value}` : '空白'}）`)
+      newId.value = ''
+      await loadPersonas()
+    }
+  } finally { busyInst.value = false }
+}
+
+async function onActivate(item: PersonaItem) {
+  if (item.active || busyInst.value) return
+  busyInst.value = true
+  try {
+    const r = await activatePersona(item.id)
+    if (!r.ok) { toast(r.error || '切换失败', false); return }
+    // §8.3：切换生效 = 重启（新进程按新指针重开数据根；内存会话清空）
+    const ok = await useConfirm({
+      title: '切换人格并重启',
+      message: `切换到「${item.id}」需重启服务（清空当前内存会话上下文，数据已落盘不受影响）。现在重启？`,
+    })
+    if (ok) {
+      pendingSwitch.value = item.id
+      await systemRestart()
+    } else {
+      // 不重启 = 指针已写但未生效（下次重启自动生效）；提示 + 提供重刷列表
+      toast(`已写指针（重启后生效为「${item.id}」）；未立即重启`)
+      await loadPersonas()
+    }
+  } finally { busyInst.value = false }
+}
+
+async function onDelete(item: PersonaItem) {
+  if (item.active || busyInst.value) return
+  const ok = await useConfirm({
+    title: '删除人格数据根',
+    message: `删除「${item.id}」的整套数据（记忆/心情/文案/人格卡/日志…，不可恢复；他人格与共享数据不受影响）。确定？`,
+  })
+  if (!ok) return
+  busyInst.value = true
+  try {
+    const r = await deletePersona(item.id)
+    if (!r.ok) toast(r.error || '删除失败', false)
+    else { toast(`人格 ${item.id} 已删除`); await loadPersonas() }
+  } finally { busyInst.value = false }
+}
+
 onMounted(async () => {
   await load() // 档案标签数据
   // 心情相关（无论当前 tab，轮询常驻轻量；历史图表容器仅心情 tab 存在时挂载）
   await loadMood()
   moodPoller.start()
+  loadPersonas() // 实例标签数据（列表轻量，首屏即载）
 })
 watch(tab, async (t) => {
   // 向导「写入人格」后切回档案重载，保证可见最新卡
@@ -288,6 +369,62 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </div>
+
+    <!-- 标签4：实例（UI3o B2 人格多实例：每人格独立数据根，切换需重启） -->
+    <div v-show="tab === 'instances'" class="panel">
+      <section v-if="pendingSwitch" class="card reveal d1 inst-pending">
+        已写激活指针 → 「{{ pendingSwitch }}」，重启后生效（重启会清空内存会话上下文；数据已落盘不受影响）。
+      </section>
+      <section class="card reveal d1">
+        <div class="card-title-row">
+          <div class="card-title">人格实例</div>
+          <button class="btn btn-secondary" :disabled="instLoading" @click="loadPersonas">刷新</button>
+        </div>
+        <div class="hint">
+          每个人格拥有独立的数据根（记忆 / 心情 / 预设文案 / 人格卡 / 聊天记录 / 表情元数据 / 日志）；
+          当前激活：<b>{{ activePersona || '—' }}</b>。切换需重启服务（写激活指针 → 重启 → 新进程按新人格打开数据根）；切换不复制数据。
+        </div>
+        <div class="inst-list">
+          <div v-for="p in personas" :key="p.id" class="inst-row" :class="{ active: p.active }">
+            <div class="inst-main">
+              <span class="inst-name">{{ p.id }}</span>
+              <span v-if="p.active" class="inst-badge">当前激活</span>
+              <span v-if="!p.has_db" class="inst-tag">未初始化（首次启动自动建库）</span>
+              <span v-if="p.modified" class="inst-ts">更新于 {{ new Date(p.modified * 1000).toLocaleString() }}</span>
+            </div>
+            <div class="inst-ops">
+              <button class="btn btn-secondary" :disabled="p.active || busyInst" @click="onActivate(p)">切换</button>
+              <button class="btn btn-danger" :disabled="p.active || busyInst" title="激活中不可删" @click="onDelete(p)">删除</button>
+            </div>
+          </div>
+          <div v-if="!personas.length && !instLoading" class="hint">暂无人格实例（首次启动后自动创建 default）。</div>
+        </div>
+      </section>
+
+      <section class="card reveal d2">
+        <div class="card-title-row"><div class="card-title">新建人格</div></div>
+        <div class="inst-form">
+          <FormField label="人格 id">
+            <input v-model="newId" class="input" placeholder="小写字母/数字/_/-，如 zoe" />
+          </FormField>
+          <FormField label="创建方式">
+            <select v-model="newMode" class="input">
+              <option value="fresh">fresh（空白：记忆/文案/心情从默认开始）</option>
+              <option value="fork">fork（复制现有数据根整份快照，之后互不影响）</option>
+            </select>
+          </FormField>
+          <FormField v-if="newMode === 'fork'" label="复制来源">
+            <select v-model="forkFrom" class="input">
+              <option v-for="p in personas" :key="p.id" :value="p.id">{{ p.id }}</option>
+            </select>
+          </FormField>
+          <div class="inst-form-actions">
+            <button class="btn btn-primary" :disabled="!newId.trim() || busyInst" @click="onCreate">创建人格</button>
+            <span class="hint">创建不改变当前激活人格；新建后可在列表里「切换」（需重启）。</span>
+          </div>
+        </div>
+      </section>
+    </div>
   </div>
 </template>
 
@@ -340,4 +477,38 @@ onBeforeUnmount(() => {
 .hist-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
 .num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 @media (max-width: 980px) { .mood-grid { grid-template-columns: 1fr; } }
+/* UI3o B2：实例 tab */
+.inst-pending {
+  border-color: rgba(245, 198, 107, 0.4);
+  font-size: 13px; color: var(--text-1);
+  background: rgba(245, 198, 107, 0.08);
+}
+.inst-list { display: flex; flex-direction: column; gap: 8px; }
+.inst-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-glass);
+}
+.inst-row.active { border-color: rgba(45, 212, 191, 0.45); }
+.inst-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.inst-name { font-weight: 600; font-size: 14px; color: var(--text-1); font-family: var(--font-mono); }
+.inst-badge {
+  font-size: 10px; font-weight: 600; color: var(--acc);
+  background: var(--acc-soft);
+  border: 1px solid rgba(45, 212, 191, 0.4);
+  border-radius: var(--r-pill);
+  padding: 1px 8px; letter-spacing: 0.06em;
+}
+.inst-tag { font-size: 11px; color: var(--text-2); }
+.inst-ts { font-size: 11px; color: var(--text-2); font-family: var(--font-mono); }
+.inst-ops { display: flex; gap: 6px; flex-shrink: 0; }
+.inst-form { display: flex; flex-direction: column; gap: 10px; }
+.inst-form .input {
+  width: 100%; background: var(--bg-2);
+  border: 1px solid var(--line); border-radius: var(--r-md);
+  padding: 8px 10px; font-size: 13px; color: var(--text-1);
+}
+.inst-form-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 </style>

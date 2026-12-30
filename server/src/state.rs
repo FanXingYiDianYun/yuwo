@@ -76,6 +76,10 @@ pub struct AppState {
     pub log_dir: std::path::PathBuf,
     /// UI3n B3：sudo 完全授权模式（内存标志 + 零化密码槽；每次重启默认关闭）
     pub sudo: Arc<crate::sudo::SudoState>,
+    /// UI3o B2：人格多实例 base 目录（env YUWO_DATA_DIR；/api/personas* 端点据此操作 personas/）。
+    /// 注意：cfg.data_dir 已被 main 覆写为激活人格根（personas/<id>），本字段保留 env 层 base。
+    /// 测试构造 = 空串（面板人格端点仅在 main 启动路径使用）。
+    pub persona_base: String,
 }
 
 impl AppState {
@@ -135,6 +139,8 @@ impl AppState {
             log_dir: std::path::Path::new(&cfg.data_dir).join("logs"),
             // UI3n B3：sudo 槽每次进程启动全新（重启默认关闭；不读 kv 恢复开关）
             sudo: Arc::new(crate::sudo::SudoState::new()),
+            // UI3o B2：main.rs 启动时按 env 层 YUWO_DATA_DIR 覆写（测试构造保持空）
+            persona_base: String::new(),
         }
     }
 

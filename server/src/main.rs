@@ -5,6 +5,7 @@ mod config;
 mod gateway;
 mod logging;
 mod modules;
+mod persona;
 mod policies;
 mod state;
 mod stickers;
@@ -26,19 +27,29 @@ fn main() {
 
     let cfg = config::Config::from_env();
 
-    // UI-1 轮：先开配置仓库（kv 可指定日志目录），再初始化双层日志
-    let store = match store::ConfigRepo::open(&cfg.data_dir) {
+    // UI3o B2（§8.3）：在打开任何人格 DB 之前解析激活数据根（personas/active 指针 +
+    // §8.5 旧单实例布局零丢失迁移）。base = env 层 YUWO_DATA_DIR（./data）；
+    // 解析结果 root = <base>/personas/<active_id>，旧布局文件 move 入 default（回滚 = 删 personas/）。
+    let plan = persona::resolve_active(&cfg.data_dir);
+    for w in &plan.warnings {
+        // 日志尚未初始化（log_dir 依赖 store），迁移告警先走 stderr
+        eprintln!("persona: {w}");
+    }
+    let persona_root = plan.root.clone();
+
+    // UI-1 轮：先开激活人格的配置仓库（root 下 yuwo.db），再初始化双层日志
+    let store = match store::ConfigRepo::open(&persona_root) {
         Ok(r) => Arc::new(r),
         Err(e) => {
-            eprintln!("配置仓库打开失败（{}/yuwo.db）: {e}", cfg.data_dir);
+            eprintln!("配置仓库打开失败（{persona_root}/yuwo.db）: {e}");
             return;
         }
     };
-    let log_dir = resolve_log_dir(&store, &cfg.data_dir);
+    let log_dir = resolve_log_dir(&store, &persona_root);
     // 按天轮转文件层（stdout 零漂移）；WorkerGuard 必须持有至进程结束——
     // 顶层变量在整个 main（含 block_on）期间存活，提前 drop 会静默丢失尾段日志。
     let _log_guard = logging::init_with_file(&log_dir);
-    tracing::info!("yuwo-server 启动: {cfg:?}");
+    tracing::info!("yuwo-server 启动: 激活人格={} 数据根={persona_root}（base={}）", plan.active_id, cfg.data_dir);
 
     // UI-1 轮：YUWO_TOKIO_WORKERS 可配（1..=64；未设 = available_parallelism = 行为零漂移）
     let workers = std::env::var("YUWO_TOKIO_WORKERS")
@@ -56,7 +67,7 @@ fn main() {
         )
         .build()
         .expect("tokio runtime");
-    runtime.block_on(async_main(cfg, store));
+    runtime.block_on(async_main(cfg, store, plan));
 }
 
 /// UI-1 轮：日志目录解析——kv `log_dir`（铁律 16：无前缀 raw kv，get_raw 对称读取）
@@ -71,11 +82,16 @@ fn resolve_log_dir(store: &store::ConfigRepo, data_dir: &str) -> std::path::Path
     std::path::Path::new(data_dir).join("logs")
 }
 
-async fn async_main(env_cfg: config::Config, store: Arc<store::ConfigRepo>) {
+async fn async_main(env_cfg: config::Config, store: Arc<store::ConfigRepo>, plan: persona::PersonaPlan) {
     let stats = gateway::StatsHandle::new();
 
     // 生效配置（repo > env > 默认）
     let mut cfg = config::Config::effective(&store, &env_cfg);
+    // UI3o B2（§8.3）：激活人格根 = 全部文件类资源的单一来源（chatlog/policies/stickers/
+    // modules/dream_backup/mood_history 均自 cfg.data_dir 派生 → 改此一处即全对；kv 层
+    // 无 data_dir 概念，ConfigRepo 已按 root 下的 yuwo.db 打开）。env 层 data_dir（base）保留于
+    // env_cfg，日志/回滚语义不变。
+    cfg.data_dir = plan.root.clone();
     // LLM 绑定跨重启持久化：启动时按 providers.binding.llm 解析供应商覆盖 base/key/model（O-F2）
     chat::imagegen::apply_llm_binding(&mut cfg, &store);
     // 内置供应商 seeding：providers 为空时写入 builtin-edge-tts（幂等）
@@ -133,6 +149,8 @@ async fn async_main(env_cfg: config::Config, store: Arc<store::ConfigRepo>) {
     let state_log_dir = resolve_log_dir(&store, &cfg.data_dir);
     let mut state = state::AppState::new(cfg_for_state, stats.clone(), Arc::clone(&sessions), windows, chatlog, rest, Arc::clone(&store), Arc::clone(&policies), Arc::clone(&modules), Arc::clone(&stickers), Arc::clone(&memory), voice, bili, imagegen);
     state.log_dir = state_log_dir;
+    // UI3o B2：base = env 层 YUWO_DATA_DIR（cfg.data_dir 已覆写为激活人格根；/api/personas* 操作 base 下 personas/）
+    state.persona_base = env_cfg.data_dir.clone();
     let state = Arc::new(state);
 
     // hub 主循环

@@ -170,6 +170,39 @@ export function putPersona(content: string): Promise<{ ok: boolean }> {
   })
 }
 
+// UI3o B2：人格多实例（数据根物理隔离；切换 = 写激活指针 + 重启生效，§8.3）
+export interface PersonaItem {
+  id: string
+  active: boolean
+  has_db: boolean
+  modified?: number | null
+}
+export interface PersonaList {
+  active: string
+  base?: string
+  items: PersonaItem[]
+}
+export function getPersonas(): Promise<PersonaList> {
+  return request<PersonaList>('/personas')
+}
+export function createPersona(id: string, mode: 'fresh' | 'fork', forkFrom?: string): Promise<{ ok: boolean; id?: string; error?: string }> {
+  return request<{ ok: boolean; id?: string; error?: string }>('/personas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, mode, fork_from: forkFrom }),
+  })
+}
+export function activatePersona(id: string): Promise<{ ok: boolean; needs_restart?: boolean; error?: string }> {
+  return request<{ ok: boolean; needs_restart?: boolean; error?: string }>(`/personas/${encodeURIComponent(id)}/activate`, {
+    method: 'PUT',
+  })
+}
+export function deletePersona(id: string): Promise<{ ok: boolean; error?: string }> {
+  return request<{ ok: boolean; error?: string }>(`/personas/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+}
+
 export function getBoundary(): Promise<{ content: string }> {
   return request<{ content: string }>('/policy/boundary')
 }

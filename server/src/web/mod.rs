@@ -269,6 +269,10 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/tools/bush", get(list_bush).post(add_bush))
         .route("/api/tools/bush/{id}", axum::routing::delete(delete_bush))
         .route("/api/tools/log", get(tool_log))
+        // UI3o B2：人格多实例（数据根物理隔离；切换 = 写激活指针 + 既有重启端点生效，§8.3）
+        .route("/api/personas", get(list_personas).post(create_persona))
+        .route("/api/personas/{id}/activate", put(activate_persona))
+        .route("/api/personas/{id}", axum::routing::delete(delete_persona))
         // UI3n B3：sudo 完全授权模式（高危；§9 设计——内存开关 + 加密落盘密码 + 确认口令 + 完整审计）
         .route("/api/sudo", get(get_sudo).put(put_sudo))
         // BI 轮：B 站凭据托管与健康检查（脱敏；GET 永不回显 cookie）
@@ -1279,6 +1283,65 @@ async fn tool_log(
 ) -> Json<serde_json::Value> {
     let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).min(500);
     Json(serde_json::json!({ "items": state.store.tool_list_recent(limit) }))
+}
+
+/// UI3o B2（§8.3/§8.4）：人格多实例端点（操作 env 层 base 下 personas/；数据根物理隔离）。
+/// GET /api/personas → {active, base, items:[{id, active, has_db, modified}]}。
+async fn list_personas(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let base = state.persona_base.as_str();
+    if base.is_empty() {
+        return Json(serde_json::json!({ "ok": false, "error": "人格目录未初始化（测试构建）" }));
+    }
+    let (active, items) = crate::persona::list(base);
+    Json(serde_json::json!({ "active": active, "base": base, "items": items }))
+}
+
+/// POST /api/personas {id, mode:"fresh"|"fork", fork_from?} → 创建人格（不切激活；§8.1 C：fork = 整数据根复制）。
+async fn create_persona(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let base = state.persona_base.as_str();
+    if base.is_empty() {
+        return Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, "人格目录未初始化".into()));
+    }
+    let id = body["id"].as_str().unwrap_or("").trim().to_string();
+    let mode = body["mode"].as_str().unwrap_or("fresh");
+    let fork_from = body["fork_from"].as_str().map(|s| s.trim().to_string());
+    crate::persona::create(base, &id, mode, fork_from.as_deref())
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+}
+
+/// PUT /api/personas/{id}/activate → 写激活指针；**切换生效 = 随后调 POST /api/system/restart**
+/// （§8.3：既有重启端点先确认新进程存活再退旧进程；新进程按新指针重开数据根）。
+/// 响应 ok=true + needs_restart=true；面板收到后引导用户确认重启。
+async fn activate_persona(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let base = state.persona_base.as_str();
+    if base.is_empty() {
+        return Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, "人格目录未初始化".into()));
+    }
+    crate::persona::set_active(base, &id)
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+    tracing::warn!("激活人格已切换为 {id}（重启后生效）");
+    Ok(Json(serde_json::json!({ "ok": true, "needs_restart": true, "active": id })))
+}
+
+/// DELETE /api/personas/{id} → 删整数据根（激活中的人格拒删，§8.4 数据根=备份单元）。
+async fn delete_persona(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let base = state.persona_base.as_str();
+    if base.is_empty() {
+        return Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, "人格目录未初始化".into()));
+    }
+    crate::persona::remove(base, &id)
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// UI3n B3：GET /api/sudo → 提权状态（enabled 为内存标志，每次重启默认关闭；kv 仅存加密密码 blob）。
@@ -5926,6 +5989,63 @@ mod tests {
         assert_eq!(items[0]["target"], "ls -la /", "倒序最新在前");
         assert_eq!(items[0]["mode"], "sudo");
         assert_eq!(items[1]["mode"], "whitelist", "旧路径缺省 whitelist");
+    }
+
+    /// UI3o B2（§8.3/§8.4）：/api/personas* 端点——列表（激活标记）/ fresh/fork 创建 / 激活（needs_restart）/ 删除守卫（激活中拒删）。
+    /// 测试构建 persona_base 默认空 → 覆写为临时 base（与 main 启动路径同一 persona 模块）。
+    #[tokio::test]
+    async fn personas_endpoints_crud_and_activate() {
+        let mut state = test_state().await;
+        let pbase = std::env::temp_dir().join(format!("yuwo-personas-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pbase);
+        // serve 前 Arc 唯一 → get_mut 覆写 base（main 路径由 AppState 构造后赋值）
+        std::sync::Arc::get_mut(&mut state).unwrap().persona_base = pbase.to_string_lossy().to_string();
+        // 模拟 main 启动路径：resolve_active 建 personas/default + 写激活指针（list 本身不建目录）
+        crate::persona::resolve_active(&state.persona_base);
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        let g: serde_json::Value = client.get(format!("{base}/api/personas")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(g["active"], "default", "{g}");
+        let ids: Vec<String> = g["items"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect();
+        assert!(ids.contains(&"default".to_string()), "default 应已建: {ids:?}");
+        // fork 创建（来源 default）→ 成功
+        let r: serde_json::Value = client.post(format!("{base}/api/personas"))
+            .json(&serde_json::json!({ "id": "zoe", "mode": "fork", "fork_from": "default" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        // fresh 创建
+        let r: serde_json::Value = client.post(format!("{base}/api/personas"))
+            .json(&serde_json::json!({ "id": "bob", "mode": "fresh" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        // 非法 id → 400
+        let resp = client.post(format!("{base}/api/personas"))
+            .json(&serde_json::json!({ "id": "Bad Id", "mode": "fresh" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // 重复创建 → 400
+        let resp = client.post(format!("{base}/api/personas"))
+            .json(&serde_json::json!({ "id": "zoe", "mode": "fresh" }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // 激活 zoe（写指针，不重启）→ needs_restart=true
+        let r: serde_json::Value = client.put(format!("{base}/api/personas/zoe/activate"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["needs_restart"], true, "切换须重启生效（§8.3）");
+        let g: serde_json::Value = client.get(format!("{base}/api/personas")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(g["active"], "zoe");
+        // 删除激活中的人格 → 400（守卫）
+        let resp = client.delete(format!("{base}/api/personas/zoe")).send().await.unwrap();
+        assert_eq!(resp.status(), 400, "激活中不可删");
+        // 切回 default 再删 bob → 成功
+        let _: serde_json::Value = client.put(format!("{base}/api/personas/default/activate")).send().await.unwrap().json().await.unwrap();
+        let r: serde_json::Value = client.delete(format!("{base}/api/personas/bob")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        let g: serde_json::Value = client.get(format!("{base}/api/personas")).send().await.unwrap().json().await.unwrap();
+        let ids: Vec<String> = g["items"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect();
+        assert!(!ids.contains(&"bob".to_string()), "bob 应已删: {ids:?}");
+        let _ = std::fs::remove_dir_all(&pbase);
     }
 
     #[tokio::test]
