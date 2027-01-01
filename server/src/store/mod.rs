@@ -1850,6 +1850,21 @@ impl ConfigRepo {
             .map_err(|e| anyhow::anyhow!("kv 删除失败: {e}"))
     }
 
+    /// UI3p B4：无 cfg. 前缀的 raw kv 前缀扫描（草稿族 `tpl_draft.*`；kv 表量级 ~百行，
+    /// 全表读 + Rust 侧前缀过滤——简单且零 SQL 转义面）。
+    pub fn raw_scan(&self, prefix: &str) -> Vec<(String, String)> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let mut stmt = match conn.prepare("SELECT key, value FROM kv") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+        match rows {
+            Ok(rows) => rows.flatten().filter(|(k, _)| k.starts_with(prefix)).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     // ---------- UI-3e C1：会话别名（kv raw 家族 "chat_aliases"，与 cfg.* 隔离） ----------
 
     /// 读别名表（chat_id → {name, source}）。缺失/坏 JSON → 空表。

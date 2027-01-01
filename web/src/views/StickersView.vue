@@ -30,11 +30,13 @@ import {
   enqueueLabelQueue,
   enqueueLabelQueueMissing,
   getConfig,
+  getGifMode,
   getLabelPrompt,
   getLabelQueue,
   getStickers,
   importStickers,
   putConfig,
+  putGifMode,
   putLabelPrompt,
   putStickerDescription,
   retryFailedLabels,
@@ -503,12 +505,35 @@ async function resetPrompt() {
   }
 }
 
+// UI3p B6 §12.2：GIF 动图打标模式（compose 默认 3 帧拼图 / first 仅首帧 / skip 旧跳过语义）
+const gifMode = ref('compose')
+const gifModeOptions = ref<{ value: string; label: string }[]>([])
+const gifModeBusy = ref(false)
+async function loadGifMode() {
+  try {
+    const m = await getGifMode()
+    gifMode.value = m.mode
+    gifModeOptions.value = m.options
+  } catch { /* 端点不存在（旧后端）→ 保持默认 compose，不阻塞页面 */ }
+}
+async function saveGifMode(v: string) {
+  gifModeBusy.value = true
+  try {
+    const r = await putGifMode(v)
+    gifMode.value = r.mode
+    toast(`GIF 打标模式：${r.mode === 'compose' ? '拼图（默认）' : r.mode === 'first' ? '仅首帧' : '跳过'}`)
+  } catch { /* toast 已提示 */ } finally {
+    gifModeBusy.value = false
+  }
+}
+
 let pollTimer: ReturnType<typeof setInterval> | null = null
 onMounted(() => {
   load(true)
   loadCollectFlag()
   loadQueue()
   loadPrompt()
+  loadGifMode()
   refreshChats()
   pollTimer = setInterval(loadQueue, 10_000)
 })
@@ -608,6 +633,7 @@ onUnmounted(() => {
           <!-- 底行：使用 N · 来源会话名 + 右侧三 20px 图标按钮（打标/编辑/删除，均带 title） -->
           <div class="sticker-foot">
             <span class="st-info">
+              <span v-if="m.ext === 'gif'" class="st-gif-badge" title="GIF 动图">GIF</span>
               <span class="st-use">使用 {{ m.use_count }}</span>
               <span class="st-src" :title="m.chat_id">{{ m.chat_id === 'import' ? '导入' : chatName(m.chat_id) }}</span>
             </span>
@@ -758,6 +784,31 @@ onUnmounted(() => {
                 恢复默认
               </button>
               <span class="prompt-hint">默认：{{ promptDefault }}</span>
+            </div>
+          </div>
+
+          <!-- UI3p B6 §12.2：GIF 动图打标模式（拼图默认 / 仅首帧 / 跳过） -->
+          <div class="gif-mode-block">
+            <div class="prompt-head">
+              <span class="prompt-flag">GIF 动图打标 · {{ gifMode }}</span>
+            </div>
+            <div class="gif-mode-row">
+              <label v-for="o in gifModeOptions" :key="o.value" class="gif-mode-opt">
+                <input
+                  type="radio"
+                  name="gif-mode"
+                  :value="o.value"
+                  :checked="gifMode === o.value"
+                  :disabled="gifModeBusy"
+                  @change="saveGifMode(o.value)"
+                />
+                <span>{{ o.label }}</span>
+              </label>
+              <span v-if="gifModeBusy" class="prompt-hint">保存中…</span>
+            </div>
+            <div class="prompt-hint">
+              拼图 = 3 帧横向拼图一次视觉请求（动图表情推荐）；仅首帧 = 取第 1 帧；跳过 = 动图不入打标队列（旧语义）。
+              改动即时生效（worker 每次现读），已入队的 gif 行按新模式处理。
             </div>
           </div>
         </div>
@@ -920,6 +971,14 @@ onUnmounted(() => {
 }
 .st-info { min-width: 0; display: flex; align-items: center; gap: 5px; }
 .st-use { font-variant-numeric: tabular-nums; flex: none; }
+.st-gif-badge {
+  font: 600 10px/1 var(--font-mono);
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: var(--acc);
+  border: 1px solid var(--line2);
+  flex: none;
+}
 .st-src {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   max-width: 84px; opacity: 0.85;
@@ -1020,6 +1079,12 @@ onUnmounted(() => {
   background: var(--bg-glass); color: var(--text-1);
 }
 .prompt-block { margin-top: 6px; }
+/* UI3p B6 §12.2：GIF 打标模式块（与 prompt-block 同区样式） */
+.gif-mode-block { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.gif-mode-block .prompt-flag { font-family: var(--font-mono); }
+.gif-mode-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.gif-mode-opt { display: inline-flex; align-items: center; gap: 5px; font-size: var(--font-12); color: var(--text-2); cursor: pointer; }
+.gif-mode-opt input { accent-color: var(--acc); margin: 0; }
 .prompt-head { display: flex; justify-content: space-between; margin-bottom: 6px; }
 .prompt-flag { font-size: var(--font-12); color: var(--text-2); }
 .prompt-flag.modified { color: var(--acc); }

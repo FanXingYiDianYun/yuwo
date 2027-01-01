@@ -241,6 +241,8 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/stickers/label_queue/retry_failed", axum::routing::post(sticker_label_retry_failed))
         .route("/api/stickers/label_queue/{id}", axum::routing::delete(sticker_label_queue_delete))
         .route("/api/stickers/label_prompt", get(get_label_prompt).put(put_label_prompt))
+        // UI3p B6 §12.2：GIF 动图打标模式（compose 默认 3 帧拼图 / first 仅首帧 / skip 旧跳过语义）
+        .route("/api/stickers/gif_mode", get(get_gif_mode).put(put_gif_mode))
         .route("/api/stickers/{hash}/description", axum::routing::put(sticker_put_description))
         .route("/api/stickers/{hash}/describe", axum::routing::post(sticker_describe))
         .route("/api/memories", get(list_memories).post(add_memory))
@@ -286,6 +288,10 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         .route("/api/person/{id}", axum::routing::delete(delete_person))
         .route("/api/templates", get(list_templates))
         .route("/api/templates", axum::routing::put(put_template))
+        // UI3p B4 §10.2：预设文案一键生成（SSE 逐条草稿；草稿存 tpl_draft.* 不覆盖 tpl.*）
+        .route("/api/texts/generate", axum::routing::post(texts_generate))
+        .route("/api/texts/drafts", get(list_text_drafts))
+        .route("/api/texts/drafts/{key}", axum::routing::delete(delete_text_draft))
         // Z 轮：AI 娘人设系统（Schema/编译器/预设/重生成）
         .route("/api/persona_profile", get(get_persona_profile).put(put_persona_profile))
         .route("/api/persona_profile/preview", axum::routing::post(persona_profile_preview))
@@ -1489,6 +1495,164 @@ async fn put_template(
         .find(|i| i.key == key)
         .ok_or((axum::http::StatusCode::NOT_FOUND, "未知模板".into()))?;
     Ok(Json(item))
+}
+
+/// UI3p B4 §10.2：POST /api/texts/generate {keys?: [tpl.*]} → SSE 逐条生成草稿（默认全部 29 项）。
+/// 路线 = 当前对话路线（state.llm）；逐部件顺序调用（一件一请求）；可中断（客户端断连 → tx.send 失败 →
+/// 任务自行返回）；草稿写 kv raw `tpl_draft.*`（不写 tpl.*，采用前不覆盖现文案）；
+/// 事件：item{key,index,total,draft,valid,error?} → done{generated,invalid,errors,total}。
+/// 单飞（texts_gen_busy 旗标）：并发 → 409。草稿校验 = replies::draft_validate（长度/裸标记/未知占位符）。
+#[derive(serde::Deserialize)]
+struct TextsGenerateBody {
+    keys: Option<Vec<String>>,
+}
+
+async fn texts_generate(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(b): Json<TextsGenerateBody>,
+) -> Result<axum::response::sse::Sse<DebugSseStream>, (axum::http::StatusCode, Json<serde_json::Value>)> {
+    use axum::http::StatusCode;
+    // keys：缺省全部 29；显式则全须在注册表（未知 → 400）
+    let keys: Vec<String> = match &b.keys {
+        Some(ks) if !ks.is_empty() => {
+            for k in ks {
+                if crate::chat::replies::default_of(k).is_none() {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": format!("未知模板 {k}") })),
+                    ));
+                }
+            }
+            ks.clone()
+        }
+        _ => crate::chat::replies::all_keys().into_iter().map(|s| s.to_string()).collect(),
+    };
+    let llm = match state.llm.read().await.clone() {
+        Some(l) => l,
+        None => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "LLM 未配置" })),
+            ))
+        }
+    };
+    // 单飞：与调试对话台同构（swap 置位；BusyGuard Drop 复位）
+    use std::sync::atomic::Ordering;
+    if state.texts_gen_busy.swap(true, Ordering::SeqCst) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "已有文案生成进行中" })),
+        ));
+    }
+    let state2 = std::sync::Arc::clone(&state);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<axum::response::sse::Event, std::convert::Infallible>>();
+    tokio::spawn(async move {
+        let busy_guard = BusyGuard(&state2.texts_gen_busy);
+        run_texts_generate(&state2, &llm, &keys, &tx).await;
+        drop(busy_guard);
+    });
+    use futures_util::StreamExt;
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
+    .boxed();
+    Ok(axum::response::sse::Sse::new(stream))
+}
+
+/// 文案生成管线（§10.2）：当前人格摘要（前 600 字）+ 记忆前 8 条 + 槽位说明 → 当前对话 LLM →
+/// 出站清洗 → draft_validate → 写 `tpl_draft.<key>`（合法时）→ item 事件。逐条容错（失败续下一条）。
+async fn run_texts_generate(
+    state: &std::sync::Arc<AppState>,
+    llm: &std::sync::Arc<crate::chat::llm::LlmClient>,
+    keys: &[String],
+    tx: &tokio::sync::mpsc::UnboundedSender<Result<axum::response::sse::Event, std::convert::Infallible>>,
+) {
+    use axum::response::sse::Event;
+    use crate::chat::llm::ChatTurn;
+    let ev = |name: &str, data: String| -> Result<Event, std::convert::Infallible> {
+        Ok(Event::default().event(name).data(data))
+    };
+    let total = keys.len();
+    let persona = state.policies.read_persona();
+    let (_, mems) = state.store.memory_search(None, None, 8, 0);
+    let mem_texts: Vec<String> = mems.iter().map(|m| m.content.clone()).collect();
+    let cfg = state.cfg.read().await.clone();
+    let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
+    let (mut ok_n, mut bad_n, mut err_n) = (0usize, 0usize, 0usize);
+    for (i, key) in keys.iter().enumerate() {
+        let (system, user) = crate::chat::replies::gen_messages(key, &persona, &mem_texts);
+        let messages = [
+            ChatTurn { role: "system", content: system },
+            ChatTurn { role: "user", content: user },
+        ];
+        match llm.complete(&messages).await {
+            Ok(raw) => {
+                let cleaned = state.policies.read_cleaning().apply(&raw, &secrets);
+                let draft = cleaned.trim().to_string();
+                match crate::chat::replies::draft_validate(&draft) {
+                    Ok(valid) => {
+                        let _ = state.store.set_raw(&format!("tpl_draft.{key}"), &valid);
+                        ok_n += 1;
+                        let payload = serde_json::json!({
+                            "key": key, "index": i, "total": total, "draft": valid, "valid": true
+                        })
+                        .to_string();
+                        if tx.send(ev("item", payload)).is_err() {
+                            return; // 客户端断连 → 中断（可中断语义）
+                        }
+                    }
+                    Err(e) => {
+                        bad_n += 1;
+                        let payload = serde_json::json!({
+                            "key": key, "index": i, "total": total, "draft": draft, "valid": false, "error": e
+                        })
+                        .to_string();
+                        if tx.send(ev("item", payload)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                err_n += 1;
+                let payload = serde_json::json!({
+                    "key": key, "index": i, "total": total, "error": e.to_string()
+                })
+                .to_string();
+                if tx.send(ev("item", payload)).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    let payload = serde_json::json!({
+        "generated": ok_n, "invalid": bad_n, "errors": err_n, "total": total
+    })
+    .to_string();
+    let _ = tx.send(ev("done", payload));
+}
+
+/// UI3p B4：GET /api/texts/drafts → {items:[{key, draft}]}（kv raw `tpl_draft.*` 前缀扫描）。
+async fn list_text_drafts(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let items: Vec<serde_json::Value> = state
+        .store
+        .raw_scan("tpl_draft.")
+        .into_iter()
+        .map(|(k, v)| serde_json::json!({ "key": k.trim_start_matches("tpl_draft."), "draft": v }))
+        .collect();
+    Json(serde_json::json!({ "items": items }))
+}
+
+/// UI3p B4：DELETE /api/texts/drafts/{key} → 删单条草稿。
+async fn delete_text_draft(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(key): axum::extract::Path<String>,
+) -> Json<serde_json::Value> {
+    if crate::chat::replies::default_of(&key).is_none() {
+        return Json(serde_json::json!({ "ok": false, "error": format!("未知模板 {key}") }));
+    }
+    let _ = state.store.delete_raw(&format!("tpl_draft.{key}"));
+    Json(serde_json::json!({ "ok": true }))
 }
 
 // ---------- Z 轮：AI 娘人设系统（Schema v2 / Big Five 编译器 / 预设 / 重生成） ----------
@@ -2990,13 +3154,17 @@ async fn sticker_label_queue_post(
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     let now = crate::chat::memory::now_secs();
-    // 模式 2：missing=true → 全部未标注入队（cap 500，防误触发全库天量账单；§2 过滤 gif 动图——
-    // 动图自动打标必跳过，入队徒增队列噪音，手动编辑描述路径不受影响）
+    // 模式 2：missing=true → 全部未标注入队（cap 500，防误触发全库天量账单；§2 旧语义过滤 gif——
+    // UI3p B6：仅 skip 模式才过滤 gif（compose/first 模式 gif 抽帧入队可打标）
+    let gif_mode = crate::chat::labeler::effective_gif_mode(&state.store);
     if body["missing"].as_bool() == Some(true) {
         let (_, all) = state.store.sticker_list(i64::MAX as usize, 0);
         let hashes: Vec<String> = all
             .iter()
-            .filter(|m| m.description.trim().is_empty() && m.ext != "gif")
+            .filter(|m| {
+                m.description.trim().is_empty()
+                    && (m.ext != "gif" || gif_mode != "skip")
+            })
             .take(500)
             .map(|m| m.content_hash.clone())
             .collect();
@@ -3105,6 +3273,47 @@ async fn put_label_prompt(
     let modified = !stored.trim().is_empty();
     let prompt = if stored.trim().is_empty() { crate::chat::vision::DEFAULT_LABEL_PROMPT.to_string() } else { stored };
     Ok(Json(serde_json::json!({ "prompt": prompt, "default": crate::chat::vision::DEFAULT_LABEL_PROMPT, "modified": modified })))
+}
+
+/// UI3p B6 §12.2：GET /api/stickers/gif_mode → {mode, options, default}。
+/// mode = 生效值（compose/first/skip；kv 空/未知 → compose，effective_gif_mode 单一来源）。
+async fn get_gif_mode(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let mode = crate::chat::labeler::effective_gif_mode(&state.store);
+    Json(serde_json::json!({
+        "mode": mode,
+        "default": "compose",
+        "options": [
+            { "value": "compose", "label": "拼图（默认：3 帧横向拼图一次视觉请求）" },
+            { "value": "first", "label": "仅首帧（取第 1 帧打标）" },
+            { "value": "skip", "label": "跳过（旧语义：动图不自动打标）" },
+        ]
+    }))
+}
+
+/// UI3p B6 §12.2：PUT /api/stickers/gif_mode {mode} → 校验（compose/first/skip 三选一）写 kv；
+/// 空 = 重置默认（删 kv → compose）。即时生效（worker/describe 每次现读，改动不需重启）。
+async fn put_gif_mode(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    use crate::chat::labeler::GIF_MODE_KEY;
+    let raw = body["mode"].as_str().unwrap_or("").trim().to_string();
+    match raw.as_str() {
+        "" => {
+            let _ = state.store.delete(GIF_MODE_KEY);
+        }
+        "compose" | "first" | "skip" => {
+            let _ = state.store.set(GIF_MODE_KEY, &raw);
+        }
+        other => {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                format!("mode 仅支持 compose/first/skip（收到 {other}）"),
+            ))
+        }
+    }
+    let mode = crate::chat::labeler::effective_gif_mode(&state.store);
+    Ok(Json(serde_json::json!({ "ok": true, "mode": mode })))
 }
 
 /// GET /api/stickers/{hash}/raw：图片字节。
@@ -4761,6 +4970,63 @@ mod tests {
         assert!(cfg.get("templates").is_none() && cfg.get("tpl.help").is_none(), "模板键不得混入 config 视图");
     }
 
+    /// UI3p B4 §10.2：/api/texts/generate SSE 端到端——
+    /// ① 未配 LLM → 400；未知 key → 400；② 指定 2 个 key → SSE 2 条 item 事件 + done；
+    /// ③ 草稿落 tpl_draft.*（不覆盖 tpl.* 生效值）；④ drafts GET 列出 + DELETE 单删；⑤ 单飞 409。
+    #[tokio::test]
+    async fn texts_generate_sse_drafts_and_guards() {
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // ① 未配 LLM（test_state 默认可能已配 → 显式置 None）→ 400
+        *state.llm.write().await = None;
+        let resp = client.post(format!("{base}/api/texts/generate"))
+            .json(&serde_json::json!({ "keys": ["tpl.ping"] }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "LLM 未配置应 400");
+        // 绑 mock LLM
+        let (llm_base, seen) = spawn_llm_mock("主人你好呀，今天也要开心～").await;
+        bind_llm(&state, &llm_base).await;
+        // 未知 key → 400
+        let resp = client.post(format!("{base}/api/texts/generate"))
+            .json(&serde_json::json!({ "keys": ["tpl.nope"] }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "未知 key 应 400");
+        // ② 2 key 生成：读全量 SSE 文本
+        let body = client.post(format!("{base}/api/texts/generate"))
+            .json(&serde_json::json!({ "keys": ["tpl.ping", "tpl.remember.ok"] }))
+            .send().await.unwrap().text().await.unwrap();
+        let items = body.matches("event: item").count();
+        assert_eq!(items, 2, "恰 2 条 item 事件: {body}");
+        assert!(body.contains("event: done"), "含 done 事件: {body}");
+        assert!(body.contains("\"key\":\"tpl.ping\""), "item 含 key: {body}");
+        assert!(body.contains("主人你好呀"), "item 含草稿正文: {body}");
+        assert!(body.contains("\"valid\":true"), "合法草稿 valid=true: {body}");
+        let calls = seen.lock().unwrap().len();
+        assert_eq!(calls, 2, "逐条一请求（2 key = 2 次 LLM）");
+        // ③ 草稿存 tpl_draft.*；生效值未被覆盖
+        let draft = state.store.get_raw("tpl_draft.tpl.ping").unwrap();
+        assert!(draft.contains("主人你好呀"), "草稿落 kv: {draft}");
+        assert_eq!(state.store.get_raw("tpl.ping"), None, "tpl.ping 生效值未被覆盖（原样默认）");
+        let t: serde_json::Value = reqwest::get(format!("{base}/api/templates")).await.unwrap().json().await.unwrap();
+        let ping = t["items"].as_array().unwrap().iter().find(|x| x["key"] == "tpl.ping").unwrap();
+        assert_eq!(ping["value"], "pong", "模板列表仍为默认值");
+        // ④ drafts GET 列出 2 项；DELETE 单删
+        let d: serde_json::Value = reqwest::get(format!("{base}/api/texts/drafts")).await.unwrap().json().await.unwrap();
+        assert_eq!(d["items"].as_array().unwrap().len(), 2, "2 条草稿");
+        let del: serde_json::Value = client.delete(format!("{base}/api/texts/drafts/tpl.ping")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(del["ok"], true);
+        let d: serde_json::Value = reqwest::get(format!("{base}/api/texts/drafts")).await.unwrap().json().await.unwrap();
+        assert_eq!(d["items"].as_array().unwrap().len(), 1, "删 1 剩 1");
+        // ⑤ 单飞：占用中 → 409
+        state.texts_gen_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        let resp = client.post(format!("{base}/api/texts/generate"))
+            .json(&serde_json::json!({ "keys": ["tpl.ping"] }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 409, "单飞并发应 409");
+        state.texts_gen_busy.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     #[tokio::test]
     async fn providers_save_desensitize_and_keep_key() {
         // O-F3：脱敏回显（has_api_key、无明文）；api_key 留空 = 保留原值；builtin 不可删改；空 id/name → 400
@@ -5070,6 +5336,8 @@ mod tests {
         let h2 = "b".repeat(64);
         seed_sticker(&state, &h1, "png", b"imgA").await;
         seed_sticker(&state, &h2, "gif", b"imgB").await;
+        // UI3p B6：本测试验「gif 单张拒绝（skip 语义）」→ 显式设 skip（默认 compose 会抽帧）
+        state.store.set("sticker_gif_label_mode", "skip").unwrap();
         // 双空格 + 目录投毒标记 → 消毒后应为 "猫咪 卖萌1结尾"（压缩空格、剥离标记）
         let (vbase, seen) = spawn_vision_mock("猫咪  卖萌[[表情:1]]结尾").await;
         let state = Arc::clone(&state);
@@ -5263,6 +5531,8 @@ mod tests {
         let h2 = "b".repeat(64);
         seed_sticker(&state, &h1, "png", b"imgA").await;
         seed_sticker(&state, &h2, "gif", b"imgB").await;
+        // UI3p B6：本测试验「gif 行 worker 置 skipped」→ 显式设 skip（默认 compose 会抽帧打标）
+        state.store.set("sticker_gif_label_mode", "skip").unwrap();
         let (vbase, _seen) = spawn_vision_mock("描述甲").await;
         bind_vision(&state, &vbase, "pvis");
         let (q, s) = state.store.label_enqueue_many(&[h1.clone(), h2.clone()], crate::chat::memory::now_secs());
@@ -5405,6 +5675,8 @@ mod tests {
         // 绑定 vision 并起 mock：若 worker 误对 gif 发起调用，mock 计数将 >0
         let (vbase, seen) = spawn_vision_mock("不应被调用").await;
         bind_vision(&state, &vbase, "pvis");
+        // UI3p B6：默认 gif 模式已改 compose（抽帧打标）；本测试验「skip 语义」→ 显式设 skip
+        state.store.set("sticker_gif_label_mode", "skip").unwrap();
         // import 最小 GIF（ext 白名单含 gif）→ 入库
         let b64 = base64::engine::general_purpose::STANDARD.encode(TINY_GIF);
         let r: serde_json::Value = client
@@ -5643,6 +5915,89 @@ mod tests {
             .json(&serde_json::json!({ "prompt": "  " })).send().await.unwrap().json().await.unwrap();
         assert_eq!(p["modified"], false);
         assert_eq!(p["prompt"], p["default"], "重置后应回默认");
+    }
+
+    /// UI3p B6 §12.2：gif_mode 端点三态（GET 回显 + PUT compose/first/skip + 空重置 + 非法 400）。
+    #[tokio::test]
+    async fn stickers_gif_mode_endpoint() {
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // GET 默认 compose（kv 空 → effective 回落）
+        let g: serde_json::Value = client.get(format!("{base}/api/stickers/gif_mode")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(g["mode"], "compose");
+        assert_eq!(g["options"].as_array().unwrap().len(), 3, "三选项");
+        // PUT first → 生效
+        let r: serde_json::Value = client.put(format!("{base}/api/stickers/gif_mode"))
+            .json(&serde_json::json!({ "mode": "first" })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["mode"], "first");
+        let g: serde_json::Value = client.get(format!("{base}/api/stickers/gif_mode")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(g["mode"], "first");
+        // PUT skip → 生效
+        let r: serde_json::Value = client.put(format!("{base}/api/stickers/gif_mode"))
+            .json(&serde_json::json!({ "mode": "skip" })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["mode"], "skip");
+        // 非法 → 400（原值不动）
+        let resp = client.put(format!("{base}/api/stickers/gif_mode"))
+            .json(&serde_json::json!({ "mode": "bogus" })).send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        let g: serde_json::Value = client.get(format!("{base}/api/stickers/gif_mode")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(g["mode"], "skip", "非法不覆盖原值");
+        // 空 = 重置 → 回 compose
+        let r: serde_json::Value = client.put(format!("{base}/api/stickers/gif_mode"))
+            .json(&serde_json::json!({ "mode": "" })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["mode"], "compose");
+    }
+
+    /// UI3p B6 §12.2/§12.3：compose 模式 end-to-end——gif 抽帧拼图送 vision（mock 收 1 次请求，
+    /// data URI = image/jpg + note 项注明帧序），描述写库；skip 模式同路径 0 vision 调用。
+    #[tokio::test]
+    async fn gif_compose_mode_end_to_end() {
+        let state = test_state().await;
+        let h = "b".repeat(64);
+        // 3 帧 GIF（GifEncoder 构造合法字节）
+        let gif = {
+            let mut buf: Vec<u8> = Vec::new();
+            {
+                let mut enc = image::codecs::gif::GifEncoder::new(&mut buf);
+                let _ = enc.set_repeat(image::codecs::gif::Repeat::Infinite);
+                for px in [[250u8, 0, 0, 255], [0, 250, 0, 255], [0, 0, 250, 255]] {
+                    let mut img = image::RgbaImage::new(2, 2);
+                    for p in img.pixels_mut() {
+                        *p = image::Rgba::from(px);
+                    }
+                    let _ = enc.encode_frame(image::Frame::new(img));
+                }
+            }
+            buf
+        };
+        seed_sticker(&state, &h, "gif", &gif).await;
+        let (vbase, seen) = spawn_vision_mock("动图三帧").await;
+        bind_vision(&state, &vbase, "pvis");
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // compose（默认）：单张 describe → 抽帧拼图 1 次 vision（note 项 + jpg data URI）
+        let r: serde_json::Value = client.post(format!("{base}/api/stickers/{h}/describe"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["description"], "动图三帧", "描述写库");
+        {
+            let bodies = seen.lock().unwrap();
+            assert_eq!(bodies.len(), 1, "compose 模式 1 次 vision 调用");
+            let content = bodies[0]["messages"][1]["content"].as_array().unwrap();
+            let note = content.iter().find(|x| x["type"] == "text" && x["text"].as_str().unwrap().contains("拼图")).unwrap();
+            assert!(note["text"].as_str().unwrap().contains("GIF"), "note 应注明 GIF 帧序");
+            let img = content.iter().find(|x| x["type"] == "image_url").unwrap();
+            assert!(img["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpg;base64,"), "拼图编码为 JPEG");
+        }
+        // 切 skip：同 hash 再 describe → 400 旧文案 + vision 计数不涨（worker 路径入队即 skipped 语义同源）
+        state.store.set("sticker_gif_label_mode", "skip").unwrap();
+        let resp = client.post(format!("{base}/api/stickers/{h}/describe")).send().await.unwrap();
+        assert_eq!(resp.status(), 400, "skip 模式 gif 单张拒绝");
+        let t = resp.text().await.unwrap();
+        assert_eq!(t, "动图暂不支持自动打标");
+        assert_eq!(seen.lock().unwrap().len(), 1, "skip 模式 0 次 vision 调用");
     }
 
     // ---------- V 轮：TTS 绑定/探测 + 自动入队 + config 三字段 + 永不放弃 ----------

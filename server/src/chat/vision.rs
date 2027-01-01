@@ -73,12 +73,14 @@ pub fn is_rate_limited(err: &str) -> bool {
 /// [text 指令, image_url(data URI)]；60s 超时；响应取 choices[0].message.content。
 /// image_b64 为裸 base64（不带 data: 前缀），ext 小写（png/jpg/gif/webp）。
 /// system_prompt 为打标系统提示词（默认 DEFAULT_LABEL_PROMPT，面板可自定义）。
+/// note：GIF 抽帧时注明帧序（「这是 GIF 动图的 N 帧拼图…」）；非 GIF 传 "" = user 文本逐字「描述这张表情包。」零漂移。
 pub async fn describe_image(
     http: &reqwest::Client,
     ep: &VisionEndpoint,
     image_b64: &str,
     ext: &str,
     system_prompt: &str,
+    note: &str,
 ) -> Result<String, VisionError> {
     let base = ep.base_url.trim_end_matches('/');
     // base 以 /v1 结尾直拼，否则补 /v1（与 LlmClient 同约定）
@@ -94,10 +96,7 @@ pub async fn describe_image(
             { "role": "system", "content": system_prompt },
             {
                 "role": "user",
-                "content": [
-                    { "type": "text", "text": "描述这张表情包。" },
-                    { "type": "image_url", "image_url": { "url": format!("data:image/{ext};base64,{image_b64}") } }
-                ]
+                "content": user_content(ext, image_b64, note)
             }
         ]
     });
@@ -122,6 +121,22 @@ pub async fn describe_image(
         .as_str()
         .ok_or_else(|| VisionError("响应缺少 choices[0].message.content".into()))?;
     Ok(content.to_string())
+}
+
+/// user content 数组（UI3p B6：note 非空时插入一个 text 项注明帧序；note 空 = 原 2 项逐字零漂移）。
+fn user_content(ext: &str, image_b64: &str, note: &str) -> serde_json::Value {
+    if note.is_empty() {
+        serde_json::json!([
+            { "type": "text", "text": "描述这张表情包。" },
+            { "type": "image_url", "image_url": { "url": format!("data:image/{ext};base64,{image_b64}") } }
+        ])
+    } else {
+        serde_json::json!([
+            { "type": "text", "text": "描述这张表情包。" },
+            { "type": "text", "text": note },
+            { "type": "image_url", "image_url": { "url": format!("data:image/{ext};base64,{image_b64}") } }
+        ])
+    }
 }
 
 fn truncate(s: &str, n: usize) -> String {

@@ -186,6 +186,77 @@ impl CommandTexts {
     }
 }
 
+/// UI3p B4 §10.2：草稿校验（纯函数，单一来源——SSE 端点与测试共用）。
+/// 规则：长度 1..=500（与 `set` 同口径）；禁 `[[`/`]]`/`|||`（出站格式标记，policies/cleaning 同语义）；
+/// 未知占位符 `{foo}` 拒（仅 {count}/{minutes} 注册）；控制符（\x00-\x08）拒（换行保留）。
+pub fn draft_validate(draft: &str) -> Result<String, String> {
+    let trimmed = draft.trim();
+    if trimmed.is_empty() {
+        return Err("草稿为空".into());
+    }
+    if trimmed.chars().count() > 500 {
+        return Err("草稿超 500 字（需 1~500）".into());
+    }
+    for marker in ["[[", "]]", "|||"] {
+        if trimmed.contains(marker) {
+            return Err(format!("含裸出站标记 {marker}（不得裸露）"));
+        }
+    }
+    if trimmed.chars().any(|c| (c as u32) < 9) {
+        return Err("含控制符（禁止 \\x00-\\x08）".into());
+    }
+    // 未知占位符：{name} 中 name ∉ {count, minutes} → 拒（防 LLM 幻觉占位符进模板后 render 不生效）
+    let allowed: &[&str] = &["count", "minutes"];
+    let s = trimmed;
+    let mut i = 0usize;
+    while let Some(pos) = s[i..].find('{') {
+        let abs = i + pos;
+        if let Some(end) = s[abs..].find('}') {
+            let name = &s[abs + 1..abs + end];
+            if !allowed.contains(&name) {
+                return Err(format!("未知占位符 {{{name}}}（仅 {{count}}/{{minutes}}）"));
+            }
+            i = abs + end + 1;
+        } else {
+            return Err("未闭合的 { 占位符".into());
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// UI3p B4 §10.2：单部件生成消息（system + user）——当前人格摘要（前 600 字）+ 记忆前 8 条
+/// + 该槽位 label/默认值/约束（长度、可用占位符、禁标记、不自称 AI）。纯函数可测。
+pub fn gen_messages(
+    key: &str,
+    persona: &str,
+    memories: &[String],
+) -> (String, String) {
+    let label: String = label_of(key).unwrap_or(key).to_string();
+    let default: String = default_of(key).unwrap_or("").to_string();
+    let persona_clip: String = persona.chars().take(600).collect();
+    let mem_block: String = if memories.is_empty() {
+        String::new()
+    } else {
+        format!("近期记忆（口吻参考）：\n{}", memories.iter().map(|m| format!("- {m}")).collect::<Vec<_>>().join("\n"))
+    };
+    let system = "你是 yuwo 的文案写手。下面是当前人格摘要 + 记忆条目 + 该文案槽位的用途与约束。只输出文案正文，不要解释、不要引号包裹、不要任何前缀。语言风格贴合人格，不自称 AI。".to_string();
+    let mut user = String::from("【人格摘要】\n");
+    user.push_str(&persona_clip);
+    if !mem_block.is_empty() {
+        user.push_str("\n\n");
+        user.push_str(&mem_block);
+    }
+    user.push_str(&format!("\n\n【槽位】{key}（{label}）\n"));
+    if !default.is_empty() {
+        user.push_str(&format!("【默认值（供对照，勿照抄）】{default}\n"));
+    }
+    let constraint = "【约束】1~500 字；仅可用占位符 {count}/{minutes}；不得含 [[ ]] 双括号或 ||| 或 {其他} 未注册占位符；本槽位使用场景 = ".to_string();
+    user.push_str(&constraint);
+    user.push_str(&label);
+    user.push_str("。只写正文。");
+    (system, user)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +328,48 @@ mod tests {
         set(&repo, "tpl.remember.ok", "  ").unwrap();
         assert_eq!(effective(&repo, "tpl.remember.ok"), "已记住");
         assert!(repo.get_raw("tpl.remember.ok").is_none());
+    }
+
+    /// UI3p B4 §10.2：草稿校验矩阵（长度/裸标记/控制符/未知占位符/合法占位符）。
+    #[test]
+    fn draft_validate_matrix() {
+        // 合法
+        assert_eq!(draft_validate("  你好呀  ").unwrap(), "你好呀", "trim 后合法");
+        assert_eq!(draft_validate("共 {count} 张").unwrap(), "共 {count} 张", "注册占位符放行");
+        assert_eq!(draft_validate("禁言 {minutes} 分钟").unwrap(), "禁言 {minutes} 分钟");
+        assert!(draft_validate(&"字".repeat(500)).is_ok(), "500 字边界");
+        // 空 / 超长
+        assert!(draft_validate("").is_err(), "空");
+        assert!(draft_validate("   ").is_err(), "纯空白");
+        assert!(draft_validate(&"字".repeat(501)).is_err(), "501 超长");
+        // 裸出站标记
+        assert!(draft_validate("hi [[bash:x]]").is_err(), "[[ 拒");
+        assert!(draft_validate("hi ]] there").is_err(), "]] 拒");
+        assert!(draft_validate("a ||| b").is_err(), "||| 拒");
+        // 控制符
+        assert!(draft_validate("a\x01b").is_err(), "\\x01 拒");
+        assert!(draft_validate("a\nb").is_ok(), "换行允许");
+        // 未知 / 未闭合占位符
+        assert!(draft_validate("共 {foo} 张").is_err(), "未知占位符拒");
+        assert!(draft_validate("未闭合 {count").is_err(), "未闭合左花括号拒");
+    }
+
+    /// UI3p B4 §10.2：提示词含人格摘要（前 600 字截断）、记忆、槽位 label/默认值/约束。
+    #[test]
+    fn gen_messages_shape() {
+        let persona = format!("{}TAIL", "人".repeat(700));
+        let mems = vec!["喜欢猫".to_string(), "住在海边".to_string()];
+        let (system, user) = gen_messages("tpl.ping", &persona, &mems);
+        assert!(system.contains("文案写手"), "system 角色说明");
+        assert!(user.contains("人格摘要"), "含人格段");
+        assert!(!user.contains("TAIL"), "人格截断前 600 字");
+        assert!(user.contains("- 喜欢猫") && user.contains("- 住在海边"), "记忆条目注入");
+        assert!(user.contains("tpl.ping"), "槽位 key");
+        assert!(user.contains("pong"), "默认值供对照");
+        assert!(user.contains("{count}"), "约束含占位符说明");
+        // 无记忆时不出现记忆段
+        let (_, user2) = gen_messages("tpl.help", "P", &[]);
+        assert!(!user2.contains("近期记忆"), "空记忆无段");
     }
 
     #[test]

@@ -28,6 +28,19 @@ pub fn effective_label_prompt(store: &ConfigRepo) -> String {
     }
 }
 
+/// UI3p B6（§12.2）：GIF 动图打标模式 kv（与 sticker_label_prompt 同 cfg. 前缀族，面板现读即时生效）。
+/// 合法值：compose（默认，3 帧拼图）/ first（仅首帧）/ skip（旧语义：入队即终态 skipped，0 视觉调用）；
+/// 空/未知值回落 compose（不静默降级到 skip——默认行为 = 能动就打）。
+pub const GIF_MODE_KEY: &str = "sticker_gif_label_mode";
+
+pub fn effective_gif_mode(store: &ConfigRepo) -> &'static str {
+    match store.get(GIF_MODE_KEY).as_deref().map(str::trim) {
+        Some("first") => "first",
+        Some("skip") => "skip",
+        _ => "compose",
+    }
+}
+
 /// 单张表情打标（读文件 → vision 端点裁决（binding 现读现裁决，不写 cfg）→ 多模态调用 →
 /// 消毒 → 写库）。未绑定视觉模型 → 明确引导错误（严禁静默回落非视觉模型硬试）；
 /// vision 失败 → Err((500, 错误串))（含 HTTP 状态，如 "HTTP 429: ..."）。worker 与 web 同步端点共用单一来源。
@@ -40,18 +53,40 @@ pub async fn describe_one_sticker(
         .store
         .sticker_get(hash)
         .ok_or((axum::http::StatusCode::NOT_FOUND, "表情不存在".into()))?;
-    // §2：GIF 动图不送视觉模型（同步单张端点兜底；worker 路径因队列 skipped 终态天然不可达）
-    if meta.ext == "gif" {
-        return Err((
-            axum::http::StatusCode::BAD_REQUEST,
-            GIF_SKIP_REASON.to_string(),
-        ));
-    }
-    let data_dir = state.cfg.read().await.data_dir.clone();
-    let p = std::path::Path::new(&data_dir)
-        .join("stickers")
-        .join(format!("{}.{}", meta.content_hash, meta.ext));
-    let bytes = std::fs::read(&p).map_err(|_| (axum::http::StatusCode::NOT_FOUND, "表情文件缺失".into()))?;
+    // UI3p B6（§12.2）：GIF 动图按模式分流——skip = 旧语义（不送视觉，400 原文案）；
+    // compose/first = 抽帧编码（3 帧拼图 / 仅首帧，各帧 ≤448px）→ 送 vision（note 注明帧序）。
+    // 非 gif：note 空串 → 请求体逐字零漂移（§12.2）。
+    let (img_bytes, img_ext, note): (Vec<u8>, String, String) = if meta.ext == "gif" {
+        let mode = effective_gif_mode(&state.store);
+        if mode == "skip" {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                GIF_SKIP_REASON.to_string(),
+            ));
+        }
+        let data_dir = state.cfg.read().await.data_dir.clone();
+        let p = std::path::Path::new(&data_dir)
+            .join("stickers")
+            .join(format!("{}.{}", meta.content_hash, "gif"));
+        let bytes =
+            std::fs::read(&p).map_err(|_| (axum::http::StatusCode::NOT_FOUND, "表情文件缺失".into()))?;
+        let probe = if mode == "first" {
+            crate::chat::gifframe::first_gif_frame(&bytes)
+        } else {
+            crate::chat::gifframe::compose_gif_frames(&bytes)
+        }
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))?;
+        let (b, ext, n) = probe.parts();
+        (b.to_vec(), ext.to_string(), n.to_string())
+    } else {
+        let data_dir = state.cfg.read().await.data_dir.clone();
+        let p = std::path::Path::new(&data_dir)
+            .join("stickers")
+            .join(format!("{}.{}", meta.content_hash, meta.ext));
+        let bytes =
+            std::fs::read(&p).map_err(|_| (axum::http::StatusCode::NOT_FOUND, "表情文件缺失".into()))?;
+        (bytes, meta.ext.to_string(), String::new())
+    };
     // vision 端点裁决：binding 未配置 → 明确引导 400；已绑定但供应商被删（未命中）→ resolve 回落 llm（显式设计）
     let cfg = state.cfg.read().await.clone();
     let providers = state.store.providers_get();
@@ -61,13 +96,13 @@ pub async fn describe_one_sticker(
     }
     let binding_model = state.store.get("providers.binding.vision_model").unwrap_or_default();
     let ep = crate::chat::vision::resolve_vision_endpoint(&cfg, &providers, Some(binding.as_str()), &binding_model);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&img_bytes);
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .expect("vision client");
     let prompt = effective_label_prompt(&state.store);
-    let raw = crate::chat::vision::describe_image(&http, &ep, &b64, &meta.ext, &prompt)
+    let raw = crate::chat::vision::describe_image(&http, &ep, &b64, &img_ext, &prompt, &note)
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let desc = crate::chat::vision::sanitize_description(&raw);
@@ -81,14 +116,16 @@ pub async fn describe_one_sticker(
 /// GIF 动图跳过原因（§2 逐字文案；队列行 error 列与 skip_stats 计数同源）。
 pub const GIF_SKIP_REASON: &str = "动图暂不支持自动打标";
 
-/// 入队即跳过（GIF §2）：ext 为 gif 的表情不消耗打标配额——插 pending 行后立即置终态
-/// skipped（error = GIF_SKIP_REASON），worker 永不取它（label_pop_next 只认 pending）；
-/// 不发起 vision 调用、不计失败。非 gif → 普通入队；幂等（已 skipped/pending 的 gif 不重复插行）。
+/// 入队（GIF §2 → UI3p B6 §12.2 模式化）：
+/// - 非 gif → 普通入队；
+/// - gif + 模式 skip → 插 pending 行后立即置终态 skipped（error = GIF_SKIP_REASON，worker 永不取，
+///   不发起视觉调用、不计失败；幂等：已 skipped 不重复插行）；
+/// - gif + 模式 compose/first → 普通入队（worker 取行后经 describe_one_sticker 抽帧打描述）。
 pub fn label_enqueue_or_skip_gif(store: &ConfigRepo, hash: &str, now: i64) -> bool {
     let Some(meta) = store.sticker_get(hash) else {
         return store.label_enqueue(hash, now);
     };
-    if meta.ext != "gif" {
+    if meta.ext != "gif" || effective_gif_mode(store) != "skip" {
         return store.label_enqueue(hash, now);
     }
     // 幂等：已存在 skipped 终态行 → 不重复插行（label_enqueue 的去重只看 pending/running，
@@ -128,10 +165,12 @@ pub async fn run_label_worker_with(state: std::sync::Arc<crate::state::AppState>
             tokio::time::sleep(std::time::Duration::from_millis(idle_ms)).await;
             continue;
         };
-        // §2 兜底：出队行若为 GIF 动图（旧数据/边界——正常路径入队即 skipped，worker 取不到）→
-        // 直接置 skipped 终态（按行 id——出队时行已置 running，hash 版 label_skip 只认 pending），
-        // 不发起 vision 调用、不计失败
-        if state.store.sticker_get(&task.hash).map(|m| m.ext == "gif").unwrap_or(false) {
+        // §2→B6 兜底：出队行若为 GIF 且当前模式 = skip（旧数据/模式刚切回 skip）→ 置 skipped 终态
+        // （按行 id——出队时行已置 running，hash 版 label_skip 只认 pending），不发起 vision 调用、
+        // 不计失败；compose/first 模式放行 → describe_one_sticker 抽帧打标
+        if state.store.sticker_get(&task.hash).map(|m| m.ext == "gif").unwrap_or(false)
+            && effective_gif_mode(&state.store) == "skip"
+        {
             state.store.label_skip_id(task.id, GIF_SKIP_REASON, now());
             continue;
         }
@@ -182,6 +221,8 @@ mod tests {
         let png = "e".repeat(64);
         store.sticker_insert(&gif, "gif", 33, "c2c:U1", "U1", 100);
         store.sticker_insert(&png, "png", 33, "c2c:U1", "U1", 100);
+        // UI3p B6：本测试验 skip 模式语义（默认已改 compose）→ 显式设 skip
+        store.set(GIF_MODE_KEY, "skip").unwrap();
         // gif → 插 pending 后立即置 skipped（逐字文案）
         assert!(label_enqueue_or_skip_gif(&store, &gif, 101));
         let (p, _r, _f, _d, sk) = store.label_stats();

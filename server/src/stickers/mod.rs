@@ -311,6 +311,8 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         store.set("sticker_autolabel_enabled", "true").unwrap();
+        // UI3p B6：默认 gif 模式已改 compose（抽帧打标）；本测试验「skip 语义」→ 显式设 skip 保留原断言
+        store.set("sticker_gif_label_mode", "skip").unwrap();
         let atts = vec![MessageAttachment {
             url: Some(format!("http://{addr}/a.gif")),
             content_type: Some("image/gif".into()),

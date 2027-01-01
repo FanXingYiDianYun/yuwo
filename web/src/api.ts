@@ -376,6 +376,18 @@ export function putLabelPrompt(prompt: string): Promise<{ prompt: string; defaul
   })
 }
 
+// UI3p B6 §12.2：GIF 动图打标模式（compose 默认 3 帧拼图 / first 仅首帧 / skip 旧跳过语义）
+export function getGifMode(): Promise<{ mode: string; default: string; options: { value: string; label: string }[] }> {
+  return request('/stickers/gif_mode')
+}
+export function putGifMode(mode: string): Promise<{ ok: boolean; mode: string }> {
+  return request('/stickers/gif_mode', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode }),
+  })
+}
+
 export interface MemoryItem {
   id: number
   content: string
@@ -831,6 +843,111 @@ export function putTemplate(key: string, value: string): Promise<TemplateItem> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ key, value }),
   })
+}
+
+// ---------- UI3p B4：文案一键生成（SSE）+ 草稿 ----------
+
+export interface TextsDraftItem {
+  key: string
+  draft: string
+}
+
+export interface TextsGenerateItem {
+  key: string
+  index: number
+  total: number
+  draft?: string
+  valid?: boolean
+  error?: string
+}
+
+export interface TextsGenerateDone {
+  generated: number
+  invalid: number
+  errors: number
+  total: number
+}
+
+/// SSE 共享帧解析（axum 行格式 "event: name\ndata: ...\n\n"，帧以空行分隔）。
+/// signal 中止（用户中断）→ 安静退出；其它错误抛出。
+async function sseRead(
+  resp: Response,
+  onEvent: (event: string, data: string) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const reader = resp.body!.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      for (;;) {
+        const sep = buf.indexOf('\n\n')
+        if (sep < 0) break
+        const frame = buf.slice(0, sep)
+        buf = buf.slice(sep + 2)
+        let name = 'message'
+        const dataLines: string[] = []
+        for (const line of frame.split('\n')) {
+          if (line.startsWith('event:')) name = line.slice(6).trim()
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+        }
+        onEvent(name, dataLines.join('\n'))
+      }
+    }
+  } catch (e) {
+    if (!signal?.aborted) throw e
+  }
+  if (signal?.aborted) {
+    await reader.cancel().catch(() => { /* 连接已断 */ })
+  }
+}
+
+/// 文案一键生成：POST /api/texts/generate（SSE，POST body 非 EventSource）。
+/// keys 空 = 全量 29；LLM 未配置/单飞冲突/未知 key 的前置 400/409 → 以 key 为空的 item 事件回报 error。
+/// signal 中断 = 提前收尾（后端 tx.send 失败即停，已生成的草稿保留在 kv）。
+export async function textsGenerateStream(
+  keys: string[] | null,
+  onItem: (item: TextsGenerateItem) => void,
+  onDone: (done: TextsGenerateDone) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  let resp: Response
+  try {
+    resp = await fetch('/api/texts/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ keys: keys && keys.length ? keys : undefined }),
+      signal,
+    })
+  } catch (e) {
+    if (signal?.aborted) return
+    onItem({ key: '', index: 0, total: 0, valid: false, error: `请求失败：${String(e)}` })
+    return
+  }
+  if (!resp.ok || !resp.body) {
+    let msg = `HTTP ${resp.status}`
+    try {
+      const j = await resp.json()
+      if (j && j.error) msg = String(j.error)
+    } catch { /* 非 JSON 错误体保留 HTTP 码 */ }
+    onItem({ key: '', index: 0, total: 0, valid: false, error: msg })
+    return
+  }
+  await sseRead(resp, (name, data) => {
+    if (name === 'item') onItem(JSON.parse(data) as TextsGenerateItem)
+    else if (name === 'done') onDone(JSON.parse(data) as TextsGenerateDone)
+  }, signal)
+}
+
+export function getTextsDrafts(): Promise<{ items: TextsDraftItem[] }> {
+  return request<{ items: TextsDraftItem[] }>('/texts/drafts')
+}
+
+export function deleteTextDraft(key: string): Promise<{ ok: boolean; error?: string }> {
+  return request<{ ok: boolean; error?: string }>(`/texts/drafts/${encodeURIComponent(key)}`, { method: 'DELETE' })
 }
 
 // ---------- AI 娘人设（Z 轮） ----------
