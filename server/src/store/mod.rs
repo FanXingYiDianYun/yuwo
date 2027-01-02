@@ -269,6 +269,8 @@ pub struct LabelTaskRow {
     pub error: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// UI3r G1 §1.5：表情扩展名（LEFT JOIN stickers；无元数据行 = None，前端 GIF 徽标用）。
+    pub ext: Option<String>,
 }
 
 /// Y 轮：bash 白名单条目（面板列表；tokens = 空格分词的完整命令，逐字匹配对象）。
@@ -587,8 +589,11 @@ impl ConfigRepo {
     pub fn label_list_recent(&self, limit: usize) -> Vec<LabelTaskRow> {
         let Ok(conn) = self.conn.lock() else { return vec![] };
         let mut stmt = match conn.prepare(
-            "SELECT id, hash, status, attempts, error, created_at, updated_at
-             FROM label_queue ORDER BY updated_at DESC, id DESC LIMIT ?1",
+            "SELECT q.id, q.hash, q.status, q.attempts, q.error, q.created_at, q.updated_at,
+                    s.ext
+             FROM label_queue q
+             LEFT JOIN stickers s ON s.content_hash = q.hash
+             ORDER BY q.updated_at DESC, q.id DESC LIMIT ?1",
         ) {
             Ok(s) => s,
             Err(_) => return vec![],
@@ -602,6 +607,7 @@ impl ConfigRepo {
                 error: r.get(4)?,
                 created_at: r.get(5)?,
                 updated_at: r.get(6)?,
+                ext: r.get(7).ok().flatten(),
             })
         });
         rows.map(|rows| rows.flatten().collect()).unwrap_or_default()

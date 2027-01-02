@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- GIF 打标修复（UI3r G1）：vision 请求 mime 规范化为标准 `image/jpeg`（原 `image/jpg` 非标前缀可能导致部分网关解码失败返回空）；空响应区分「模型返回空描述」与「请求失败」并明确报错；队列行返回表情 ext（LEFT JOIN stickers）→ 队列 GIF 徽标 + skipped 行「已跳过·动图」；first 模式端到端测试（mock vision 收单帧 JPEG）；compose / first 字节级断言（JPEG 魔数 FF D8 + content 结构一致）；GIF labeling fix (UI3r G1): normalize vision request mime to standard `image/jpeg` (non-standard `image/jpg` could make some gateways fail to decode and return empty); distinguish "model returned empty description" from "request failed"; queue rows now carry sticker ext (LEFT JOIN stickers) → queue GIF badge + skipped row "已跳过·动图"; first-mode end-to-end test (mock vision receives single-frame JPEG); byte-level assertions for compose/first (JPEG magic FF D8 + consistent content structure)
 - 预设文案注册表补齐 29 项：Y 轮工具两段式 phase2 失败文案（tpl.tool.phase2fail）入注册表，面板/后端断言同步 28→29
 - 语音出站剥离幻觉工具标记：概率语音气泡文本在语气剥离后追加 strip_all_tool_markers，兜住 LLM 在语音内容里误写的 [[tool:…]]/[[表情:…]] 标记不读进 TTS
 

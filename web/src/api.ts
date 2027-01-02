@@ -318,6 +318,8 @@ export interface LabelTaskRow {
   error: string
   created_at: number
   updated_at: number
+  /** UI3r G1 §1.5：表情扩展名（LEFT JOIN stickers；无元数据行 = null） */
+  ext: string | null
 }
 
 export function enqueueLabelQueue(hashes: string[]): Promise<{ ok: boolean; queued: number; skipped: number }> {

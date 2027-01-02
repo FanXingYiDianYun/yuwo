@@ -720,8 +720,9 @@ onUnmounted(() => {
               <img v-if="qThumb(r.hash)" class="q-thumb" :src="qThumb(r.hash)" alt="" loading="lazy" />
               <span v-else class="q-thumb q-thumb-none"></span>
               <span class="q-desc">{{ qDescOf(r) }}</span>
-              <span v-if="r.status === 'skipped'" class="q-pill q-skipped" :title="r.error">已跳过</span>
-              <span class="q-time">{{ qTimeOf(r) }}</span>
+            <span v-if="r.ext === 'gif'" class="q-gif-badge" title="GIF 动图">GIF</span>
+            <span v-if="r.status === 'skipped'" class="q-pill q-skipped" :title="r.error">{{ r.ext === 'gif' ? '已跳过·动图' : '已跳过' }}</span>
+            <span class="q-time">{{ qTimeOf(r) }}</span>
             </div>
           </div>
         </div>

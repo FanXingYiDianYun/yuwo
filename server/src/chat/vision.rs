@@ -119,22 +119,39 @@ pub async fn describe_image(
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| VisionError(format!("响应解析失败: {e}")))?;
     let content = v["choices"][0]["message"]["content"]
         .as_str()
-        .ok_or_else(|| VisionError("响应缺少 choices[0].message.content".into()))?;
+        .unwrap_or("");
+    // UI3r G1 §1.2(e)：区分「模型返回空」（HTTP 成功但 content 空/未 trim 出内容）与「请求失败」——
+    // 空 → 明确哨兵（调用侧可判定是否值得重试）；请求失败 → 上方 HTTP/解析分支。
+    let content = content.trim();
+    if content.is_empty() {
+        return Err(VisionError("模型返回空描述（模型可能不支持该图片或提示词无响应）".into()));
+    }
     Ok(content.to_string())
 }
 
+/// UI3r G1 §1.2(b)：mime 规范（jpg 扩展名 → `image/jpeg` 标准 mime；网关/多模态模型按规范 mime 解析，
+/// 非标 `image/jpg` 前缀可能导致部分供应商解码失败静默返回空）。png/gif/webp 保持原扩展名。
+pub fn mime_of(ext: &str) -> String {
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg".to_string(),
+        e => format!("image/{e}"),
+    }
+}
+
 /// user content 数组（UI3p B6：note 非空时插入一个 text 项注明帧序；note 空 = 原 2 项逐字零漂移）。
+/// UI3r G1 §1.2(b)：mime 经 mime_of 规范（jpg→image/jpeg）。
 fn user_content(ext: &str, image_b64: &str, note: &str) -> serde_json::Value {
+    let mime = mime_of(ext);
     if note.is_empty() {
         serde_json::json!([
             { "type": "text", "text": "描述这张表情包。" },
-            { "type": "image_url", "image_url": { "url": format!("data:image/{ext};base64,{image_b64}") } }
+            { "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{image_b64}") } }
         ])
     } else {
         serde_json::json!([
             { "type": "text", "text": "描述这张表情包。" },
             { "type": "text", "text": note },
-            { "type": "image_url", "image_url": { "url": format!("data:image/{ext};base64,{image_b64}") } }
+            { "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{image_b64}") } }
         ])
     }
 }

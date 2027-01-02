@@ -6024,6 +6024,7 @@ mod tests {
     /// data URI = image/jpg + note 项注明帧序），描述写库；skip 模式同路径 0 vision 调用。
     #[tokio::test]
     async fn gif_compose_mode_end_to_end() {
+        use base64::Engine as _;
         let state = test_state().await;
         let h = "b".repeat(64);
         // 3 帧 GIF（GifEncoder 构造合法字节）
@@ -6052,14 +6053,30 @@ mod tests {
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["description"], "动图三帧", "描述写库");
+        // UI3r G1 §1.1/§1.3：字节级取证——mock 捕获实际请求：
+        // (a) 发送的是拼图 buffer（解码前 2 字节 FF D8 JPEG 魔数）而非原始 GIF 字节（GIF 魔数 47 49 46）；
+        // (b) mime 前缀与实际字节一致（规范 image/jpeg，非 image/jpg）；
+        // (c) content 结构：text×2 + image_url×1，image 在末位（与静态路径同形）。
         {
             let bodies = seen.lock().unwrap();
             assert_eq!(bodies.len(), 1, "compose 模式 1 次 vision 调用");
             let content = bodies[0]["messages"][1]["content"].as_array().unwrap();
-            let note = content.iter().find(|x| x["type"] == "text" && x["text"].as_str().unwrap().contains("拼图")).unwrap();
+            assert_eq!(content.len(), 3, "note 非空 = 3 项（text+text+image）");
+            assert_eq!(content[0]["type"], "text", "首项固定指令");
+            let note = &content[1];
+            assert_eq!(note["type"], "text");
             assert!(note["text"].as_str().unwrap().contains("GIF"), "note 应注明 GIF 帧序");
-            let img = content.iter().find(|x| x["type"] == "image_url").unwrap();
-            assert!(img["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpg;base64,"), "拼图编码为 JPEG");
+            let img = &content[2];
+            assert_eq!(img["type"], "image_url", "image 项在末位");
+            let url = img["image_url"]["url"].as_str().unwrap();
+            assert!(url.starts_with("data:image/jpeg;base64,"), "规范 mime（§1.2b）: {url}");
+            let b64 = &url["data:image/jpeg;base64,".len()..];
+            let dec = base64::engine::general_purpose::STANDARD.decode(b64).expect("b64 解码");
+            assert_eq!(&dec[..2], b"\xFF\xD8", "解码前 2 字节 = JPEG 魔数 FF D8（§1.3，非 GIF 47 49 46）");
+            // §1.1(d) 尺寸取证：3 帧各 2×2 → 拼图 6×2（≤448 未缩放）
+            let dim_probe = crate::chat::gifframe::compose_gif_frames(&gif).unwrap();
+            let (pb, _, _) = dim_probe.parts();
+            assert_eq!(pb.len(), dec.len(), "vision 收到的字节 = 拼图 buffer 全量（未截断）");
         }
         // 切 skip：同 hash 再 describe → 400 旧文案 + vision 计数不涨（worker 路径入队即 skipped 语义同源）
         state.store.set("sticker_gif_label_mode", "skip").unwrap();
@@ -6068,6 +6085,57 @@ mod tests {
         let t = resp.text().await.unwrap();
         assert_eq!(t, "动图暂不支持自动打标");
         assert_eq!(seen.lock().unwrap().len(), 1, "skip 模式 0 次 vision 调用");
+    }
+
+    /// UI3r G1 §1.5：first 模式端到端——mock vision 收到单帧 JPEG（FF D8 + 规范 mime + note 注明首帧）。
+    #[tokio::test]
+    async fn gif_first_mode_end_to_end() {
+        use base64::Engine as _;
+        let state = test_state().await;
+        let h = "c".repeat(64);
+        // 3 帧 GIF（与 compose 测试同构造；first 应仅取第 0 帧）
+        let gif = {
+            let mut buf: Vec<u8> = Vec::new();
+            {
+                let mut enc = image::codecs::gif::GifEncoder::new(&mut buf);
+                let _ = enc.set_repeat(image::codecs::gif::Repeat::Infinite);
+                for px in [[250u8, 0, 0, 255], [0, 250, 0, 255], [0, 0, 250, 255]] {
+                    let mut img = image::RgbaImage::new(2, 2);
+                    for p in img.pixels_mut() {
+                        *p = image::Rgba::from(px);
+                    }
+                    let _ = enc.encode_frame(image::Frame::new(img));
+                }
+            }
+            buf
+        };
+        seed_sticker(&state, &h, "gif", &gif).await;
+        state.store.set("sticker_gif_label_mode", "first").unwrap();
+        let (vbase, seen) = spawn_vision_mock("首帧描述").await;
+        bind_vision(&state, &vbase, "pvis");
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        let r: serde_json::Value = client.post(format!("{base}/api/stickers/{h}/describe"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["description"], "首帧描述");
+        {
+            let bodies = seen.lock().unwrap();
+            assert_eq!(bodies.len(), 1, "first 模式 1 次 vision 调用");
+            let content = bodies[0]["messages"][1]["content"].as_array().unwrap();
+            assert_eq!(content.len(), 3, "text + note + image（与 compose 同形，§1.3）");
+            let note = &content[1];
+            assert!(note["text"].as_str().unwrap().contains("首帧"), "note 注明首帧");
+            let img = &content[2];
+            let url = img["image_url"]["url"].as_str().unwrap();
+            assert!(url.starts_with("data:image/jpeg;base64,"), "规范 mime");
+            let b64 = &url["data:image/jpeg;base64,".len()..];
+            let dec = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+            assert_eq!(&dec[..2], b"\xFF\xD8", "JPEG 魔数（非原始 GIF 字节）");
+            // 首帧 = 单 2×2 帧（无拼接 → 解码宽高 2×2）
+            let dim = image::load_from_memory(&dec).unwrap().to_rgb8();
+            assert_eq!((dim.width(), dim.height()), (2, 2), "first = 单帧不拼接");
+        }
     }
 
     // ---------- V 轮：TTS 绑定/探测 + 自动入队 + config 三字段 + 永不放弃 ----------
