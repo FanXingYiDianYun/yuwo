@@ -3,8 +3,9 @@
 // 解析模块开关（原 BilibiliView）+ 凭据区（原 BiliView：设置/检查/清除/脱敏不回显）。
 import { computed, onMounted, ref } from 'vue'
 import {
-  checkBiliCredential, clearBiliCookie, getBiliCredential, getModules,
-  putModuleEnabled, setBiliCookie, type BiliCredentialView,
+  checkBiliCredential, clearBiliCookie, getBiliCredential, getBiliWrite, getModules,
+  putBiliWrite, putModuleEnabled, setBiliCookie,
+  type BiliCredentialView, type BiliWriteView,
 } from '../api'
 import { toast } from '../components/toast'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
@@ -110,9 +111,39 @@ async function checkCred() {
   }
 }
 
+// ---------- B 站写操作（UI3q B5：分享视频链接限额内自动点赞/评论） ----------
+const write = ref<BiliWriteView | null>(null)
+const writeBusy = ref(false)
+
+async function loadWrite() {
+  try {
+    write.value = await getBiliWrite()
+  } catch { /* toast 已提示 */ }
+}
+
+async function toggleWrite(on: boolean) {
+  writeBusy.value = true
+  const old = write.value
+  if (write.value) write.value = { ...write.value, enabled: on }
+  try {
+    await putBiliWrite({ enabled: on })
+    toast(on ? '写操作已开启' : '写操作已关闭')
+  } catch {
+    if (write.value && old) write.value = old // 回滚
+  } finally {
+    writeBusy.value = false
+  }
+}
+
+function writeTsText(ts: number): string {
+  if (!ts) return '从未'
+  return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false })
+}
+
 onMounted(() => {
   load()
   loadCred()
+  loadWrite()
 })
 </script>
 
@@ -170,6 +201,38 @@ onMounted(() => {
         </span>
       </div>
     </div>
+
+    <!-- UI3q B5：B站写操作（分享视频链接 → 限额内自动点赞/评论；缺省关闭） -->
+    <div class="card reveal d3">
+      <div class="card-title-row">
+        <div class="card-title">B站写操作（自动点赞/评论）</div>
+        <span class="switch-wrap">
+          <span class="switch-label">写操作开关</span>
+          <ToggleSwitch v-if="write" :model-value="write.enabled" :disabled="writeBusy || !write.jct_present" @update:model-value="toggleWrite" />
+        </span>
+      </div>
+      <div v-if="write?.auto_stopped" class="banner-danger">
+        风控自动停写：{{ write.auto_stopped }}——开关已被自动关闭，请确认账号状态后重新开启。
+      </div>
+      <div v-if="write && !write.jct_present" class="banner-warn">
+        当前凭据缺少 bili_jct（CSRF），写操作不可用。请粘贴浏览器完整 Cookie（含 bili_jct 字段）后重试。
+      </div>
+      <div class="hint">
+        群内分享 B 站视频链接时，在限额内自动点赞/评论（评论文案由当前对话模型生成）。
+        限额：评论 {{ write?.caps?.comment ?? 3 }} 条/天 · 点赞 {{ write?.caps?.like ?? 10 }} 次/天 · 写间隔 ≥ {{ Math.round((write?.caps?.min_interval_secs ?? 1800) / 60) }} 分钟。
+        今日已用：评 {{ write?.today_comment ?? 0 }} / 赞 {{ write?.today_like ?? 0 }}；上次写操作：{{ write ? writeTsText(write.last_ts) : '从未' }}。
+        风控（412/-352/-101）会自动停写；新账号建议先手动预热数天再开启。
+      </div>
+      <div v-if="write && write.log.length" class="write-log">
+        <div class="write-log-title">最近写操作</div>
+        <div v-for="r in write.log" :key="r.id" class="write-log-row">
+          <span class="chip" :class="r.status === 'ok' ? 'chip-ok' : r.status === 'failed' ? 'chip-danger' : ''">{{ r.status }}</span>
+          <span class="meta">{{ r.action }} {{ r.bvid || '（无目标）' }}</span>
+          <span class="meta">{{ writeTsText(r.ts) }}</span>
+          <span v-if="r.error" class="meta err">{{ r.error }}</span>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -192,6 +255,25 @@ onMounted(() => {
   color: var(--danger);
   margin-bottom: 10px;
 }
+.banner-warn {
+  background: rgba(251, 191, 36, 0.08);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  border-radius: var(--r-md);
+  padding: 10px 12px;
+  font-size: var(--font-13);
+  color: var(--warn, #d97706);
+  margin-bottom: 10px;
+}
+.write-log { margin-top: 10px; }
+.write-log-title { font-size: var(--font-12); color: var(--text-3); margin-bottom: 6px; }
+.write-log-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line2, rgba(255, 255, 255, 0.06));
+}
+.write-log-row .err { color: var(--danger); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
 .cookie-input { width: 100%; min-height: 64px; resize: vertical; box-sizing: border-box; margin: 10px 0; }
 .footer { display: flex; gap: 8px; margin: 4px 0 10px; }
 .status-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

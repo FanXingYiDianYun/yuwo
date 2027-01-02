@@ -215,6 +215,25 @@ fn migrate(conn: &Connection) -> Result<(), anyhow::Error> {
              COMMIT;",
         )?;
     }
+    if version < 13 {
+        // UI3q B5（§11.2）：B 站写操作（点赞/评论）审计表——限额判定与停写状态查询共用此表
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS bili_write_log(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ts INTEGER NOT NULL,
+                 action TEXT NOT NULL,
+                 bvid TEXT NOT NULL DEFAULT '',
+                 uid TEXT NOT NULL DEFAULT '',
+                 chat_id TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL,
+                 error TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_bili_write_ts ON bili_write_log(ts);
+             PRAGMA user_version = 13;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -275,6 +294,19 @@ pub struct ToolLogRow {
     pub output: String,
     pub created_at: i64,
     pub mode: String,
+}
+
+/// UI3q B5：B 站写操作审计行。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BiliWriteRow {
+    pub id: i64,
+    pub ts: i64,
+    pub action: String,
+    pub bvid: String,
+    pub uid: String,
+    pub chat_id: String,
+    pub status: String,
+    pub error: String,
 }
 
 impl ConfigRepo {
@@ -725,6 +757,64 @@ impl ConfigRepo {
                 output: r.get(7)?,
                 created_at: r.get(8)?,
                 mode: r.get(9)?,
+            })
+        });
+        rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// UI3q B5（§11.2）：B 站写操作审计记录（status = ok/limited/failed）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn bili_write_insert(&self, ts: i64, action: &str, bvid: &str, uid: &str, chat_id: &str, status: &str, error: &str) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "INSERT INTO bili_write_log (ts, action, bvid, uid, chat_id, status, error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![ts, action, bvid, uid, chat_id, status, error],
+        );
+    }
+
+    /// UI3q B5（§11.2）：当日 0 点起按 action 计数（限额判定：评论 ≤3 / 点赞 ≤10）。
+    pub fn bili_write_today_count(&self, action: &str, since_ts: i64) -> i64 {
+        let Ok(conn) = self.conn.lock() else { return 0 };
+        conn.query_row(
+            "SELECT COUNT(*) FROM bili_write_log WHERE action = ?1 AND ts >= ?2 AND status = 'ok'",
+            rusqlite::params![action, since_ts],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
+    /// UI3q B5（§11.2）：最近一条写操作时刻（写间隔 ≥30min 判定；无记录 → 0）。
+    pub fn bili_write_last_ts(&self) -> i64 {
+        let Ok(conn) = self.conn.lock() else { return 0 };
+        conn.query_row(
+            "SELECT MAX(ts) FROM bili_write_log WHERE status = 'ok'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
+    /// UI3q B5：审计列表（面板/端点，新在前）。
+    pub fn bili_write_recent(&self, limit: usize) -> Vec<BiliWriteRow> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let mut stmt = match conn.prepare(
+            "SELECT id, ts, action, bvid, uid, chat_id, status, error FROM bili_write_log
+             ORDER BY ts DESC, id DESC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([limit.to_string()], |r| {
+            Ok(BiliWriteRow {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                action: r.get(2)?,
+                bvid: r.get(3)?,
+                uid: r.get(4)?,
+                chat_id: r.get(5)?,
+                status: r.get(6)?,
+                error: r.get(7)?,
             })
         });
         rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
@@ -2008,7 +2098,7 @@ mod tests {
         // 幂等迁移
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 12);
+        assert_eq!(v, 13);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2045,7 +2135,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 12, "open 后应迁移至 v12");
+        assert_eq!(v, 13, "open 后应迁移至 v13");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2194,7 +2284,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 12, "open 后应迁移至 v12");
+        assert_eq!(v, 13, "open 后应迁移至 v13");
         // memories 表可写
         assert!(repo.memory_insert("x", "c2c:U", 1.0, 1, 3000));
         std::fs::remove_dir_all(&dir).ok();
@@ -2284,7 +2374,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 12, "v3 旧库应升级到 v12");
+        assert_eq!(v, 13, "v3 旧库应升级到 v13");
         // proactive_log 可写可查
         repo.proactive_insert("c2c:U1", "hello", "sent", 123);
         assert_eq!(repo.proactive_count("c2c:U1", 0, 1000), 1);
@@ -2310,7 +2400,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 12, "v4 旧库应升级到 v12");
+        assert_eq!(v, 13, "v4 旧库应升级到 v13");
         // person_memories 可写
         assert!(repo.person_insert("自称测试", "U1", 1.0, 123));
         assert_eq!(repo.person_count(), 1);
@@ -2409,7 +2499,7 @@ mod tests {
         let repo = ConfigRepo::open(dir.to_str().unwrap()).unwrap();
         let conn = open(dir.to_str().unwrap()).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 12, "v5 旧库应升级到 v12");
+        assert_eq!(v, 13, "v5 旧库应升级到 v13");
         // 两张新表可写
         assert!(repo.keyword_insert("", "p", "r", 1) > 0);
         repo.violation_insert("c2c:U1", "U1", "w", "remind", 1);
@@ -2437,7 +2527,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 12, "v6 旧库应升级到 v12");
+            assert_eq!(v, 13, "v6 旧库应升级到 v13");
         }
         // 旧行 description 默认空串
         repo.sticker_insert("h1", "png", 10, "c2c:U1", "U1", 1);
@@ -2534,7 +2624,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 12, "v7 旧库应升级到 v12");
+            assert_eq!(v, 13, "v7 旧库应升级到 v13");
         }
         // 队列表可写
         assert!(repo.label_enqueue("h1", 100));
@@ -2564,7 +2654,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 12, "v8 旧库应升级到 v12");
+            assert_eq!(v, 13, "v8 旧库应升级到 v13");
         }
         // bush_allowlist 可写
         let id = repo.bush_add("echo hi", "note", 1000);
@@ -2604,7 +2694,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 12, "v9 旧库应升级到 v12");
+            assert_eq!(v, 13, "v9 旧库应升级到 v13");
         }
         // dream_log 可写可查（倒序）
         repo.dream_insert("c2c:U1", "done", 3, 1, 2, "ok", 1000);
@@ -2640,7 +2730,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 12, "v10 旧库应升级到 v12");
+            assert_eq!(v, 13, "v10 旧库应升级到 v13");
         }
         // token_usage 可写可查（插入两天多 caller → 聚合正确）
         let day = 86400i64 * 200;
@@ -2700,7 +2790,7 @@ mod tests {
         {
             let conn = open(dir.to_str().unwrap()).unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 12, "v11 旧库应升级到 v12");
+            assert_eq!(v, 13, "v11 旧库应升级到 v13");
             // 旧行 mode 缺省 whitelist（NOT NULL DEFAULT）
             let m: String = conn
                 .query_row("SELECT mode FROM tool_log WHERE target = 'echo old'", [], |r| r.get(0))

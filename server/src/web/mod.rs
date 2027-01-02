@@ -280,6 +280,9 @@ pub fn router(state: std::sync::Arc<AppState>, web_dist: PathBuf) -> Router {
         // BI 轮：B 站凭据托管与健康检查（脱敏；GET 永不回显 cookie）
         .route("/api/bili/credential", get(get_bili_credential).put(put_bili_credential))
         .route("/api/bili/credential/check", post(check_bili_credential))
+        // UI3q B5（§11）：B 站写操作（开关/限额/风控停写/审计）
+        .route("/api/bili/write", get(get_bili_write).put(put_bili_write))
+        .route("/api/bili/write/log", get(get_bili_write_log))
         .route("/api/keywords", get(list_keywords).post(add_keyword))
         // 工具总线（Y 轮）API：bash 白名单 CRUD + 工具审计日志（handler 定义见下方 tools 区）
         .route("/api/keywords/{id}/enabled", put(keyword_enabled))
@@ -2185,6 +2188,73 @@ async fn check_bili_credential_at(
     }
     let res = crate::bilibili::check_credential_at(url, &cookie).await;
     finish_bili_check(state, res)
+}
+
+// ---------- UI3q B5（§11）：B 站写操作（开关/限额/风控停写/审计） ----------
+
+/// GET /api/bili/write → 写操作视图（enabled / jct_present / auto_stopped / caps / 当日计数 / 最近 5 审计）。
+/// §11.3 缺 jct 面板禁用提示面（jct_present=false 时前端禁用写功能 + 引导重贴完整 Cookie）。
+async fn get_bili_write(State(state): State<std::sync::Arc<AppState>>) -> Json<serde_json::Value> {
+    let now = crate::chat::memory::now_secs();
+    let view = crate::bili_write::write_view(&state.store, now);
+    let log = state.store.bili_write_recent(5);
+    Json(serde_json::json!({
+        "enabled": view.enabled,
+        "jct_present": view.jct_present,
+        "auto_stopped": view.auto_stopped,
+        "caps": view.caps,
+        "today_like": view.today_like,
+        "today_comment": view.today_comment,
+        "last_ts": view.last_ts,
+        "log": log,
+    }))
+}
+
+/// PUT /api/bili/write {enabled?, caps?} → 开关注入（"1"/"0"）+ 限额参数（越界 400）。
+/// §11.4 恢复面：显式 enabled=true 时清 auto_stopped 标记（owner 确认恢复）；enabled=false 不动标记。
+#[derive(Debug, Deserialize)]
+struct BiliWritePutBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    caps: Option<crate::bili_write::Caps>,
+}
+
+async fn put_bili_write(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(b): Json<BiliWritePutBody>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, Json<serde_json::Value>)> {
+    use axum::http::StatusCode;
+    if let Some(caps) = b.caps {
+        if !(0..=20).contains(&caps.comment) || !(0..=100).contains(&caps.like) || !(0..=86400).contains(&caps.min_interval_secs) {
+            return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "限额越界（评论 0~20 / 点赞 0~100 / 间隔 0~86400s）" }))));
+        }
+        let _ = state.store.set_raw(crate::bili_write::WRITE_CAPS_KEY, &serde_json::to_string(&caps).unwrap());
+    }
+    if let Some(on) = b.enabled {
+        let _ = state.store.set_raw(crate::bili_write::WRITE_ENABLED_KEY, if on { "1" } else { "0" });
+        if on {
+            // §11.4：owner 手动开启 = 确认恢复（清自动停写标记）
+            let _ = state.store.delete_raw(crate::bili_write::WRITE_AUTO_STOP_KEY);
+        }
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// GET /api/bili/write/log?limit=50 → 审计列表（§11.2 字段全回显；chat_id 已截 24 字脱敏，error ≤120 字）。
+async fn get_bili_write_log(
+    State(state): State<std::sync::Arc<AppState>>,
+    Query(q): Query<BiliWriteLogQuery>,
+) -> Json<serde_json::Value> {
+    let limit = q.limit.clamp(1, 100);
+    let items = state.store.bili_write_recent(limit);
+    Json(serde_json::json!({ "items": items }))
+}
+
+#[derive(Debug, Deserialize)]
+struct BiliWriteLogQuery {
+    #[serde(default)]
+    limit: usize,
 }
 
 // ================= UI-1 轮：Token 记账 / 资源指标 / 日志文件端点族 =================
@@ -6694,6 +6764,71 @@ mod tests {
         assert_eq!(r["ok"], false);
         assert_eq!(r["reason"], "未配置 Cookie");
         assert_eq!(cnt_d.load(Ordering::SeqCst), 0, "无 cookie 不得触网（mock 收 0 请求）");
+    }
+
+    /// UI3q B5 §11.3/§11.4：写操作端点——GET 视图（jct 三态/停写标记/限额回显）+
+    /// PUT 开关与限额（越界 400 / 开启清停写标记）+ 审计列表倒序。
+    #[tokio::test]
+    async fn bili_write_endpoints() {
+        let state = test_state().await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        // 缺省视图：关、无 jct、默认限额、计数 0
+        let g: serde_json::Value = client.get(format!("{base}/api/bili/write")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(g["enabled"], false, "缺省关");
+        assert_eq!(g["jct_present"], false, "无 cookie → 缺 jct");
+        assert_eq!(g["caps"]["comment"], 3, "默认限额");
+        assert_eq!(g["caps"]["like"], 10);
+        assert_eq!(g["caps"]["min_interval_secs"], 1800);
+        assert_eq!(g["today_like"], 0);
+        assert!(g["auto_stopped"].is_null(), "未停写");
+        assert_eq!(g["log"].as_array().unwrap().len(), 0);
+        // 无 jct 的 cookie → 仍缺 jct（§11.3 禁用面）
+        state.store.set_raw("bili_cookie", "SESSDATA=abc").unwrap();
+        let g: serde_json::Value = client.get(format!("{base}/api/bili/write")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(g["jct_present"], false, "无 bili_jct 的 cookie 不得判可用");
+        // 完整 cookie → jct 可用
+        state.store.set_raw("bili_cookie", TEST_COOKIE).unwrap();
+        let g: serde_json::Value = client.get(format!("{base}/api/bili/write")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(g["jct_present"], true, "含 bili_jct → 可用");
+        // 开关注入 + 限额自定义
+        let r: serde_json::Value = client.put(format!("{base}/api/bili/write"))
+            .json(&serde_json::json!({ "enabled": true, "caps": { "comment": 2, "like": 5, "min_interval_secs": 600 } }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(state.store.get_raw(crate::bili_write::WRITE_ENABLED_KEY).as_deref(), Some("1"));
+        assert_eq!(state.store.get_raw(crate::bili_write::WRITE_CAPS_KEY).as_deref(), Some(r#"{"comment":2,"like":5,"min_interval_secs":600}"#));
+        // 限额越界 → 400（原值不动）
+        let resp = client.put(format!("{base}/api/bili/write"))
+            .json(&serde_json::json!({ "caps": { "comment": 99, "like": 10, "min_interval_secs": 1800 } }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 400, "评论限额越界应 400");
+        let g: serde_json::Value = client.get(format!("{base}/api/bili/write")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(g["caps"]["comment"], 2, "越界不覆盖原值");
+        // 停写标记面：模拟 §11.4 自动停写 → GET 回显；重新开启清除
+        state.store.set_raw(crate::bili_write::WRITE_AUTO_STOP_KEY, "风控停写: code -352").unwrap();
+        let g: serde_json::Value = client.get(format!("{base}/api/bili/write")).send().await.unwrap().json().await.unwrap();
+        assert!(g["auto_stopped"].as_str().unwrap().contains("-352"), "停写原因回显");
+        let _: serde_json::Value = client.put(format!("{base}/api/bili/write"))
+            .json(&serde_json::json!({ "enabled": true }))
+            .send().await.unwrap().json().await.unwrap();
+        let g: serde_json::Value = client.get(format!("{base}/api/bili/write")).send().await.unwrap().json().await.unwrap();
+        assert!(g["auto_stopped"].is_null(), "手动开启清除停写标记");
+        // 审计列表（§11.2 字段全 + 倒序）
+        let now = crate::chat::memory::now_secs();
+        state.store.bili_write_insert(now, "like", "BV1xx", "123", "group:G1", "ok", "");
+        state.store.bili_write_insert(now + 1, "comment", "BV1xx", "123", "group:G1", "limited", "当日限额已满");
+        let g: serde_json::Value = client.get(format!("{base}/api/bili/write/log?limit=10")).send().await.unwrap().json().await.unwrap();
+        let items = g["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["status"], "limited", "新在前");
+        assert_eq!(items[0]["error"], "当日限额已满");
+        assert_eq!(items[1]["action"], "like");
+        // 关闭（不碰停写标记）
+        let _: serde_json::Value = client.put(format!("{base}/api/bili/write"))
+            .json(&serde_json::json!({ "enabled": false }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(state.store.get_raw(crate::bili_write::WRITE_ENABLED_KEY).as_deref(), Some("0"));
     }
 
     // ================= UI-1 轮：调试对话台 / 日志端点 / metrics / tokens =================

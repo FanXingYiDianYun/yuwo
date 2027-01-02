@@ -227,6 +227,29 @@ impl Hub {
             self.execute_action_log(&chat, &action).await;
             let trial = self.state.trial_enabled();
             self.state.chatlog.record_trial(&chat.to_string(), "yuwo", "assistant", "[bilibili]", trial).await;
+            // UI3q B5（§11.1 方案 A）：视频链接分享 → 限额内自动点赞/评论（fire-and-forget，不阻塞信息卡）。
+            // 开关缺省关闭 → maybe_act 内部只读 kv 即返回（零触网/零 LLM，零漂移）；试运行（trial）跳过——
+            // 写操作是 B 站外部副作用，与「试运行不实际发送」语义一致。风控 412/-352/-101 自动停写（§11.4）。
+            if !trial {
+                let state = std::sync::Arc::clone(&self.state);
+                let client = bili_client.clone();
+                let text = ctx.text.clone();
+                let chat_id = chat.to_string();
+                tokio::spawn(async move {
+                    let now = crate::chat::memory::now_secs();
+                    let o = crate::bili_write::maybe_act(&state, &client, &text, &chat_id, now).await;
+                    match o.status {
+                        crate::bili_write::WriteStatus::Executed => {
+                            tracing::info!("B5 写操作：{action}（chat={chat_id}）", action = o.action);
+                        }
+                        crate::bili_write::WriteStatus::Skipped => {
+                            if o.action != "none" {
+                                tracing::debug!("B5 写操作跳过：{action}（{reason}）", action = o.action, reason = o.reason);
+                            }
+                        }
+                    }
+                });
+            }
             return;
         }
         let llm = match &*self.state.llm.read().await {

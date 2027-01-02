@@ -1,5 +1,6 @@
 mod api;
 mod bilibili;
+mod bili_write;
 mod chat;
 mod config;
 mod gateway;

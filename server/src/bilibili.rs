@@ -34,6 +34,20 @@ pub enum BiliError {
     Network(String),
 }
 
+/// UI3q B5（§11 B站写操作）：写操作错误（Display 可入审计 error 列，不含 cookie/csrf 明文）。
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum BiliWriteError {
+    /// 风控（HTTP 412 / code -352/-500）→ §11.4 自动停写。
+    #[error("风控停写: {0}")]
+    RiskControl(String),
+    /// 凭据失效（code -101 未登录）→ §11.4 自动停写。
+    #[error("凭据失效: {0}")]
+    AuthExpired(String),
+    /// 其它失败（网络/解析/未知 code）→ 审计 failed，不停写。
+    #[error("写操作失败: {0}")]
+    Failed(String),
+}
+
 #[derive(Clone)]
 pub struct BiliClient {
     http: reqwest::Client,
@@ -142,9 +156,73 @@ impl BiliClient {
             danmaku: data["stat"]["danmaku"].as_i64().unwrap_or(0),
             reply: data["stat"]["reply"].as_i64().unwrap_or(0),
             desc: data["desc"].as_str().unwrap_or("").to_string(),
+            aid: data["aid"].as_i64().unwrap_or(0),
+            uid: data["owner"]["mid"].as_i64().unwrap_or(0),
         })
     }
 
+    /// UI3q B5（§11.2/§11.3）：点赞写操作。oid=aid，csrf=bili_jct（cookie 解析）；无 csrf → NoCsrf。
+    /// 风控 412/-352/-101 → RiskControl/AuthExpired（§11.4 停写面）；其它 code → Failed（不停写）。
+    pub async fn like_video(&self, oid: i64, csrf: &str) -> Result<(), BiliWriteError> {
+        let url = format!(
+            "{}/x/web-interface/archive/like?oid={oid}&csrf={}",
+            self.api_base,
+            urlencode_csrf(csrf)
+        );
+        let aid = oid.to_string();
+        self.write_post(&url, &[("aid", aid.as_str()), ("bvid", "")])
+            .await
+            .map(|_| ())
+    }
+
+    /// UI3q B5（§11.2）：评论写操作（reply 端点，oid=aid，rpid=0 = 主评；mode=0 不置顶）。
+    pub async fn comment_video(&self, oid: i64, csrf: &str, msg: &str) -> Result<(), BiliWriteError> {
+        let url = format!("{}/x/v2/reply", self.api_base);
+        let oid_s = oid.to_string();
+        let csrf_s = urlencode_csrf(csrf);
+        let msg_s = msg.trim().to_string();
+        self.write_post(
+            &url,
+            &[
+                ("oid", oid_s.as_str()),
+                ("mode", "0"),
+                ("csrf", csrf_s.as_str()),
+                ("rpid", "0"),
+                ("message", msg_s.as_str()),
+            ],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// 写操作共用 POST：带 Cookie（cookie 非 None）；返回 code（>=0 = 业务成功）。
+    async fn write_post(&self, url: &str, form: &[(&str, &str)]) -> Result<i64, BiliWriteError> {
+        let pair: Vec<(String, String)> = form.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        let mut rb = self.http.post(url);
+        if let Some(c) = &self.cookie {
+            rb = rb.header("Cookie", c.clone());
+        }
+        let resp = rb
+            .form(&pair)
+            .send()
+            .await
+            .map_err(|e| BiliWriteError::Failed(e.to_string()))?;
+        let status = resp.status();
+        if status.as_u16() == 412 {
+            return Err(BiliWriteError::RiskControl("HTTP 412".into()));
+        }
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| BiliWriteError::Failed(e.to_string()))?;
+        let code = v["code"].as_i64().unwrap_or(-1);
+        match code {
+            0 => Ok(0),
+            -352 | -500 => Err(BiliWriteError::RiskControl(format!("code {code}"))),
+            -101 => Err(BiliWriteError::AuthExpired("code -101".into())),
+            _ => Err(BiliWriteError::Failed(format!("code {code}"))),
+        }
+    }
     /// 直播状态（room_init 解析真实 room_id 与 live_status；getInfoByRoom 取标题/主播名）。
     pub async fn fetch_live(&self, room_id: &str) -> Result<LiveCard, BiliError> {
         let init_url = format!("{}/room/v1/Room/room_init?id={room_id}", self.live_base);
@@ -187,6 +265,28 @@ impl BiliClient {
         }
         Ok(LiveCard { status, title, uname })
     }
+}
+
+/// UI3q B5：CSRF 值转义（bili_jct 为 URL 安全字符，防御性 replace）。
+fn urlencode_csrf(csrf: &str) -> String {
+    csrf.replace('+', "%2B")
+        .replace(' ', "%20")
+        .replace('#', "%23")
+        .replace('&', "%26")
+}
+
+/// UI3q B5（§11.3）：从完整 Cookie 字符串解析 bili_jct（写操作 CSRF）；缺失 → None。
+pub fn extract_bili_jct(cookie: &str) -> Option<String> {
+    for part in cookie.split(';') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("bili_jct=") {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 /// nav 健康检查基址（测试可指向本地 mock；通过 `_CHECK_BASE` 环境变量覆盖）。
@@ -253,6 +353,10 @@ pub struct VideoCard {
     pub danmaku: i64,
     pub reply: i64,
     pub desc: String,
+    /// UI3q B5：视频 aid（评论写操作 oid）。
+    pub aid: i64,
+    /// UI3q B5：UP 主 uid。
+    pub uid: i64,
 }
 
 /// 直播信息卡。status: 1=直播中 2=轮播中 0=未开播。
@@ -398,6 +502,7 @@ fn fmt_duration(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse;
 
     #[test]
     fn parse_targets_matrix() {
@@ -449,6 +554,8 @@ mod tests {
             danmaku: 678,
             reply: 90,
             desc: String::new(),
+            aid: 123,
+            uid: 456,
         };
         let s = format_video(&card);
         assert!(s.starts_with("【B站视频】测试视频\nUP：测试UP\n"), "{s}");
@@ -514,5 +621,107 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0], None, "无 cookie → 请求不得带 Cookie 头（零漂移）");
         assert_eq!(got[1].as_deref(), Some("SESSDATA=abc; bili_jct=def"), "有 cookie → 头正确注入");
+    }
+
+    /// UI3q B5 §11.3：从完整 Cookie 串解析 bili_jct（CSRF）。
+    #[test]
+    fn extract_bili_jct_matrix() {
+        assert_eq!(extract_bili_jct("SESSDATA=abc; bili_jct=XYZ"), Some("XYZ".into()));
+        assert_eq!(extract_bili_jct("bili_jct=  Q7 "), Some("Q7".into()), "trim 前后空白");
+        assert_eq!(extract_bili_jct("SESSDATA=abc; DedeUserID=1"), None, "无 bili_jct → None");
+        assert_eq!(extract_bili_jct("bili_jct="), None, "空值 → None");
+        assert_eq!(extract_bili_jct(""), None, "空 cookie → None");
+        // 多段取第一段命中
+        assert_eq!(extract_bili_jct("a=1; bili_jct=first; bili_jct=second"), Some("first".into()));
+    }
+
+    /// UI3q B5 §11.2/§11.4：写操作 code 路径（0=ok / -352·-500=风控 / -101=失效 / 其它=failed，
+    /// HTTP 412=风控）。mock 端点收 form（oid/csrf/message）与 Cookie 头；三台 mock 分别回
+    /// -352（风控停写面）/ -101（凭据失效面）/ 412（HTTP 级风控面），reply 恒 0（成功面）。
+    #[tokio::test]
+    async fn bili_write_code_paths() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        /// 写操作 mock：like 回 like_code（或 412 状态）；reply 恒 0；seen 记录 form 体 + Cookie 在否。
+        async fn write_mock(like_code: i64, http_412: bool) -> (String, Arc<Mutex<Vec<String>>>)  {
+            
+            let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let s_like = Arc::clone(&seen);
+            let s_reply = Arc::clone(&seen);
+            let like412 = http_412;
+            let app = axum::Router::new()
+                .route(
+                    "/x/web-interface/archive/like",
+                    axum::routing::post(move |req: axum::extract::Request| {
+                        let s = Arc::clone(&s_like);
+                        async move {
+                            let (parts, body) = req.into_parts();
+                            let b = axum::body::to_bytes(body, 65536).await.unwrap();
+                            let form = String::from_utf8(b.to_vec()).unwrap();
+                            s.lock().unwrap().push(format!("like|cookie={}|{form}", parts.headers.get("cookie").is_some()));
+                            let resp: axum::response::Response = if like412 {
+                                axum::http::StatusCode::from_u16(412).unwrap().into_response()
+                            } else {
+                                axum::Json(serde_json::json!({ "code": like_code, "data": {} })).into_response()
+                            };
+                            resp
+                        }
+                    }),
+                )
+                .route(
+                    "/x/v2/reply",
+                    axum::routing::post(move |req: axum::extract::Request| {
+                        let s = Arc::clone(&s_reply);
+                        async move {
+                            let (parts, body) = req.into_parts();
+                            let b = axum::body::to_bytes(body, 65536).await.unwrap();
+                            let form = String::from_utf8(b.to_vec()).unwrap();
+                            s.lock().unwrap().push(format!("reply|cookie={}|{form}", parts.headers.get("cookie").is_some()));
+                            axum::Json(serde_json::json!({ "code": 0, "data": {} }))
+                        }
+                    }),
+                );
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            (format!("http://{addr}"), seen)
+        }
+
+        // 风控停写面：like 回 -352 → RiskControl；comment 回 0 → 成功（form 全字段断言）
+        let (base1, seen1) = write_mock(-352, false).await;
+        let c1 = BiliClient::with_base(&base1).with_cookie(Some("SESSDATA=x; bili_jct=CSRFV"));
+        let e = c1.like_video(123, "CSRFV").await.unwrap_err();
+        assert!(matches!(e, BiliWriteError::RiskControl(_)), "like -352 → 风控: {e:?}");
+        c1.comment_video(789, "CSRFV", " 不错呀 ").await.unwrap();
+        {
+            let s = seen1.lock().unwrap();
+            assert_eq!(s.len(), 2);
+            assert!(s[0].starts_with("like|cookie=true"), "like 带 Cookie: {}", s[0]);
+            let lk = &s[0];
+            assert!(lk.contains("aid=123"), "like form 含 aid（oid 经 URL query）: {lk}");
+            let rp = &s[1];
+            assert!(rp.starts_with("reply|cookie=true"), "comment 带 Cookie: {rp}");
+            assert!(rp.contains("oid=789") && rp.contains("csrf=CSRFV"), "comment 目标与 csrf: {rp}");
+            assert!(rp.contains("message=") && rp.contains("rpid=0") && rp.contains("mode=0"), "正文/主评/非置顶: {rp}");
+        }
+
+        // 凭据失效面：like 回 -101 → AuthExpired（§11.4 停写面）
+        let (base2, _seen2) = write_mock(-101, false).await;
+        let c2 = BiliClient::with_base(&base2).with_cookie(Some("SESSDATA=x; bili_jct=CSRFV"));
+        let e2 = c2.like_video(1, "CSRFV").await.unwrap_err();
+        assert!(matches!(e2, BiliWriteError::AuthExpired(_)), "-101 → 凭据失效: {e2:?}");
+
+        // HTTP 级风控面：412 → RiskControl（§11.4 停写面）
+        let (base3, _seen3) = write_mock(0, true).await;
+        let c3 = BiliClient::with_base(&base3).with_cookie(Some("SESSDATA=x; bili_jct=CSRFV"));
+        let e3 = c3.like_video(1, "CSRFV").await.unwrap_err();
+        assert!(matches!(e3, BiliWriteError::RiskControl(ref m) if m.contains("412")), "412 → 风控: {e3:?}");
+
+        // 非风控 code（如 -500 外的未知码 → Failed 不停写）；comment 传 0 目标亦不 panic
+        let (base4, _seen4) = write_mock(-403, false).await;
+        let c4 = BiliClient::with_base(&base4).with_cookie(Some("SESSDATA=x; bili_jct=CSRFV"));
+        let e4 = c4.like_video(1, "CSRFV").await.unwrap_err();
+        assert!(matches!(e4, BiliWriteError::Failed(_)), "未知 code → Failed（不停写）: {e4:?}");
     }
 }

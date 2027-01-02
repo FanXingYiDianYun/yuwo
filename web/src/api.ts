@@ -1093,6 +1093,52 @@ export function checkBiliCredential(): Promise<{ ok: boolean; uname?: string; mi
   })
 }
 
+// ---------- B 站写操作（UI3q B5：开关/限额/风控停写/审计） ----------
+
+export interface BiliWriteCaps {
+  comment: number
+  like: number
+  min_interval_secs: number
+}
+
+export interface BiliWriteRow {
+  id: number
+  ts: number
+  action: string
+  bvid: string
+  uid: string
+  chat_id: string
+  status: string
+  error: string
+}
+
+export interface BiliWriteView {
+  enabled: boolean
+  jct_present: boolean
+  auto_stopped: string | null
+  caps: BiliWriteCaps
+  today_like: number
+  today_comment: number
+  last_ts: number
+  log: BiliWriteRow[]
+}
+
+export function getBiliWrite(): Promise<BiliWriteView> {
+  return request<BiliWriteView>('/bili/write')
+}
+
+export function putBiliWrite(body: { enabled?: boolean; caps?: BiliWriteCaps }): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>('/bili/write', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+export function getBiliWriteLog(limit = 50): Promise<{ items: BiliWriteRow[] }> {
+  return request<{ items: BiliWriteRow[] }>(`/bili/write/log?limit=${limit}`)
+}
+
 // ---------- 监控与调试台（UI-1 轮） ----------
 
 export interface TokenDayRow {
