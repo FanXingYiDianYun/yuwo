@@ -224,24 +224,97 @@ pub fn draft_validate(draft: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// UI3p B4 §10.2：单部件生成消息（system + user）——当前人格摘要（前 600 字）+ 记忆前 8 条
-/// + 该槽位 label/默认值/约束（长度、可用占位符、禁标记、不自称 AI）。纯函数可测。
+/// UI3r G2 §2.1：槽位已注册占位符（扫描该槽位默认文本中的 {count}/{minutes}；无 → 空）。
+pub fn placeholders_of(key: &str) -> Vec<&'static str> {
+    let default = default_of(key).unwrap_or("");
+    let mut out: Vec<&'static str> = Vec::new();
+    if default.contains("{count}") {
+        out.push("count");
+    }
+    if default.contains("{minutes}") {
+        out.push("minutes");
+    }
+    out
+}
+
+/// UI3r G2 §2.1：人设档案要点（persona_profile.json 的 descriptor_tags / interests / values），
+/// 拼为一段 ≤300 字的文本；空档案 → 空串（调用方不注入段）。
+pub fn profile_points(profile: &serde_json::Value) -> String {
+    let arr = |k: &str| -> Vec<String> {
+        profile[k]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let tags = arr("descriptor_tags");
+    if !tags.is_empty() {
+        parts.push(format!("标签：{}", tags.join("、")));
+    }
+    let interests = arr("interests");
+    if !interests.is_empty() {
+        parts.push(format!("兴趣：{}", interests.join("、")));
+    }
+    let values = arr("values");
+    if !values.is_empty() {
+        parts.push(format!("价值观：{}", values.join("、")));
+    }
+    let s = parts.join("；");
+    s.chars().take(300).collect()
+}
+
+/// UI3r G2 §2.2：校验前自动剥离出站格式标记（[[、]]、|||），返回 (结果, 剥离次数)。
+pub fn strip_markers(text: &str) -> (String, usize) {
+    let mut out = text.to_string();
+    let mut count = 0usize;
+    for marker in ["[[", "]]", "|||"] {
+        let n = out.matches(marker).count();
+        if n > 0 {
+            out = out.replace(marker, "");
+            count += n;
+        }
+    }
+    (out, count)
+}
+
+/// UI3r G2 §2.1：该槽位默认文案长度 ±50%（1..=500 夹紧）→ (lo, hi)。
+pub fn length_bounds(key: &str) -> (usize, usize) {
+    let len = default_of(key).unwrap_or("").chars().count().max(1) as f32;
+    let lo = ((len * 0.5).round() as usize).max(1);
+    let hi = ((len * 1.5).round() as usize).min(500).max(lo);
+    (lo, hi)
+}
+
+/// UI3p B4 §10.2 + UI3r G2 §2.1：单部件生成消息（system + user）——
+/// 当前人格摘要（前 600 字）+ 档案要点（标签/兴趣/价值观 ≤300 字）+ 记忆前 3 条（仅口吻参考，
+/// 并明确「不要把记忆内容写进文案」）+ 槽位 label/默认值/约束
+/// （长度 = 默认文案长度 ±50% 且 1..=500、该槽位已注册占位符或「不得包含任何 {…} 占位符」、
+/// 禁 [[ ]] / |||、不自称 AI）。纯函数可测。
 pub fn gen_messages(
     key: &str,
     persona: &str,
+    profile_pts: &str,
     memories: &[String],
 ) -> (String, String) {
     let label: String = label_of(key).unwrap_or(key).to_string();
     let default: String = default_of(key).unwrap_or("").to_string();
     let persona_clip: String = persona.chars().take(600).collect();
-    let mem_block: String = if memories.is_empty() {
+    let mem_clip: Vec<&String> = memories.iter().take(3).collect();
+    let mem_block: String = if mem_clip.is_empty() {
         String::new()
     } else {
-        format!("近期记忆（口吻参考）：\n{}", memories.iter().map(|m| format!("- {m}")).collect::<Vec<_>>().join("\n"))
+        format!(
+            "近期记忆（仅作口吻参考，不要把记忆内容写进文案）：\n{}",
+            mem_clip.iter().map(|m| format!("- {m}")).collect::<Vec<_>>().join("\n")
+        )
     };
-    let system = "你是 yuwo 的文案写手。下面是当前人格摘要 + 记忆条目 + 该文案槽位的用途与约束。只输出文案正文，不要解释、不要引号包裹、不要任何前缀。语言风格贴合人格，不自称 AI。".to_string();
+    let system = "你是 yuwo 的文案写手。下面是当前人格摘要 + 人设档案要点 + 记忆条目（仅口吻参考） + 该文案槽位的用途与约束。只输出文案正文，不要解释、不要引号包裹、不要任何前缀。语言风格贴合人格，不自称 AI。".to_string();
     let mut user = String::from("【人格摘要】\n");
     user.push_str(&persona_clip);
+    if !profile_pts.is_empty() {
+        user.push_str("\n\n【人设档案要点】\n");
+        user.push_str(profile_pts);
+    }
     if !mem_block.is_empty() {
         user.push_str("\n\n");
         user.push_str(&mem_block);
@@ -250,7 +323,20 @@ pub fn gen_messages(
     if !default.is_empty() {
         user.push_str(&format!("【默认值（供对照，勿照抄）】{default}\n"));
     }
-    let constraint = "【约束】1~500 字；仅可用占位符 {count}/{minutes}；不得含 [[ ]] 双括号或 ||| 或 {其他} 未注册占位符；本槽位使用场景 = ".to_string();
+    // 逐槽位占位符约束（§2.1：只列该 key 已注册的占位符；无占位符槽位写明禁止任何 {…}）
+    let ph = placeholders_of(key);
+    let ph_rule: String = if ph.is_empty() {
+        "本条不得包含任何 {…} 占位符".to_string()
+    } else {
+        format!(
+            "仅可用占位符 {}（必须是字面写法，其余 {{…}} 一律不许）",
+            ph.iter().map(|p| format!("{{{p}}}")).collect::<Vec<_>>().join("、")
+        )
+    };
+    let (lo, hi) = length_bounds(key);
+    let constraint = format!(
+        "【约束】长度 {lo}~{hi} 字（默认文案长度 ±50% 且 1~500）；{ph_rule}；不得含 [[ ]] 双括号或 |||；本槽位使用场景 = "
+    );
     user.push_str(&constraint);
     user.push_str(&label);
     user.push_str("。只写正文。");
@@ -354,22 +440,101 @@ mod tests {
         assert!(draft_validate("未闭合 {count").is_err(), "未闭合左花括号拒");
     }
 
-    /// UI3p B4 §10.2：提示词含人格摘要（前 600 字截断）、记忆、槽位 label/默认值/约束。
+    /// UI3p B4 §10.2 + UI3r G2 §2.1：提示词含人格摘要（前 600 字截断）、档案要点、记忆前 3 条
+    /// （仅口吻参考且明示不写入文案）、槽位 label/默认值/逐槽位占位符约束、长度 ±50% 约束。
     #[test]
     fn gen_messages_shape() {
         let persona = format!("{}TAIL", "人".repeat(700));
-        let mems = vec!["喜欢猫".to_string(), "住在海边".to_string()];
-        let (system, user) = gen_messages("tpl.ping", &persona, &mems);
+        let mems = vec![
+            "喜欢猫".to_string(),
+            "住在海边".to_string(),
+            "爱吃鱼".to_string(),
+            "第四条不该出现".to_string(),
+        ];
+        let profile = "标签：慵懒、话痨；兴趣：深海；价值观：慢慢来";
+        let (system, user) = gen_messages("tpl.ping", &persona, profile, &mems);
         assert!(system.contains("文案写手"), "system 角色说明");
         assert!(user.contains("人格摘要"), "含人格段");
         assert!(!user.contains("TAIL"), "人格截断前 600 字");
-        assert!(user.contains("- 喜欢猫") && user.contains("- 住在海边"), "记忆条目注入");
+        assert!(user.contains("人设档案要点") && user.contains("标签：慵懒"), "档案要点注入");
+        assert!(user.contains("- 喜欢猫") && user.contains("- 住在海边") && user.contains("- 爱吃鱼"), "记忆前 3 条注入");
+        assert!(!user.contains("第四条不该出现"), "记忆仅取前 3 条（§2.1）");
+        assert!(user.contains("不要把记忆内容写进文案"), "明示记忆不写入文案");
         assert!(user.contains("tpl.ping"), "槽位 key");
         assert!(user.contains("pong"), "默认值供对照");
-        assert!(user.contains("{count}"), "约束含占位符说明");
+        // tpl.ping 无占位符 → 必须写明「本条不得包含任何 {…} 占位符」
+        assert!(user.contains("本条不得包含任何") && user.contains("占位符"), "无占位符槽位明示禁止");
+        assert!(!user.contains("{count}"), "无占位符槽位不得列出 count");
+        // 长度约束（pong=4 字 → 2~6）
+        assert!(user.contains("长度 2~6 字"), "长度 ±50% 约束: {user}");
+        // 有占位符的槽位只列已注册占位符
+        let (_, user_list) = gen_messages("tpl.meme.list", "P", "", &[]);
+        assert!(user_list.contains("{count}"), "tpl.meme.list 允许 {{count}}");
+        assert!(!user_list.contains("{minutes}"), "不得列未注册的 minutes");
+        let (_, user_mute) = gen_messages("tpl.mod.mute", "P", "", &[]);
+        assert!(user_mute.contains("{minutes}"), "tpl.mod.mute 允许 {{minutes}}");
+        assert!(!user_mute.contains("{count}"), "不得列未注册的 count");
         // 无记忆时不出现记忆段
-        let (_, user2) = gen_messages("tpl.help", "P", &[]);
+        let (_, user2) = gen_messages("tpl.help", "P", "", &[]);
         assert!(!user2.contains("近期记忆"), "空记忆无段");
+        // 空档案不注入档案段
+        assert!(!user2.contains("人设档案要点"), "空档案无段");
+    }
+
+    /// UI3r G2 §2.2：剥离出站格式标记（[[ / ]] / |||）+ 计数。
+    #[test]
+    fn strip_markers_matrix() {
+        let (s, n) = strip_markers("你好 [[bash:x]] 世界 ||| end ]]");
+        assert_eq!(s, "你好 bash:x 世界  end ");
+        assert_eq!(n, 4, "[[ ×1 + ]] ×2 + ||| ×1");
+        let (s, n) = strip_markers("正常文案");
+        assert_eq!((s.as_str(), n), ("正常文案", 0), "无标记零改");
+        let (s, n) = strip_markers("a[[b]]c");
+        assert_eq!(s, "abc");
+        assert_eq!(n, 2);
+        // 剥离后通过校验（draft_validate 不再因标记拒绝）
+        let (s, _) = strip_markers("[[x]] 文案");
+        assert!(draft_validate(&s).is_ok(), "剥离后合法");
+    }
+
+    /// UI3r G2 §2.1：档案要点（标签/兴趣/价值观）拼装 + ≤300 字截断。
+    #[test]
+    fn profile_points_matrix() {
+        let p = serde_json::json!({
+            "descriptor_tags": ["慵懒", "话痨"],
+            "interests": ["深海生物", "睡觉"],
+            "values": ["舒服最重要"],
+        });
+        let s = profile_points(&p);
+        assert!(s.contains("标签：慵懒、话痨"), "{s}");
+        assert!(s.contains("兴趣：深海生物、睡觉"), "{s}");
+        assert!(s.contains("价值观：舒服最重要"), "{s}");
+        // 空档案 → 空串
+        let empty = serde_json::json!({});
+        assert!(profile_points(&empty).is_empty());
+        // ≤300 字截断
+        let big: Vec<String> = (0..200).map(|i| format!("标签{i}")).collect();
+        let p2 = serde_json::json!({ "descriptor_tags": big });
+        assert!(profile_points(&p2).chars().count() <= 300, "截断 ≤300 字");
+    }
+
+    /// UI3r G2 §2.1：逐槽位占位符注册表 + 长度边界（默认长度 ±50%）。
+    #[test]
+    fn placeholders_and_bounds_matrix() {
+        assert_eq!(placeholders_of("tpl.meme.list"), vec!["count"]);
+        assert_eq!(placeholders_of("tpl.mod.mute"), vec!["minutes"]);
+        assert!(placeholders_of("tpl.ping").is_empty());
+        assert!(placeholders_of("tpl.help").is_empty());
+        // 29 项中仅 2 项带占位符
+        let with_ph: Vec<&str> = DEFAULTS.iter().map(|(k, _, _)| *k).filter(|k| !placeholders_of(k).is_empty()).collect();
+        assert_eq!(with_ph.len(), 2, "仅 meme.list/mod.mute 有占位符: {with_ph:?}");
+        // 长度边界：pong=4 → (2,6)；500 夹紧
+        assert_eq!(length_bounds("tpl.ping"), (2, 6));
+        let (lo, hi) = length_bounds("tpl.help");
+        let def_len = default_of("tpl.help").unwrap().chars().count();
+        assert_eq!(lo, ((def_len as f32 * 0.5).round() as usize).max(1));
+        assert_eq!(hi, ((def_len as f32 * 1.5).round() as usize).min(500));
+        assert!(hi <= 500, "上限夹紧 500");
     }
 
     #[test]

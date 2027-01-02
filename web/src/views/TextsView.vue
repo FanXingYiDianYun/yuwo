@@ -35,7 +35,24 @@ const draftItems = computed(() =>
   })),
 )
 const draftCount = computed(() => draftItems.value.length)
-const estMinutes = computed(() => Math.max(1, Math.ceil((items.value.length || 29) * 15 / 60)))
+
+// ---------- UI3r G2 §2.3：生成范围（每槽位复选框默认全选 + 生成所选） ----------
+const genSel = ref<Record<string, boolean>>({})
+const selOpen = ref(false)
+const selKeys = computed(() => items.value.filter((i) => genSel.value[i.key] !== false).map((i) => i.key))
+const selCount = computed(() => selKeys.value.length)
+function toggleSel(key: string) {
+  genSel.value = { ...genSel.value, [key]: !(genSel.value[key] ?? true) }
+}
+function initGenSel() {
+  genSel.value = Object.fromEntries(items.value.map((i) => [i.key, true]))
+}
+function startSelected() {
+  startGenerate(selKeys.value)
+}
+function clearGenSel() {
+  genSel.value = Object.fromEntries(items.value.map((i) => [i.key, false]))
+}
 
 function currentOf(key: string): string {
   return items.value.find((i) => i.key === key)?.value ?? ''
@@ -183,6 +200,7 @@ onMounted(async () => {
     const r = await getTemplates()
     items.value = r.items
     if (r.items.length) select(r.items[0])
+    initGenSel()
     await loadDrafts()
   } catch { /* toast 已提示 */ } finally {
     loading.value = false
@@ -197,10 +215,13 @@ onMounted(async () => {
       <h1 class="page-title">预设文案</h1>
       <div class="gen-bar">
         <template v-if="!genBusy">
-          <button class="btn btn-primary small" :disabled="!items.length" @click="startGenerate(null)">
-            一键生成（{{ items.length || 29 }} 条）
+          <button class="btn btn-primary small" :disabled="!selCount" @click="startSelected()">
+            生成所选（{{ selCount }}）
           </button>
-          <span class="desc inline">将使用当前对话模型逐条生成（共 {{ items.length || 29 }} 条，约 {{ estMinutes }} 分钟，可随时中断）；仅生成草稿，采用前不会覆盖现有文案</span>
+          <button class="btn btn-secondary small" :disabled="!items.length" @click="selOpen = !selOpen">
+            选择范围
+          </button>
+          <span class="desc inline">将使用当前对话模型逐条生成（共 {{ selCount }} 条，约 {{ Math.max(1, Math.ceil(selCount * 15 / 60)) }} 分钟，可随时中断）；仅生成草稿，采用前不会覆盖现有文案</span>
         </template>
         <template v-else>
           <span class="gen-progress">{{ genProgress?.done ?? 0 }} / {{ genProgress?.total ?? 0 }}</span>
@@ -209,6 +230,22 @@ onMounted(async () => {
         <span v-if="genSummary" class="gen-summary">
           成功 {{ genSummary.generated }} / 校验失败 {{ genSummary.invalid }} / 出错 {{ genSummary.errors }}
         </span>
+      </div>
+      <!-- UI3r G2 §2.3：生成范围选择（每槽位复选框，默认全选） -->
+      <div v-if="selOpen && !genBusy" class="card gen-select">
+        <div class="gen-select-head">
+          <span class="pane-title">生成范围（勾选要生成的槽位）</span>
+          <div class="gen-select-all">
+            <button class="btn btn-link tiny" @click="initGenSel()">全选</button>
+            <button class="btn btn-link tiny" @click="clearGenSel()">全不选</button>
+          </div>
+        </div>
+        <div class="gen-select-grid">
+          <label v-for="it in items" :key="it.key" class="gen-select-item">
+            <input type="checkbox" :checked="genSel[it.key] !== false" @change="toggleSel(it.key)" />
+            <span>{{ it.label }}</span>
+          </label>
+        </div>
       </div>
     </div>
 
@@ -365,6 +402,29 @@ onMounted(async () => {
 .gen-progress { font: var(--font-12) var(--font-mono); color: var(--acc); }
 .gen-summary { font: var(--font-12) var(--font-mono); color: var(--text-2); }
 .btn.xsmall { font-size: var(--font-11); padding: 2px 8px; }
+.btn.tiny { font-size: var(--font-11); padding: 0 4px; }
+/* ---------- UI3r G2 §2.3 生成范围选择 ---------- */
+.gen-select { margin-bottom: 14px; }
+.gen-select-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.gen-select-head .pane-title { margin-bottom: 0; }
+.gen-select-all { display: flex; gap: 6px; }
+.gen-select-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 4px 10px;
+}
+.gen-select-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-12);
+  color: var(--text-2);
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.gen-select-item:hover { background: rgba(255, 255, 255, 0.04); }
+.gen-select-item input { accent-color: var(--acc); }
 .btn-link {
   background: none;
   border: none;

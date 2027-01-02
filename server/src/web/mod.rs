@@ -1562,8 +1562,9 @@ async fn texts_generate(
     Ok(axum::response::sse::Sse::new(stream))
 }
 
-/// 文案生成管线（§10.2）：当前人格摘要（前 600 字）+ 记忆前 8 条 + 槽位说明 → 当前对话 LLM →
-/// 出站清洗 → draft_validate → 写 `tpl_draft.<key>`（合法时）→ item 事件。逐条容错（失败续下一条）。
+/// 文案生成管线（§10.2 + UI3r G2）：当前人格摘要（前 600 字）+ 档案要点（≤300 字）+ 记忆前 3 条 +
+/// 槽位说明 → 当前对话 LLM → 出站清洗 → 剥离出站标记 → draft_validate；未知占位符自动重试 1 次
+/// （错误原因附进提示词）；合法时写 `tpl_draft.<key>` 并发 item 事件。逐条容错（失败续下一条）。
 async fn run_texts_generate(
     state: &std::sync::Arc<AppState>,
     llm: &std::sync::Arc<crate::chat::llm::LlmClient>,
@@ -1572,54 +1573,90 @@ async fn run_texts_generate(
 ) {
     use axum::response::sse::Event;
     use crate::chat::llm::ChatTurn;
+    enum GenOutcome {
+        Valid(String),
+        Invalid { draft: String, error: String },
+        Error(String),
+    }
     let ev = |name: &str, data: String| -> Result<Event, std::convert::Infallible> {
         Ok(Event::default().event(name).data(data))
     };
     let total = keys.len();
     let persona = state.policies.read_persona();
+    // UI3r G2 §2.1：档案要点（标签/兴趣/价值观 ≤300 字）
+    let profile_pts = crate::chat::replies::profile_points(&state.policies.read_persona_profile_json());
     let (_, mems) = state.store.memory_search(None, None, 8, 0);
     let mem_texts: Vec<String> = mems.iter().map(|m| m.content.clone()).collect();
     let cfg = state.cfg.read().await.clone();
     let secrets = [cfg.app_secret.as_str(), cfg.llm_api_key.as_str()];
     let (mut ok_n, mut bad_n, mut err_n) = (0usize, 0usize, 0usize);
     for (i, key) in keys.iter().enumerate() {
-        let (system, user) = crate::chat::replies::gen_messages(key, &persona, &mem_texts);
-        let messages = [
-            ChatTurn { role: "system", content: system },
-            ChatTurn { role: "user", content: user },
-        ];
-        match llm.complete(&messages).await {
-            Ok(raw) => {
-                let cleaned = state.policies.read_cleaning().apply(&raw, &secrets);
-                let draft = cleaned.trim().to_string();
-                match crate::chat::replies::draft_validate(&draft) {
-                    Ok(valid) => {
-                        let _ = state.store.set_raw(&format!("tpl_draft.{key}"), &valid);
-                        ok_n += 1;
-                        let payload = serde_json::json!({
-                            "key": key, "index": i, "total": total, "draft": valid, "valid": true
-                        })
-                        .to_string();
-                        if tx.send(ev("item", payload)).is_err() {
-                            return; // 客户端断连 → 中断（可中断语义）
-                        }
+        // UI3r G2 §2.2：未知/未闭合占位符 → 自动重试 1 次（把错误原因附进提示词）
+        let mut retry_hint: Option<String> = None;
+        let mut attempt = 0usize;
+        let outcome = loop {
+            let (system, mut user) =
+                crate::chat::replies::gen_messages(key, &persona, &profile_pts, &mem_texts);
+            if let Some(h) = &retry_hint {
+                user.push_str(&format!("\n【上次输出被拒原因】{h}。请修正后重新只输出文案正文。"));
+            }
+            let messages = [
+                ChatTurn { role: "system", content: system },
+                ChatTurn { role: "user", content: user },
+            ];
+            match llm.complete(&messages).await {
+                Ok(raw) => {
+                    let cleaned = state.policies.read_cleaning().apply(&raw, &secrets);
+                    // UI3r G2 §2.2：校验前自动剥离出站格式标记（[[ / ]] / |||），剥离次数入日志
+                    let (stripped, strip_n) = crate::chat::replies::strip_markers(&cleaned);
+                    if strip_n > 0 {
+                        tracing::info!("文案生成 {key}：校验前自动剥离出站标记 {strip_n} 次");
                     }
-                    Err(e) => {
-                        bad_n += 1;
-                        let payload = serde_json::json!({
-                            "key": key, "index": i, "total": total, "draft": draft, "valid": false, "error": e
-                        })
-                        .to_string();
-                        if tx.send(ev("item", payload)).is_err() {
-                            return;
+                    let draft = stripped.trim().to_string();
+                    match crate::chat::replies::draft_validate(&draft) {
+                        Ok(valid) => break GenOutcome::Valid(valid),
+                        Err(e) => {
+                            let placeholder_err =
+                                e.starts_with("未知占位符") || e.starts_with("未闭合");
+                            if attempt == 0 && placeholder_err {
+                                attempt = 1;
+                                tracing::info!("文案生成 {key}：占位符校验失败（{e}）→ 自动重试 1 次");
+                                retry_hint = Some(e);
+                                continue;
+                            }
+                            break GenOutcome::Invalid { draft, error: e };
                         }
                     }
                 }
+                Err(e) => break GenOutcome::Error(e.to_string()),
             }
-            Err(e) => {
+        };
+        match outcome {
+            GenOutcome::Valid(valid) => {
+                let _ = state.store.set_raw(&format!("tpl_draft.{key}"), &valid);
+                ok_n += 1;
+                let payload = serde_json::json!({
+                    "key": key, "index": i, "total": total, "draft": valid, "valid": true
+                })
+                .to_string();
+                if tx.send(ev("item", payload)).is_err() {
+                    return; // 客户端断连 → 中断（可中断语义）
+                }
+            }
+            GenOutcome::Invalid { draft, error } => {
+                bad_n += 1;
+                let payload = serde_json::json!({
+                    "key": key, "index": i, "total": total, "draft": draft, "valid": false, "error": error
+                })
+                .to_string();
+                if tx.send(ev("item", payload)).is_err() {
+                    return;
+                }
+            }
+            GenOutcome::Error(e) => {
                 err_n += 1;
                 let payload = serde_json::json!({
-                    "key": key, "index": i, "total": total, "error": e.to_string()
+                    "key": key, "index": i, "total": total, "error": e
                 })
                 .to_string();
                 if tx.send(ev("item", payload)).is_err() {
@@ -5095,6 +5132,113 @@ mod tests {
             .send().await.unwrap();
         assert_eq!(resp.status(), 409, "单飞并发应 409");
         state.texts_gen_busy.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// UI3r G2 §2.2：校验前剥离出站标记（[[ / ]] / |||）+ 未知占位符自动重试 1 次（原因附进提示词）。
+    #[tokio::test]
+    async fn texts_generate_strip_and_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = test_state().await;
+        // 序列 mock：第1答 tpl.ping（含裸标记 → 剥离后合法）；第2答 tpl.meme.list 未知占位符（触发重试）；
+        // 第3答重试成功（合法 {count}）。
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen2 = Arc::clone(&seen);
+        let idx = Arc::new(AtomicUsize::new(0));
+        let idx2 = Arc::clone(&idx);
+        let replies = Arc::new(vec![
+            "[[好呀]] 主人".to_string(),
+            "共 {foo} 张".to_string(),
+            "共 {count} 张".to_string(),
+        ]);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen2);
+                let i = idx2.fetch_add(1, Ordering::SeqCst);
+                let replies = Arc::clone(&replies);
+                async move {
+                    seen.lock().unwrap().push(body);
+                    let content = replies.get(i).cloned().unwrap_or_else(|| replies.last().cloned().unwrap_or_default());
+                    Json(serde_json::json!({
+                        "choices": [{ "message": { "content": content } }],
+                        "usage": { "prompt_tokens": 9, "completion_tokens": 5 }
+                    }))
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        bind_llm(&state, &format!("http://{addr}")).await;
+        let base = serve(Arc::clone(&state)).await;
+        // §2.1 记忆面：seed 3 条（gen_messages 仅取前 3 作口吻参考 + 明示不写入文案）
+        let now = crate::chat::memory::now_secs();
+        for c in ["喜欢猫", "住在海边", "爱吃鱼"] {
+            state.store.memory_insert(c, "c2c:U1", 1.0, now, 100);
+        }
+        let client = reqwest::Client::new();
+        let body = client.post(format!("{base}/api/texts/generate"))
+            .json(&serde_json::json!({ "keys": ["tpl.ping", "tpl.meme.list"] }))
+            .send().await.unwrap().text().await.unwrap();
+        assert!(body.contains("\"generated\":2"), "2 条合法: {body}");
+        assert!(body.contains("\"invalid\":0"), "无 invalid: {body}");
+        // 剥离后草稿（裸标记已去）
+        let ping_draft = state.store.get_raw("tpl_draft.tpl.ping").unwrap();
+        assert_eq!(ping_draft, "好呀 主人", "标记剥离后落库");
+        assert!(!ping_draft.contains("[[") && !ping_draft.contains("]]"));
+        // 重试成功草稿
+        let list_draft = state.store.get_raw("tpl_draft.tpl.meme.list").unwrap();
+        assert_eq!(list_draft, "共 {count} 张");
+        // 调用 3 次（ping 1 + meme.list 2：初次 + 重试）
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "未知占位符触发 1 次重试");
+        // 第 3 次请求的 user 提示词含上次被拒原因
+        let retry_user = reqs[2]["messages"][1]["content"].as_str().unwrap();
+        assert!(retry_user.contains("上次输出被拒原因"), "重试提示附原因: {retry_user}");
+        assert!(retry_user.contains("未知占位符 {foo}"), "原因含占位符错误: {retry_user}");
+        // §2.1 提示词：档案要点段（test_state 默认空档 → 不出现段；记忆注入 ≤3 且带提示）
+        let first_user = reqs[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(first_user.contains("不要把记忆内容写进文案"), "记忆提示语: {first_user}");
+    }
+
+    /// UI3r G2 §2.2：占位符重试仍失败 → invalid 带原因（不落草稿、不多试）。
+    #[tokio::test]
+    async fn texts_generate_retry_still_invalid() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = test_state().await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen2 = Arc::clone(&seen);
+        let idx = Arc::new(AtomicUsize::new(0));
+        let idx2 = Arc::clone(&idx);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen2);
+                let i = idx2.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    seen.lock().unwrap().push(body);
+                    let _ = i;
+                    Json(serde_json::json!({
+                        "choices": [{ "message": { "content": "共 {bogus} 张" } }],
+                        "usage": { "prompt_tokens": 9, "completion_tokens": 5 }
+                    }))
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        bind_llm(&state, &format!("http://{addr}")).await;
+        let base = serve(Arc::clone(&state)).await;
+        let client = reqwest::Client::new();
+        let body = client.post(format!("{base}/api/texts/generate"))
+            .json(&serde_json::json!({ "keys": ["tpl.meme.list"] }))
+            .send().await.unwrap().text().await.unwrap();
+        assert!(body.contains("\"valid\":false"), "仍失败 → invalid: {body}");
+        assert!(body.contains("未知占位符 {bogus}"), "带原因: {body}");
+        assert!(body.contains("\"invalid\":1"), "done 计数: {body}");
+        assert_eq!(seen.lock().unwrap().len(), 2, "初次 + 重试 1 次 = 2 请求（不多试）");
+        assert!(state.store.get_raw("tpl_draft.tpl.meme.list").is_none(), "invalid 不落草稿");
     }
 
     #[tokio::test]
